@@ -158,6 +158,8 @@ class AutoReviewer {
       } catch {
         /* resuming is a courtesy */
       }
+      // Automatic fixes the app closed under: the rest of that review's findings, within the same limits (never a push). Not awaited: fixes take minutes, the cycle does not wait on them.
+      void Promise.resolve().then(() => this.fixer?.resumeAutomatic?.()).catch(() => {});
       await this.tick();
     });
   }
@@ -254,12 +256,19 @@ class AutoReviewer {
     this.schedule(this.intervalMinutes() * 60 * 1000, () => this.tick());
   }
 
-  /** Reviews that were running when the app closed, run again unless their commit was reviewed since. */
-  async resumePending() {
+  /**
+   * Reviews that were running when the app closed, run again unless their
+   * commit was reviewed since. At most `limit` runs: they are paid like any
+   * other and count against the cycle's cap (they did not, and every cycle
+   * could spend its cap twice). Jobs only dropped do not use up the limit.
+   */
+  async resumePending(limit = this.maxPerCycle()) {
     let done = 0;
-    for (const job of this.store.pendingJobs().slice(0, this.maxPerCycle())) {
+    for (const job of this.store.pendingJobs()) {
+      if (done >= limit) break;
       const repo = this.store.repo(job.repo_id);
-      if (!repo || job.attempts >= 3) {
+      // The copy a move to another forge leaves is not read any more: what was waiting on it waits for nothing.
+      if (!repo || repo.movedTo || job.attempts >= 3) {
         this.store.dropPendingJob(job.id);
         continue;
       }
@@ -368,7 +377,7 @@ class AutoReviewer {
       // one cycle's worth once and never looked again, so with more orphans than
       // the cap the rest sat in the table until the next launch — and a PR the
       // ordinary sweep skips sat there for ever.
-      await this.resumePending();
+      done += await this.resumePending(this.maxPerCycle());
       const repos = this.store.repos({ withHidden: false });
       /*
        * One budget for the cycle, not one for each repository.

@@ -90,3 +90,26 @@ test('a fork branch or an option-looking name is never handed to git fetch', asy
   assert.match(fork.output, /fork/);
   assert.equal((await reader.fetch(os.tmpdir(), '+main')).ok, false);
 });
+
+test('refuseToDelete: only a folder strictly inside a workshop root, never a checkout or what holds one', () => {
+  const { refuseToDelete, removeScratch } = require('../electron/review-git');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rtd-'));
+  const roots = [path.join(base, 'fixes'), path.join(base, 'acr', 'fixes')];
+  const clone = path.join(base, 'acr', 'fixes', 'shared', 'clone');
+  for (const dir of [...roots, clone, path.join(base, 'fixes', 'demo-pr7'), path.join(base, 'elsewhere')]) fs.mkdirSync(dir, { recursive: true });
+  const repos = [{ name: 'Demo', localPath: clone }];
+  assert.equal(refuseToDelete(path.join(base, 'fixes', 'demo-pr7'), { roots, repos }), null);
+  assert.match(refuseToDelete(path.join(base, 'elsewhere'), { roots, repos }), /not inside a workshop/);
+  assert.match(refuseToDelete(roots[0], { roots, repos }), /not inside a workshop/, 'the root itself is not a workshop');
+  assert.match(refuseToDelete(path.join(base, 'fixes', '..', 'elsewhere'), { roots, repos }), /not inside/, 'no way out with ..');
+  assert.match(refuseToDelete(clone, { roots, repos }), /is the checkout of Demo/);
+  assert.match(refuseToDelete(path.join(base, 'acr', 'fixes', 'shared'), { roots, repos }), /holds the checkout of Demo/);
+  // A link inside a root that points at the checkout is the checkout.
+  fs.symlinkSync(clone, path.join(base, 'fixes', 'link'));
+  assert.match(refuseToDelete(path.join(base, 'fixes', 'link'), { roots, repos }), /checkout of Demo/);
+  assert.throws(() => removeScratch(clone, { roots, repos }), /checkout of Demo/);
+  assert.ok(fs.existsSync(clone));
+  removeScratch(path.join(base, 'fixes', 'demo-pr7'), { roots, repos });
+  assert.ok(!fs.existsSync(path.join(base, 'fixes', 'demo-pr7')));
+  fs.rmSync(base, { recursive: true, force: true });
+});

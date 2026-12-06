@@ -14,7 +14,9 @@ allowed-tools:
 # The Code Reviewer's bus
 
 Smart Terminal's Code Reviewer writes fixes for pull requests, each in its
-own copy of the repository, several at once. You may be working in the very
+own copy of the repository, several at once, and resolves pull requests'
+merge conflicts and migration-number clashes in copies of its own (numbers a
+renumbering takes are reserved on this bus). You may be working in the very
 same repository. Nobody can overwrite anybody — every branch has its own copy —
 so the danger is not now: it is the merge, when two branches changed the same
 file, or two migrations took the same number and one already ran somewhere.

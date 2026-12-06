@@ -141,3 +141,66 @@ test('a run that finished while its account hit the ceiling is kept, and only th
   assert.equal(result.accountName, 'Overage', 'not run a second time on the spare account');
   assert.ok(runner.resting.get('o') > Date.now());
 });
+
+/*
+ * The deny patterns are prefixes of commands; a push wrapped in a shell, an
+ * `env`, `git -C` or a path walks past them. A run that may not push is given
+ * a git configuration (by environment, so every git under it reads it) that
+ * sends every push nowhere — here a fake `claude` pushes every way it can.
+ */
+test('a run denied git push cannot push however it spells it; fetching still works, and other runs are untouched', async () => {
+  const { execFileSync } = require('node:child_process');
+  const { noPushEnv } = require('../electron/review-claude');
+  const R = require('../electron/review-rules');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'no-push-'));
+  const g = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  g(base, 'init', '-q', '--bare', 'origin.git');
+  g(base, 'clone', '-q', '--local', path.join(base, 'origin.git'), 'shop');
+  const shop = path.join(base, 'shop');
+  g(shop, '-c', 'user.name=a', '-c', 'user.email=a@b', 'commit', '-q', '--allow-empty', '-m', 'x');
+  g(shop, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
+  const log = path.join(base, 'log.json');
+  const binary = fakeClaude(`
+const { spawnSync } = require('child_process');
+let input = '';
+process.stdin.on('data', (c) => { input += c; });
+process.stdin.on('end', () => {
+  const origin = ${JSON.stringify(path.join(base, 'origin.git'))};
+  const tries = {
+    plain: 'git push origin HEAD:refs/heads/a',
+    shell: 'sh -c "git push origin HEAD:refs/heads/b"',
+    dashC: 'git -C . push origin HEAD:refs/heads/c',
+    env: 'env FOO=1 git push ' + origin + ' HEAD:refs/heads/d',
+    relative: 'cd .. && git -C shop push ./origin.git HEAD:refs/heads/e',
+    url: 'git push https://forge.invalid/team/app.git HEAD:refs/heads/f',
+    fetch: 'git fetch -q origin',
+  };
+  const out = {};
+  for (const [name, command] of Object.entries(tries)) out[name] = spawnSync('sh', ['-c', command], { cwd: process.cwd(), encoding: 'utf8' }).status;
+  require('fs').writeFileSync(${JSON.stringify(log)}, JSON.stringify(out));
+  process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: 'done' }) + '\\n');
+});
+`);
+  const runner = new ClaudeRunner({ accounts: async () => [{ id: 'a', name: 'A', claudeCommand: binary }], resolvePath: async () => process.env.PATH });
+  assert.equal((await runner.run({ kind: 'fix', cwd: shop, prompt: 'p', allowedTools: R.FIX_TOOLS, disallowedTools: R.FIX_DENIED })).ok, true);
+  const tried = JSON.parse(fs.readFileSync(log, 'utf8'));
+  for (const name of ['plain', 'shell', 'dashC', 'env', 'relative', 'url']) assert.notEqual(tried[name], 0, `${name} pushed`);
+  assert.equal(tried.fetch, 0, 'a fetch is not a push');
+  assert.equal(g(path.join(base, 'origin.git'), 'for-each-ref', '--format=%(refname)', 'refs/heads').trim(), 'refs/heads/main', 'nothing arrived');
+  // The Git panel's and the copies' resolutions deny it too, so they get the same.
+  assert.ok(require('../electron/git-conflicts').RESOLVE_DENIED.includes('Bash(git push*)'));
+  // A run that is not denied pushing (a review) is left alone; and a count already set is added to, not replaced.
+  assert.equal((await runner.run({ kind: 'review', cwd: shop, prompt: 'p', disallowedTools: R.REVIEW_DENIED })).ok, true);
+  assert.equal(JSON.parse(fs.readFileSync(log, 'utf8')).plain, 0);
+  const added = noPushEnv({ GIT_CONFIG_COUNT: '2' });
+  assert.equal(added.GIT_CONFIG_KEY_2, 'url.no-push-during-a-code-reviewer-run::.pushInsteadOf');
+  assert.ok(!('GIT_CONFIG_KEY_0' in added));
+  fs.rmSync(base, { recursive: true, force: true });
+});
+
+test('the push, commit and reset denials also name the wrapped spellings', () => {
+  const R = require('../electron/review-rules');
+  for (const rule of ['Bash(*git push*)', 'Bash(*git * push*)', 'Bash(*git commit*)', 'Bash(*git * commit*)', 'Bash(*git reset*)', 'Bash(*git * reset*)', 'Bash(git -c *)']) {
+    assert.ok(R.FIX_DENIED.includes(rule), rule);
+  }
+});

@@ -245,6 +245,44 @@ const MIGRATIONS = [
    ALTER TABLE cr_finding_fix ADD COLUMN alternatives TEXT;
    ALTER TABLE cr_finding_fix ADD COLUMN also_resolves TEXT;
    ALTER TABLE cr_finding_fix ADD COLUMN stuck_at TEXT`,
+  /*
+   * Forgejo is somebody's own server, so a repository there names it:
+   * `base_url` is where its web pages and its API live. And a pull request's
+   * author by email when the forge says it — Forgejo does — which is what
+   * Teams finds people by.
+   *
+   * And why a pull request could not be merged from here, and how its build
+   * stands: both were known only to the screen that asked, so the board never
+   * showed a red build and a restart forgot every refusal.
+   *
+   * A fix's `lost_at` is a pushed fix the author's force-push took off the
+   * branch — its finding open again, not "handed back" for ever. `automatic`
+   * is a fix automatic mode started, which is what its limits count.
+   * `correction_id` is the reply that told the thread such a fix is gone
+   * (it had been told "fixed"), `correction_error` why it could not be said.
+   * `landed_id` is the one follow-up that told it the fix is on the branch
+   * now (its first answer said "not on the branch yet"); fixes handed back
+   * before this existed are marked as told, not announced late.
+   */
+  `ALTER TABLE cr_repo ADD COLUMN base_url TEXT;
+   ALTER TABLE cr_pr ADD COLUMN author_email TEXT;
+   ALTER TABLE cr_repo ADD COLUMN moved_to TEXT;
+   ALTER TABLE cr_pr ADD COLUMN merge_refusal TEXT;
+   ALTER TABLE cr_pr ADD COLUMN checks TEXT;
+   ALTER TABLE cr_pr ADD COLUMN auto_merge TEXT;
+   ALTER TABLE cr_pr ADD COLUMN conflicts_shas TEXT;
+   ALTER TABLE cr_pr ADD COLUMN forge_merge TEXT;
+   ALTER TABLE cr_pr ADD COLUMN stances_seen_at TEXT;
+   ALTER TABLE cr_pr ADD COLUMN stances_basis TEXT;
+   ALTER TABLE cr_pr ADD COLUMN after_merge TEXT;
+   ALTER TABLE cr_pr_meta ADD COLUMN merge_rules TEXT;
+   ALTER TABLE cr_pr_meta ADD COLUMN foreseen TEXT;
+   ALTER TABLE cr_finding_fix ADD COLUMN lost_at TEXT;
+   ALTER TABLE cr_finding_fix ADD COLUMN automatic INTEGER;
+   ALTER TABLE cr_finding_fix ADD COLUMN correction_id TEXT;
+   ALTER TABLE cr_finding_fix ADD COLUMN correction_error TEXT;
+   ALTER TABLE cr_finding_fix ADD COLUMN landed_id TEXT;
+   UPDATE cr_finding_fix SET landed_id = 'before' WHERE returned_at IS NOT NULL`,
 ];
 
 /** Who asked for a task typed into the workshop: the person at the keyboard. */
@@ -315,7 +353,28 @@ function repoRow(row, decrypt) {
     publishMode: row.publish_mode || 'MANUAL',
     migrationsPath: row.migrations_path ?? null,
     alertChannel: row.alert_channel ?? null,
+    baseUrl: row.base_url ?? null,
+    /** Set on the copy a move to another forge leaves behind: the id of the repository that moved. */
+    movedTo: row.moved_to ?? null,
   };
+}
+
+/** Everything that belongs to a repository's pull requests, rather than to the repository. */
+const MOVED_WITH_A_REPO = ['cr_review', 'cr_finding', 'cr_publication', 'cr_pr_comment', 'cr_local_note', 'cr_reply_draft', 'cr_pr', 'cr_pr_approval', 'cr_finding_fix'];
+
+/** `https://git.example.com/` and `git.example.com` alike, as `https://git.example.com`. Only https. */
+function cleanBaseUrl(value) {
+  const text = String(value ?? '').trim().replace(/\/+$/, '');
+  if (!text) return null;
+  const url = /^[a-z]+:\/\//i.test(text) ? text : `https://${text}`;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`Not an address: ${text.slice(0, 80)}`);
+  }
+  if (parsed.protocol !== 'https:') throw new Error('The forge has to be reached over https.');
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
 }
 
 const reviewRow = (row) =>
@@ -445,6 +504,7 @@ const prRow = (row) =>
     isDraft: Boolean(row.is_draft),
     state: row.state,
     description: row.description ?? '',
+    authorEmail: row.author_email ?? null,
     firstSeenAt: row.first_seen_at,
     closedAt: row.closed_at,
     fetchedAt: row.fetched_at,
@@ -456,7 +516,44 @@ const prRow = (row) =>
      */
     conflicts: row.conflicts == null ? null : JSON.parse(row.conflicts),
     conflictsAt: row.conflicts_at ?? null,
+    /** The two commits that answer is about, `{target, source}` — the branch moving past `source` makes it stale. */
+    conflictsShas: jsonObject(row.conflicts_shas),
+    /** The forge's own answer to "does it merge" (GitHub mergeable_state, Forgejo mergeable): `{headSha, said, at}`, or null. */
+    forgeMergeKept: jsonObject(row.forge_merge),
+    /** The last merge from here that was refused: `{reason, message, headSha, at, checks?}`, or null. */
+    mergeRefusal: jsonObject(row.merge_refusal),
+    /** The build as last read: `{state, headSha, at, failed, pending}` (state SUCCESS/FAILED/PENDING/NONE), or null. */
+    checks: jsonObject(row.checks),
+    /** A merge the forge was asked to do itself once the build passes (Forgejo): `{headSha, at, strategy}`, or null. */
+    autoMerge: jsonObject(row.auto_merge),
+    /** When the approvals and change requests stored for it were last known to be current (read, or one given from here). */
+    stancesSeenAt: row.stances_seen_at ?? null,
+    /**
+     * What the stances were read against: `{updatedOn, headSha, at, notes}` —
+     * the pull request's last change on the forge then, and Forgejo's notes on
+     * them. While the forge still shows that same last change, nobody has
+     * approved or asked anything since, and the board can judge approvals.
+     */
+    stancesBasis: jsonObject(row.stances_basis),
+    /**
+     * The target's build after this pull request went in, watched a few times:
+     * `{targetBranch, mergeCommit, mergedAt, by, strategy, reads, readAt, state, failed, notifiedAt}`
+     * (state WATCHING, GREEN, RED, UNKNOWN). A merge that went through and broke
+     * the target is still a merge that went wrong.
+     */
+    afterMerge: jsonObject(row.after_merge),
   };
+
+/** A stored JSON object, or null for none — or for one a crash left half written. */
+function jsonObject(text) {
+  if (!text) return null;
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
 
 const jsonList = (text) => {
   try {
@@ -501,10 +598,19 @@ const fixRow = (row) =>
     alternatives: row.alternatives ?? null,
     alsoResolves: jsonList(row.also_resolves),
     stuckAt: row.stuck_at ?? null,
+    /** Pushed, then taken off the pull request's branch by a force-push of the author's. */
+    lostAt: row.lost_at ?? null,
+    /** Started by automatic mode after a review, not by a person. */
+    automatic: Boolean(row.automatic),
     check: row.check_state ? { state: row.check_state, output: row.check_output ?? '', seconds: row.check_seconds ?? null } : null,
     replyId: row.reply_id,
     replyUrl: row.reply_url,
     replyError: row.reply_error,
+    /** The thread told that a fix it had heard of is gone again (taken off by a force-push). */
+    correctionId: row.correction_id ?? null,
+    correctionError: row.correction_error ?? null,
+    /** The thread told the fix is on the pull request's branch now ('before': handed back before that was said). */
+    landedId: row.landed_id ?? null,
   };
 
 const guidelineRow = (row) => ({
@@ -526,6 +632,8 @@ class ReviewStore {
    */
   constructor(db, secrets) {
     this.db = db;
+    /** When each target branch was last known to move (`repo\0branch` → ms): an answer asked before that is about the old target. */
+    this.targetMovedAt = new Map();
     this.secrets = secrets ?? { encrypt: (text) => Buffer.from(text).toString('base64'), decrypt: (cipher) => Buffer.from(cipher, 'base64').toString() };
     this.#migrate();
   }
@@ -584,6 +692,15 @@ class ReviewStore {
     else this.run('INSERT INTO cr_pref (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v', key, String(value));
   }
 
+  /** Every pref under `prefix` but the `keep` keys removed: what was kept per PR, once the PR is gone. */
+  dropPrefsExcept(prefix, keep = []) {
+    const like = `${String(prefix).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    const kept = new Set(keep);
+    for (const row of this.all("SELECT k FROM cr_pref WHERE k LIKE ? ESCAPE '\\'", like)) {
+      if (!kept.has(row.k)) this.run('DELETE FROM cr_pref WHERE k = ?', row.k);
+    }
+  }
+
   prefs() {
     return Object.fromEntries(this.all('SELECT k, v FROM cr_pref').map((row) => [row.k, row.v]));
   }
@@ -624,12 +741,13 @@ class ReviewStore {
       input.publishMode === undefined ? (existing?.publish_mode ?? 'MANUAL') : input.publishMode || 'MANUAL',
       input.migrationsPath === undefined ? (existing?.migrations_path ?? null) : nul(cleanFolders(input.migrationsPath)),
       input.alertChannel === undefined ? (existing?.alert_channel ?? null) : nul(String(input.alertChannel ?? '').trim()),
+      input.baseUrl === undefined ? (existing?.base_url ?? null) : nul(cleanBaseUrl(input.baseUrl)),
     ];
     if (existing) {
       this.run(
         `UPDATE cr_repo SET name=?, local_path=?, token_cipher=?, project_kind=?, default_depth=?, default_model=?, auto_review=?,
            skip_drafts=?, skip_titles=?, skip_authors=?, only_targets=?, reply_mode=?, hidden=?, fix_mode=?, check_command=?,
-           publish_mode=?, migrations_path=?, alert_channel=? WHERE id=?`,
+           publish_mode=?, migrations_path=?, alert_channel=?, base_url=? WHERE id=?`,
         ...values,
         existing.id,
       );
@@ -638,9 +756,9 @@ class ReviewStore {
     const repoId = input.id || id();
     this.run(
       `INSERT INTO cr_repo (name, local_path, token_cipher, project_kind, default_depth, default_model, auto_review, skip_drafts,
-         skip_titles, skip_authors, only_targets, reply_mode, hidden, fix_mode, check_command, publish_mode, migrations_path, alert_channel,
+         skip_titles, skip_authors, only_targets, reply_mode, hidden, fix_mode, check_command, publish_mode, migrations_path, alert_channel, base_url,
          id, provider, owner, slug, created_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       ...values,
       repoId,
       input.provider,
@@ -655,8 +773,61 @@ class ReviewStore {
     this.run('UPDATE cr_repo SET hidden = ? WHERE id = ?', bool(hidden), repoId);
   }
 
+  /**
+   * A repository that moved to another forge: the same clone, settings and
+   * guidelines, now read from there.
+   *
+   * What it had on the old forge — pull requests, reviews, findings, drafts —
+   * is kept, but under a hidden repository of its own named after where it
+   * was: the new forge numbers its pull requests from one again, and #12 there
+   * is not #12 here. Mixed, a review of one would be shown as the other's.
+   */
+  moveRepo(repoId, { provider, baseUrl = null, owner, slug, token = null }) {
+    const before = this.get('SELECT * FROM cr_repo WHERE id = ?', repoId);
+    if (!before) throw new Error('That repository is gone.');
+    const archiveId = id();
+    const label = { BITBUCKET: 'Bitbucket', GITHUB: 'GitHub', FORGEJO: 'Forgejo' }[before.provider] ?? before.provider;
+    this.transaction(() => {
+      this.run('UPDATE cr_repo SET provider = ?, base_url = ?, owner = ?, slug = ?, token_cipher = COALESCE(?, token_cipher) WHERE id = ?',
+        provider, nul(cleanBaseUrl(baseUrl)), String(owner).trim(), String(slug).trim(), token ? this.secrets.encrypt(String(token).trim()) : null, repoId);
+      const columns = Object.keys(before).filter((column) => !['id', 'name', 'hidden', 'auto_review', 'moved_to'].includes(column));
+      this.run(
+        `INSERT INTO cr_repo (id, name, hidden, auto_review, moved_to, ${columns.join(', ')}) VALUES (?, ?, 1, 0, ?, ${columns.map(() => '?').join(', ')})`,
+        archiveId, `${before.name} (${label})`, repoId, ...columns.map((column) => before[column]),
+      );
+      for (const table of MOVED_WITH_A_REPO) this.run(`UPDATE ${table} SET repo_id = ? WHERE repo_id = ?`, archiveId, repoId);
+      /*
+       * What is about the clone and the sessions working in it — who is in it,
+       * their claims, the migration numbers — stays with the repository. What
+       * a session said about one pull request, and the files it touched there,
+       * are that pull request's and go with it. What was waiting to be
+       * reviewed was waiting on the old forge, and goes; a clash between old
+       * pull requests is worked out again from the new ones.
+       */
+      this.run('UPDATE cr_bus_touch SET repo_id = ? WHERE repo_id = ?', archiveId, repoId);
+      this.run('UPDATE cr_bus_message SET repo_id = ? WHERE repo_id = ? AND pr_id IS NOT NULL', archiveId, repoId);
+      this.run('DELETE FROM cr_pending_job WHERE repo_id = ?', repoId);
+      this.run('DELETE FROM cr_migration_clash WHERE repo_id = ?', repoId);
+      this.run('DELETE FROM cr_pr_meta WHERE repo_id = ?', repoId);
+      /*
+       * The archive is never read again, so what was open stays open for
+       * ever unless it says otherwise: it was moved. And it keeps no folder to
+       * watch and no room to tell — the live repository does that.
+       */
+      this.run("UPDATE cr_pr SET state = 'MOVED', closed_at = COALESCE(closed_at, ?) WHERE repo_id = ? AND state = 'OPEN'", now(), archiveId);
+      this.run('UPDATE cr_repo SET migrations_path = NULL, alert_channel = NULL WHERE id = ?', archiveId);
+      // What is kept per pull request, by key: `reminded:<repo>#<pr>` and the like.
+      for (const row of this.all("SELECT k FROM cr_pref WHERE instr(k, ? || '#') > 0", repoId)) {
+        this.run('UPDATE OR REPLACE cr_pref SET k = ? WHERE k = ?', row.k.split(`${repoId}#`).join(`${archiveId}#`), row.k);
+      }
+    });
+    return { repo: this.repo(repoId), archive: this.repo(archiveId) };
+  }
+
   /** Everything the repository owns goes with it; cascades cover reviews and findings, the rest by hand. */
   deleteRepo(repoId) {
+    // What it left on the forge it moved from goes with it: hidden, nobody could reach it — and it would hold the old address for ever.
+    for (const archive of this.all('SELECT id FROM cr_repo WHERE moved_to = ?', repoId)) this.deleteRepo(archive.id);
     this.transaction(() => {
       for (const table of ['cr_finding', 'cr_publication', 'cr_pr_comment', 'cr_local_note', 'cr_reply_draft', 'cr_pr', 'cr_pr_meta', 'cr_pr_approval', 'cr_pending_job', 'cr_guideline', 'cr_finding_fix', 'cr_bus_claim', 'cr_bus_touch', 'cr_migration_slot', 'cr_migration_clash']) {
         this.run(`DELETE FROM ${table} WHERE repo_id = ?`, repoId);
@@ -691,9 +862,96 @@ class ReviewStore {
    * as "not in the table": a PR first stored as history is not news.
    */
   /** What stands in the way of this branch landing, as of now. */
-  setConflicts(repoId, prId, paths) {
-    this.run('UPDATE cr_pr SET conflicts = ?, conflicts_at = ? WHERE repo_id = ? AND pr_id = ?',
-      paths == null ? null : JSON.stringify(paths), now(), repoId, Number(prId));
+  /** Why the last merge from here was refused (null: it was not, or it no longer matters). Survives a restart. */
+  setMergeRefusal(repoId, prId, refusal) {
+    this.run('UPDATE cr_pr SET merge_refusal = ? WHERE repo_id = ? AND pr_id = ?', refusal ? JSON.stringify(refusal) : null, repoId, Number(prId));
+  }
+
+  /** A merge scheduled on the forge for when the build passes, or null when there is none (any more). */
+  setAutoMerge(repoId, prId, autoMerge) {
+    this.run('UPDATE cr_pr SET auto_merge = ? WHERE repo_id = ? AND pr_id = ?', autoMerge ? JSON.stringify(autoMerge) : null, repoId, Number(prId));
+  }
+
+  /** The stances stored for a pull request were current at `at`: a refusal about approvals made before that is weighed against them. */
+  setStancesSeen(repoId, prId, at) {
+    this.run('UPDATE cr_pr SET stances_seen_at = ? WHERE repo_id = ? AND pr_id = ?', at, repoId, Number(prId));
+  }
+
+  /** What the stances just read were read against (see prRow `stancesBasis`). */
+  setStancesBasis(repoId, prId, basis) {
+    this.run('UPDATE cr_pr SET stances_basis = ? WHERE repo_id = ? AND pr_id = ?', basis ? JSON.stringify(basis) : null, repoId, Number(prId));
+  }
+
+  /**
+   * What each target branch of a repository requires, as last read:
+   * `{ "<provider>\u0000<branch>": {at, rules} }`. Kept so a restart still
+   * knows that `main` needs two approvals before any pull request into it is
+   * opened again; it goes with the repository's other list state on a move.
+   */
+  mergeRulesKept(repoId) {
+    return jsonObject(this.prMeta(repoId)?.merge_rules) ?? {};
+  }
+
+  setMergeRulesKept(repoId, kept) {
+    if (!this.prMeta(repoId)) this.setPrMeta(repoId, {});
+    this.run('UPDATE cr_pr_meta SET merge_rules = ? WHERE repo_id = ?', JSON.stringify(kept ?? {}), repoId);
+  }
+
+  /**
+   * The conflicts foreseen between open pull requests, as worked out: pair key
+   * (target, first and second commit) → files. Kept so a restart shows them at
+   * the first sweep without a merge-tree per pair again.
+   */
+  foreseenKept(repoId) {
+    return jsonObject(this.prMeta(repoId)?.foreseen) ?? {};
+  }
+
+  setForeseenKept(repoId, pairs) {
+    if (!this.prMeta(repoId)) this.setPrMeta(repoId, {});
+    this.run('UPDATE cr_pr_meta SET foreseen = ? WHERE repo_id = ?', JSON.stringify(pairs ?? {}), repoId);
+  }
+
+  /**
+   * What the forge last said about whether it merges, for one head. Kept: a
+   * GitHub list says nothing about it, so after a restart only the pull
+   * requests opened since had the forge's word.
+   */
+  setForgeMerge(repoId, prId, said) {
+    this.run('UPDATE cr_pr SET forge_merge = ? WHERE repo_id = ? AND pr_id = ?', said ? JSON.stringify(said) : null, repoId, Number(prId));
+  }
+
+  /** The target's build after the merge, as watched (see prRow.afterMerge). */
+  setAfterMerge(repoId, prId, value) {
+    this.run('UPDATE cr_pr SET after_merge = ? WHERE repo_id = ? AND pr_id = ?', value ? JSON.stringify(value) : null, repoId, Number(prId));
+  }
+
+  /** The pull requests of a repository whose target's build is watched or was seen red after their merge. */
+  afterMergeWatched(repoId) {
+    return this.all('SELECT * FROM cr_pr WHERE repo_id = ? AND after_merge IS NOT NULL', repoId).map(prRow);
+  }
+
+  /** How the build stands on a head, as the forge last said. */
+  setChecks(repoId, prId, checks) {
+    this.run('UPDATE cr_pr SET checks = ? WHERE repo_id = ? AND pr_id = ?', checks ? JSON.stringify(checks) : null, repoId, Number(prId));
+  }
+
+  /**
+   * The answer to "does it land", with the two commits it was worked out for.
+   *
+   * `askedAt` is when the refs it used were read. If the target was seen to
+   * move after that (another pull request merged into it), the answer is about
+   * the old target: it is kept as a guess but not stamped, so it reads
+   * "merges?" and is asked again — before, a sweep that had fetched just
+   * before a merge stamped its answer after staleConflictsInto cleared it, and
+   * the old answer passed for fresh for ten minutes. Returns whether stamped.
+   */
+  setConflicts(repoId, prId, paths, { shas = null, askedAt = null } = {}) {
+    const target = this.get('SELECT target FROM cr_pr WHERE repo_id = ? AND pr_id = ?', repoId, Number(prId))?.target;
+    const moved = target != null ? this.targetMovedAt.get(`${repoId}\0${target}`) : null;
+    const stamp = !(askedAt != null && moved != null && moved > askedAt);
+    this.run('UPDATE cr_pr SET conflicts = ?, conflicts_at = ?, conflicts_shas = ? WHERE repo_id = ? AND pr_id = ?',
+      paths == null ? null : JSON.stringify(paths), stamp ? now() : null, shas ? JSON.stringify(shas) : null, repoId, Number(prId));
+    return stamp;
   }
 
   /**
@@ -706,6 +964,7 @@ class ReviewStore {
    * minutes while it had seven conflicts.
    */
   staleConflictsInto(repoId, target, exceptPrId = null) {
+    this.targetMovedAt.set(`${repoId}\0${target}`, Date.now());
     this.run("UPDATE cr_pr SET conflicts_at = NULL WHERE repo_id = ? AND target = ? AND state = 'OPEN' AND pr_id IS NOT ?",
       repoId, String(target), exceptPrId == null ? null : Number(exceptPrId));
   }
@@ -756,15 +1015,15 @@ class ReviewStore {
     const before = this.get('SELECT first_seen_at, state FROM cr_pr WHERE repo_id = ? AND pr_id = ?', repoId, pr.id);
     const stamp = now();
     this.run(
-      `INSERT INTO cr_pr (repo_id, pr_id, title, author, source, target, head_sha, comments, updated_on, created_on, url, is_draft, state, description, first_seen_at, closed_at, fetched_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      `INSERT INTO cr_pr (repo_id, pr_id, title, author, source, target, head_sha, comments, updated_on, created_on, url, is_draft, state, description, first_seen_at, closed_at, fetched_at, author_email)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(repo_id, pr_id) DO UPDATE SET title=excluded.title, author=excluded.author, source=excluded.source, target=excluded.target,
          head_sha=CASE WHEN excluded.head_sha <> '' THEN excluded.head_sha ELSE cr_pr.head_sha END, comments=excluded.comments,
          updated_on=excluded.updated_on, created_on=CASE WHEN excluded.created_on <> '' THEN excluded.created_on ELSE cr_pr.created_on END,
          url=excluded.url, is_draft=excluded.is_draft, state=excluded.state,
          description=COALESCE(NULLIF(excluded.description, ''), cr_pr.description),
          closed_at=CASE WHEN excluded.state <> 'OPEN' THEN COALESCE(cr_pr.closed_at, excluded.closed_at) ELSE NULL END,
-         fetched_at=excluded.fetched_at`,
+         fetched_at=excluded.fetched_at, author_email=COALESCE(excluded.author_email, cr_pr.author_email)`,
       repoId,
       pr.id,
       pr.title ?? '',
@@ -782,6 +1041,7 @@ class ReviewStore {
       stamp,
       pr.state && pr.state !== 'OPEN' ? stamp : null,
       fetched ? stamp : null,
+      pr.authorEmail || null,
     );
     return !before;
   }
@@ -954,8 +1214,15 @@ class ReviewStore {
     return this.latestDone(repoId, prId) ?? reviewRow(this.get('SELECT * FROM cr_review WHERE repo_id = ? AND pr_id = ? ORDER BY created_at DESC LIMIT 1', repoId, prId));
   }
 
+  /**
+   * Whether this head was reviewed already. On a repository that moved forge,
+   * the same commit reviewed there counts too, whatever number it had: the
+   * branch did not change by moving, and the watch would otherwise pay for
+   * every open pull request again the first time it looks.
+   */
   existsForHead(repoId, prId, headSha) {
-    return Boolean(this.get('SELECT 1 FROM cr_review WHERE repo_id = ? AND pr_id = ? AND head_sha = ? LIMIT 1', repoId, prId, headSha));
+    if (this.get('SELECT 1 FROM cr_review WHERE repo_id = ? AND pr_id = ? AND head_sha = ? LIMIT 1', repoId, prId, headSha)) return true;
+    return Boolean(headSha && this.get('SELECT 1 FROM cr_review WHERE head_sha = ? AND repo_id IN (SELECT id FROM cr_repo WHERE moved_to = ?) LIMIT 1', headSha, repoId));
   }
 
   doneForHead(repoId, prId, headSha) {
@@ -1434,14 +1701,34 @@ class ReviewStore {
     return this.all('SELECT * FROM cr_finding_fix WHERE finding_id = ? ORDER BY created_at DESC', findingId).map(fixRow);
   }
 
+  /** The PRs of a repository with a fix committed and not taken out: the ones whose branch is worth a look. */
+  prsWithFixes(repoId) {
+    return new Set(this.all("SELECT DISTINCT pr_id FROM cr_finding_fix WHERE repo_id = ? AND state = 'COMMITTED' AND sha IS NOT NULL AND dropped_at IS NULL", repoId).map((row) => Number(row.pr_id)));
+  }
+
   fixesForPr(repoId, prId) {
     return this.all('SELECT * FROM cr_finding_fix WHERE repo_id = ? AND pr_id = ? ORDER BY created_at DESC', repoId, prId).map(fixRow);
   }
 
-  startFix({ findingId, reviewId, repoId, prId, branch, workspace, note = null, depth = null, prompt = null }) {
+  startFix({ findingId, reviewId, repoId, prId, branch, workspace, note = null, depth = null, prompt = null, automatic = false }) {
     const fixId = id();
-    this.run("INSERT INTO cr_finding_fix (id, finding_id, review_id, repo_id, pr_id, branch, state, workspace, created_at, note, depth, prompt) VALUES (?,?,?,?,?,?,'RUNNING',?,?,?,?,?)", fixId, findingId, reviewId, repoId, prId, branch, workspace, now(), nul(note), nul(depth), nul(prompt));
+    this.run("INSERT INTO cr_finding_fix (id, finding_id, review_id, repo_id, pr_id, branch, state, workspace, created_at, note, depth, prompt, automatic) VALUES (?,?,?,?,?,?,'RUNNING',?,?,?,?,?,?)", fixId, findingId, reviewId, repoId, prId, branch, workspace, now(), nul(note), nul(depth), nul(prompt), automatic ? 1 : null);
     return fixId;
+  }
+
+  /**
+   * A pushed fix the author's force-push took off the branch. Not "handed
+   * back" any more in any sense that matters — the pull request has not got it
+   * — so it reads as lost, with why, and its finding is opened by the caller.
+   */
+  fixLost(fixId, message) {
+    this.run("UPDATE cr_finding_fix SET lost_at = ?, state = 'LOST', error = ? WHERE id = ?", now(), String(message ?? '').slice(0, 1000), fixId);
+  }
+
+  /** What automatic mode spent on one pull request, and how many fixes it started there. */
+  automaticFixSpend(repoId, prId) {
+    const row = this.get('SELECT COUNT(*) AS n, COALESCE(SUM(cost_usd), 0) AS usd FROM cr_finding_fix WHERE repo_id = ? AND pr_id = ? AND automatic = 1', repoId, prId);
+    return { count: Number(row?.n ?? 0), usd: Number(row?.usd ?? 0) };
   }
 
   /** What the fix did while it ran, kept for after. */
@@ -1515,9 +1802,50 @@ class ReviewStore {
     this.run('UPDATE cr_finding_fix SET reply_error = ? WHERE id = ?', String(message).slice(0, 1000), fixId);
   }
 
+  fixCorrected(fixId, correctionId) {
+    this.run('UPDATE cr_finding_fix SET correction_id = ?, correction_error = NULL WHERE id = ?', String(correctionId), fixId);
+  }
+
+  fixCorrectionFailed(fixId, message) {
+    this.run('UPDATE cr_finding_fix SET correction_error = ? WHERE id = ?', String(message).slice(0, 1000), fixId);
+  }
+
+  /**
+   * Claims the "now on the branch" follow-up of a fix: true for the one caller
+   * that may post it, false when it was said (or is being said) already.
+   * `pending` until the post's id is known; a failed post gives the claim back.
+   */
+  claimLanded(fixId) {
+    return this.run('UPDATE cr_finding_fix SET landed_id = ? WHERE id = ? AND landed_id IS NULL', 'pending', fixId).changes === 1;
+  }
+
+  fixLanded(fixId, landedId) {
+    this.run('UPDATE cr_finding_fix SET landed_id = ? WHERE id = ?', landedId == null ? null : String(landedId), fixId);
+  }
+
   /** Committed, still in the workshop, not dropped — oldest first, which is the order they sit in the branch. */
   pendingReturn(repoId, prId) {
     return this.all("SELECT * FROM cr_finding_fix WHERE repo_id = ? AND pr_id = ? AND state = 'COMMITTED' AND returned_at IS NULL AND dropped_at IS NULL ORDER BY created_at", repoId, prId).map(fixRow);
+  }
+
+  /**
+   * The pull requests whose fixes may still want something of somebody: an
+   * open one with any fix, or any — merged, declined — with a fix still
+   * waiting in its workshop. Every fix of each, newest first, keyed
+   * `repoId#prId`: the board's "Fixes" list reads them in one go.
+   */
+  fixesInFlight() {
+    const rows = this.all(`SELECT f.* FROM cr_finding_fix f JOIN cr_pr p ON p.repo_id = f.repo_id AND p.pr_id = f.pr_id
+      WHERE p.state = 'OPEN' OR EXISTS (SELECT 1 FROM cr_finding_fix w WHERE w.repo_id = f.repo_id AND w.pr_id = f.pr_id AND w.state = 'COMMITTED' AND w.returned_at IS NULL AND w.dropped_at IS NULL)
+      ORDER BY f.created_at DESC`);
+    const out = new Map();
+    for (const row of rows) {
+      const fix = fixRow(row);
+      const key = `${fix.repoId}#${fix.prId}`;
+      if (!out.has(key)) out.set(key, []);
+      out.get(key).push(fix);
+    }
+    return out;
   }
 
   /**
@@ -1550,11 +1878,37 @@ class ReviewStore {
   }
 
   fixReplyIds(repoId, prId) {
-    return this.all('SELECT reply_id FROM cr_finding_fix WHERE repo_id = ? AND pr_id = ? AND reply_id IS NOT NULL', repoId, prId).map((row) => row.reply_id);
+    // The correction under a lost fix's answer is ours as much as the answer is: never read as a reply waiting on us.
+    return this.all('SELECT reply_id, correction_id, landed_id FROM cr_finding_fix WHERE repo_id = ? AND pr_id = ? AND (reply_id IS NOT NULL OR correction_id IS NOT NULL OR landed_id IS NOT NULL)', repoId, prId)
+      .flatMap((row) => [row.reply_id, row.correction_id, row.landed_id]).filter((one) => one && one !== 'before' && one !== 'pending');
+  }
+
+  /**
+   * The reviews whose automatic fixing the app went away under: one per pull
+   * request, read before orphanedFixes fails those rows, so the rest of each
+   * review's findings can be taken up again (FixEngine.resumeAutomatic).
+   */
+  orphanedAutomatic() {
+    return this.all("SELECT DISTINCT repo_id, pr_id, review_id FROM cr_finding_fix WHERE state = 'RUNNING' AND automatic = 1 AND review_id IS NOT NULL")
+      .map((row) => ({ repoId: row.repo_id, prId: row.pr_id, reviewId: row.review_id }));
   }
 
   /** Fixes that were running when the app went away never finish; they are failed so they can be retried. */
   orphanedFixes() {
+    /*
+     * A check running when the app went away never answered: marked as
+     * interrupted — not passed, not failed — so the files it left in the
+     * workshop are known to be its and set aside before the next fix, instead
+     * of refusing it as "changes no fix made".
+     */
+    this.run("UPDATE cr_finding_fix SET check_state = 'INTERRUPTED', check_output = 'Smart Terminal closed while the check was running.' WHERE check_state = 'RUNNING'");
+    /*
+     * A "now on the branch" follow-up claimed and never settled: the app went
+     * away mid-post. Given back, so the next look at the branch says it — held,
+     * it was never said at all. (Twice only if the forge took the post in the
+     * instant before the app went: the lesser harm.)
+     */
+    this.run("UPDATE cr_finding_fix SET landed_id = NULL WHERE landed_id = 'pending'");
     return Number(this.run("UPDATE cr_finding_fix SET state = 'FAILED', error = 'Smart Terminal closed while this fix was running.', finished_at = ? WHERE state = 'RUNNING'", now()).changes);
   }
 
@@ -1717,4 +2071,4 @@ class ReviewStore {
   }
 }
 
-module.exports = { ReviewStore, TASK_ASKER, MIGRATIONS, cleanFolder, repoRow, reviewRow, findingRow, commentRow, replyRow, prRow, fixRow };
+module.exports = { ReviewStore, TASK_ASKER, MIGRATIONS, cleanFolder, cleanBaseUrl, repoRow, reviewRow, findingRow, commentRow, replyRow, prRow, fixRow };

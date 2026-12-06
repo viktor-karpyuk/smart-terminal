@@ -4028,8 +4028,10 @@ button:focus-visible, [role='button']:focus-visible, .tab:focus-visible {
 .git-merge-chip.is-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
 .git-merge-chip.is-accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
 .git-merge-files { margin: 0; padding-left: 1.3em; font-family: var(--font-mono, ui-monospace, Menlo, monospace); color: var(--text-dim); }
+.git-merge-files .git-merge-chip { margin-left: 6px; font-family: system-ui, sans-serif; }
 .git-merge-error { padding: 6px 8px; border-radius: var(--r-md); background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--text); }
 .git-merge-risks { padding: 6px 8px; border-radius: var(--r-md); background: color-mix(in srgb, var(--git-new) 14%, transparent); }
+.git-merge-loses { color: var(--git-new); font-size: 12px; }
 .git-merge-busy { display: flex; align-items: center; gap: 10px; color: var(--text-dim); min-width: 0; }
 .git-merge-line { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-faint); font-size: var(--fs-xs); }
 .git-merge-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

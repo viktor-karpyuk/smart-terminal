@@ -31,6 +31,31 @@ const SIGNED_OUT = ['not logged in', 'please run /login', 'invalid api key'];
 /** Twenty minutes: the ceiling the original app put on every run. */
 const DEFAULT_TIMEOUT = 20 * 60 * 1000;
 
+/** Where a push from a run goes instead: a transport git does not have, so it fails, naming why. */
+const NO_PUSH = 'no-push-during-a-code-reviewer-run::';
+
+/**
+ * A run that may not push gets no way to: every push URL is rewritten to one
+ * that cannot work, for every git started under it (GIT_CONFIG_* is read by
+ * each git, through `sh -c`, `cd … &&`, `git -C`, `env`, a script — every
+ * spelling the Bash deny patterns miss). `pushInsteadOf` takes the longest
+ * matching prefix, so one entry per possible first character covers any URL
+ * or path. Fetching is untouched. What it does not cover — a remote with an
+ * explicit `pushurl` (a workshop or scratch copy is a fresh `clone --local`
+ * and has none), or a run that unsets the variables on purpose — the deny
+ * patterns still name. Added to any GIT_CONFIG_COUNT already there.
+ */
+function noPushEnv(env = {}) {
+  const had = /^\d+$/.test(String(env.GIT_CONFIG_COUNT ?? '')) ? Number(env.GIT_CONFIG_COUNT) : 0;
+  const firsts = [...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', '/', '.', '~', '_', '-', '[', '\\', ':', '@', '$'];
+  const out = { GIT_CONFIG_COUNT: String(had + firsts.length) };
+  firsts.forEach((first, index) => {
+    out[`GIT_CONFIG_KEY_${had + index}`] = `url.${NO_PUSH}.pushInsteadOf`;
+    out[`GIT_CONFIG_VALUE_${had + index}`] = first;
+  });
+  return out;
+}
+
 function buildArgs({ model, allowedTools = [], disallowedTools = [], schema, resume, mcpConfig }) {
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'dontAsk'];
   // Only the servers this run is given: the person's own MCP servers have no business in a fix.
@@ -209,6 +234,8 @@ class ClaudeRunner {
     delete env.ANTHROPIC_API_KEY;
     if (account.configDir) env.CLAUDE_CONFIG_DIR = account.configDir;
     env.PATH = await this.resolvePath(account.shell);
+    // A run told not to push (fixes, resolutions) cannot, however the command is spelled.
+    if ((options.disallowedTools ?? []).includes('Bash(git push*)')) Object.assign(env, noPushEnv(env));
     const binary = account.claudeCommand && account.claudeCommand.trim() ? account.claudeCommand.trim() : 'claude';
     const config = privateMcpConfig(options.mcpConfig);
     const args = buildArgs({ ...options, mcpConfig: config ? config.file : options.mcpConfig });
@@ -391,4 +418,4 @@ function orderAccounts(profiles, preferredId) {
   return out;
 }
 
-module.exports = { ClaudeRunner, buildArgs, parseEvent, whyEmpty, accountTrouble, orderAccounts, privateMcpConfig, DEFAULT_TIMEOUT };
+module.exports = { ClaudeRunner, buildArgs, noPushEnv, NO_PUSH, parseEvent, whyEmpty, accountTrouble, orderAccounts, privateMcpConfig, DEFAULT_TIMEOUT };

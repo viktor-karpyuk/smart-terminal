@@ -407,6 +407,7 @@ test('the reviewer routes by name, and asks only before what cannot be undone', 
   assert.match(H.needsConsent('review.decline', { prId: 7 }), /Decline pull request #7/);
   assert.match(H.needsConsent('review.deleteRepo', { repoName: 'App' }), /Stop reviewing App/);
   assert.match(H.needsConsent('review.discardWorkshop', { prId: 7 }), /commits are gone unless they were handed back/);
+  assert.match(H.needsConsent('review.discardWorkshop', { prId: 7, force: true, count: 2 }), /with the 2 fix\(es\) not handed back yet[\s\S]*findings come back/);
 });
 
 test('the reviewer\'s bus is readable from its panel and nothing more', () => {

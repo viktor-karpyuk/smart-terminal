@@ -1,10 +1,11 @@
 'use strict';
 
 /*
- * The reviewer end to end, on real git repositories in a temporary folder, with
- * a fake forge and a fake Claude runner. It needs `node:sqlite`, which arrived
- * in Node 22; on an older Node these tests say so and skip, and the app itself —
- * Electron's Node — always has it.
+ * The reviewer end to end on real git repositories in a temporary folder, with
+ * a fake forge and a fake Claude runner (see review-engine-helpers.js):
+ * reviews, publishing, the first fixes, merging, the database. It needs
+ * `node:sqlite`, which arrived in Node 22; on an older Node these tests say so
+ * and skip.
  */
 
 const test = require('node:test');
@@ -13,129 +14,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
-
-let sqlite = null;
-try {
-  sqlite = require('node:sqlite');
-} catch {
-  sqlite = null;
-}
-const skip = sqlite ? false : 'node:sqlite needs Node 22 or newer';
-
-process.env.GIT_AUTHOR_NAME = 'Test';
-process.env.GIT_AUTHOR_EMAIL = 'test@example.com';
-process.env.GIT_COMMITTER_NAME = 'Test';
-process.env.GIT_COMMITTER_EMAIL = 'test@example.com';
-
-/*
- * No test runs the real CLI. Every run is scripted; one that reaches the real
- * runner is a module holding its own reference to it, and it would spend from
- * whoever runs the suite. Caught here, loudly, instead.
- */
-require('../electron/review-claude').ClaudeRunner.prototype.run = async function realClaudeInATest(options) {
-  throw new Error(`A test reached the real Claude CLI (kind: ${options?.kind}). Script it instead.`);
-};
-
-const git = (cwd, ...args) => execFileSync('git', ['-c', 'init.defaultBranch=main', ...args], { cwd, encoding: 'utf8' }).trim();
-
-/** An origin, a clone of it with a feature branch pushed, and the PR that branch is. */
-function world() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'review-engine-'));
-  const origin = path.join(root, 'origin.git');
-  const seed = path.join(root, 'seed');
-  const clone = path.join(root, 'clone');
-  git(root, 'init', '--bare', origin);
-  git(root, 'clone', origin, seed);
-  fs.writeFileSync(path.join(seed, 'app.js'), 'function add(a, b) {\n  return a + b;\n}\n');
-  git(seed, 'add', '.');
-  git(seed, 'commit', '-m', 'base');
-  git(seed, 'push', 'origin', 'HEAD:main');
-  git(seed, 'checkout', '-b', 'feature');
-  fs.writeFileSync(path.join(seed, 'app.js'), 'function add(a, b) {\n  return a - b;\n}\n');
-  git(seed, 'commit', '-am', 'change');
-  git(seed, 'push', 'origin', 'feature');
-  git(root, 'clone', origin, clone);
-  const head = git(seed, 'rev-parse', 'HEAD');
-  return { root, origin, seed, clone, head };
-}
-
-/** A forge that remembers what was posted and answers what the test tells it to. */
-function fakeForge(state) {
-  let next = 100;
-  const client = {
-    listOpen: async () => ({ prs: state.prs.filter((pr) => pr.state === 'OPEN'), etag: null, notModified: false }),
-    search: async () => state.prs.filter((pr) => pr.state !== 'OPEN'),
-    get: async (prId) => state.prs.find((pr) => pr.id === prId) ?? null,
-    comments: async () => state.comments.slice(),
-    comment: async (prId, body) => post({ prId, body }),
-    reply: async (prId, parentId, body) => post({ prId, body, parentId }),
-    inline: async (prId, body, filePath, line) => post({ prId, body, inlinePath: filePath, inlineLine: line }),
-    approve: async () => state.calls.push('approve'),
-    unapprove: async () => state.calls.push('unapprove'),
-    requestChanges: async () => state.calls.push('requestChanges'),
-    undoRequestChanges: async () => state.calls.push('undoRequestChanges'),
-    decline: async (prId, reason) => state.calls.push(`decline:${reason}`),
-    merge: async (prId, options) => { state.calls.push(`merge:${options.strategy}`); return 'sha'; },
-    createPr: async (options) => { state.calls.push(`createPr:${options.source}->${options.destination}`); (state.created ??= []).push(options); return { id: 501, url: 'https://example.test/pr/501' }; },
-    commits: async () => { state.calls.push('commits'); return [{ sha: 'abc1234def', author: 'Ana', date: '2026-09-01', subject: 'from the provider', body: '' }]; },
-  };
-  function post(comment) {
-    const id = String(next++);
-    state.comments.push({ commentId: id, author: 'Reviewer', body: comment.body, inlinePath: comment.inlinePath ?? null, inlineLine: comment.inlineLine ?? null, deleted: false, createdOn: new Date(Date.now() + next).toISOString(), parentId: comment.parentId ?? null });
-    state.posted.push({ id, ...comment });
-    return { id, url: `https://example.test/${id}` };
-  }
-  return { of: () => client };
-}
-
-/** Claude, by script: each run is answered by the next function in the list. */
-function fakeClaude(script) {
-  const runs = [];
-  return {
-    runs,
-    run: async (options) => {
-      runs.push(options);
-      const answer = script.shift();
-      if (!answer) throw new Error(`no scripted answer for run ${runs.length} (${options.kind})`);
-      const result = await answer(options);
-      return { ok: true, text: '', stderr: '', structured: null, toolUses: 3, denials: [], limits: [], sessionId: 's', costUsd: 0.01, tokensIn: 1, tokensOut: 1, cacheRead: 0, cacheWrite: 0, accountName: 'Main', ...result };
-    },
-  };
-}
-
-function setup(script) {
-  const { ReviewService } = require('../electron/review-service');
-  const w = world();
-  const db = new sqlite.DatabaseSync(':memory:');
-  db.exec('PRAGMA foreign_keys = ON');
-  const forgeState = { prs: [], comments: [], posted: [], calls: [] };
-  const notes = [];
-  const events = [];
-  const service = new ReviewService({
-    db,
-    secrets: { encrypt: (text) => `enc:${text}`, decrypt: (cipher) => cipher.replace(/^enc:/, '') },
-    fetch: async () => { throw new Error('no network in tests'); },
-    profiles: { list: () => [{ id: 'p', name: 'Main' }] },
-    resolvePath: async () => process.env.PATH,
-    notify: (title, body) => notes.push(`${title} | ${body}`),
-    emit: (event) => events.push(event),
-    dataDir: w.root,
-    DatabaseSync: sqlite.DatabaseSync,
-  });
-  const forge = fakeForge(forgeState);
-  const claude = fakeClaude(script);
-  // The engines hold their own references; swap the network and the model underneath them.
-  for (const holder of [service, service.engine, service.fixer]) {
-    holder.forge = forge;
-    holder.claude = claude;
-  }
-  const repo = service.store.saveRepo({ name: 'Demo App', provider: 'GITHUB', owner: 'me', slug: 'demo', localPath: w.clone, token: 'secret' });
-  forgeState.prs.push({ id: 7, title: 'Subtract instead', author: 'Ana', sourceBranch: 'feature', targetBranch: 'main', headSha: w.head, state: 'OPEN', createdOn: '2026-09-01 10:00', updatedOn: '2026-09-02 10:00', approvedBy: [], changesRequestedBy: [] });
-  return { service, w, forgeState, claude, repo, notes, events, db };
-}
-
-const finding = (extra = {}) => ({ file: 'app.js', line: 2, severity: 'blocker', category: 'BUG', title: 'add subtracts', body: 'It returns a - b.', suggestion: 'return a + b;', ...extra });
+const { sqlite, skip, git, setup, finding, until, fixed } = require('./review-engine-helpers');
 
 test('a review: planned from the diff, read-only, findings stored, body rendered', { skip }, async () => {
   const { service, claude, repo, forgeState, notes } = setup([async () => ({ structured: { summary: 'One real bug.', findings: [finding()] } })]);
@@ -377,21 +256,12 @@ test('when the branch moved after the fixes were written, they are replayed on t
   assert.equal(moved.sha, tip, 'and the fix knows it');
 });
 
-/** Until a condition holds, for work the app starts and does not wait for (a fix written again). */
-async function until(check, ms = 5000) {
-  const started = Date.now();
-  while (!check()) {
-    if (Date.now() - started > ms) throw new Error('timed out waiting');
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
-
-test('a fix that no longer applies on the moved branch is taken out and written again, and the others still go', { skip }, async () => {
+test('a fix that no longer applies on the moved branch is taken out and named, the others still go, and it is written again only when asked', { skip }, async () => {
   const { service, repo, w, claude } = setup([
     async () => ({ structured: { summary: 's', findings: [finding(), finding({ file: 'b.js', line: 1, title: 'b missing' })] } }),
     async (options) => { fs.writeFileSync(path.join(options.cwd, 'app.js'), 'ours\n'); return { structured: { fixed: true, summary: 'ours' } }; },
     async (options) => { fs.writeFileSync(path.join(options.cwd, 'b.js'), 'b\n'); return { structured: { fixed: true, summary: 'b' } }; },
-    // The one that no longer fits, written again on the new code — told why.
+    // The one that no longer fits, written again on the new code when asked — told why.
     async (options) => {
       assert.match(options.prompt, /La rama avanzó[\s\S]*ya no aplica encima/);
       assert.equal(fs.readFileSync(path.join(options.cwd, 'app.js'), 'utf8'), 'theirs\n', 'on the author\'s code');
@@ -414,8 +284,8 @@ test('a fix that no longer applies on the moved branch is taken out and written 
   const given = await service.call('giveBack', { repoId: repo.id, prId: 7, push: true });
   assert.equal(given.ok, true, given.error);
   assert.equal(given.count, 1, 'the one that applies went');
-  assert.deepEqual(given.stuck.map((fix) => fix.id), [first.id]);
-  assert.equal(given.redoing, 1);
+  assert.deepEqual(given.stuck.map((fix) => [fix.id, fix.findingId]), [[first.id, one.id]]);
+  assert.equal(given.redoing, undefined, 'nothing is rewritten by itself');
   assert.equal(git(w.origin, 'rev-parse', 'refs/heads/feature~1'), theirs, 'on top of what the author pushed');
   assert.equal(git(w.origin, 'show', 'refs/heads/feature:b.js'), 'b');
   const stuck = service.store.fix(first.id);
@@ -424,10 +294,48 @@ test('a fix that no longer applies on the moved branch is taken out and written 
   assert.match(stuck.error, /no longer applies/);
   assert.ok(service.store.fix(second.id).returnedAt);
 
-  // Written again, on its own, behind the hand-back.
-  await until(() => service.store.fixesForFinding(one.id).some((fix) => fix.state === 'COMMITTED' && !fix.droppedAt));
+  // A hand-back spends no run of its own: the stuck one waits for "Write it again".
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(claude.runs.length, 3, 'no run started by the hand-back');
+  assert.equal(service.fixer.running().length, 0);
+  assert.equal(service.store.finding(one.id).closedAt, null, 'its finding is open again');
+  // Asked: written again on the new code.
+  const again = await service.call('refixLost', { fixId: first.id });
+  assert.equal(again.ok, true, again.error);
   assert.equal(claude.runs.length, 4);
   assert.equal(service.store.pendingReturn(repo.id, 7).length, 1, 'the new one waits to be handed back');
+});
+
+test('a fix on another finding catches the workshop up, and a waiting fix that no longer applies is taken out, not rewritten by itself', { skip }, async () => {
+  const { service, repo, w, claude } = setup([
+    async () => ({ structured: { summary: 's', findings: [finding(), finding({ file: 'b.js', line: 1, title: 'b missing' })] } }),
+    async (options) => { fs.writeFileSync(path.join(options.cwd, 'app.js'), 'ours\n'); return { structured: { fixed: true, summary: 'ours' } }; },
+    async (options) => {
+      assert.equal(fs.readFileSync(path.join(options.cwd, 'app.js'), 'utf8'), 'theirs\n', 'written on the author\'s new code, without the stuck fix');
+      fs.writeFileSync(path.join(options.cwd, 'b.js'), 'b\n');
+      return { structured: { fixed: true, summary: 'b' } };
+    },
+  ]);
+  await service.call('refreshPrs', { repoId: repo.id });
+  await service.call('review', { repoId: repo.id, prId: 7 });
+  const [one, two] = service.store.findingsForReview(service.store.latestDone(repo.id, 7).id);
+  const first = (await service.call('fix', { findingId: one.id })).fix;
+
+  git(w.seed, 'pull', '-q', 'origin', 'feature');
+  fs.writeFileSync(path.join(w.seed, 'app.js'), 'theirs\n');
+  git(w.seed, 'commit', '-am', 'same line');
+  git(w.seed, 'push', 'origin', 'HEAD:feature');
+
+  const second = (await service.call('fix', { findingId: two.id })).fix;
+  assert.equal(second.state, 'COMMITTED');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(claude.runs.length, 3, 'only the fix that was asked for ran');
+  assert.equal(service.fixer.running().length, 0);
+  const stuck = service.store.fix(first.id);
+  assert.equal(stuck.state, 'DROPPED');
+  assert.ok(stuck.stuckAt);
+  assert.equal(service.store.finding(one.id).closedAt, null, 'its finding is open again');
+  assert.ok(service.dashboard().fixBoard[0].items.some((item) => item.kind === 'stuck' && item.fixId === first.id), 'named on the board with "Write it again"');
 });
 
 test('a fix that was a merge is replayed by its first parent, and not at all when the tip already has what it merged', { skip }, async () => {
@@ -642,6 +550,142 @@ test('stances, decline and merge go to the forge and are remembered', { skip }, 
   assert.equal(service.store.pref('merge.strategy'), 'SQUASH');
 });
 
+test('a merge asks the forge first: merged meanwhile, new commits, a red build, and a timeout that did merge', { skip }, async () => {
+  const { service, repo, forgeState } = setup([]);
+  await service.call('refreshPrs', { repoId: repo.id });
+  const live = forgeState.prs[0];
+  const client = service.engine.forge.of(repo);
+
+  // New commits since it was loaded: nothing is merged, the board takes the new head, and the reason is kept for the view.
+  live.headSha = 'f'.repeat(40);
+  let out = await service.call('merge', { repoId: repo.id, prId: 7 });
+  assert.equal(out.ok, false);
+  assert.equal(out.refusal.reason, 'head-moved');
+  assert.match(out.error, /new commits/);
+  assert.equal(service.store.pr(repo.id, 7).headSha, live.headSha);
+  assert.ok(!forgeState.calls.some((call) => call.startsWith('merge')), 'the forge was not asked to merge');
+  // Said about the head the board now has, so it shows until somebody looks; a newer head makes it stale.
+  assert.equal(service.engine.mergeRefusal(repo.id, 7).reason, 'head-moved');
+  service.store.upsertPr(repo.id, { ...service.store.pr(repo.id, 7), headSha: 'e'.repeat(40) });
+  assert.equal(service.engine.mergeRefusal(repo.id, 7), null);
+  service.store.upsertPr(repo.id, { ...service.store.pr(repo.id, 7), headSha: live.headSha });
+
+  // A red build stops it, with what failed; "merge anyway" goes on past it.
+  client.checks = async () => ({ state: 'FAILED', failed: [{ name: 'ci/test', url: 'https://ci/1' }], pending: [], checks: [] });
+  out = await service.call('merge', { repoId: repo.id, prId: 7 });
+  assert.equal(out.refusal.reason, 'checks-failed');
+  assert.match(out.error, /ci\/test/);
+  const view = await service.call('pr', { repoId: repo.id, prId: 7 });
+  assert.equal(view.mergeRefusal.reason, 'checks-failed', 'the panel sees why');
+  assert.deepEqual(view.mergeRefusal.checks.map((one) => one.name), ['ci/test']);
+  // The author is told why, with what failed, from you.
+  const sent = [];
+  service.deliver = async (message) => { sent.push(message); return { ok: true }; };
+  assert.equal((await service.call('tellMergeRefusal', { repoId: repo.id, prId: 7 })).person.ok, true);
+  assert.equal(sent[0].voice, 'me');
+  assert.match(sent[0].body, /intenté mergear `feature` \(#7\) en `main` y no se pudo[\s\S]*El build falló en \w{7}: ci\/test\.[\s\S]*• ci\/test — https:\/\/ci\/1[\s\S]*Mirá el build/);
+  assert.ok(!/The build failed/.test(sent[0].body), 'the reason in the author\'s language, not the panel\'s English');
+
+  // The forge refuses with a reason: it is carried to the panel.
+  const merge = client.merge;
+  client.merge = async () => { throw Object.assign(new Error('The branch is behind.'), { reason: 'behind' }); };
+  out = await service.call('merge', { repoId: repo.id, prId: 7, ignoreChecks: true });
+  assert.equal(out.refusal.reason, 'behind');
+
+  // The merge call fails (a timeout), but the forge says it is merged: that is a merge.
+  client.merge = async () => { live.state = 'MERGED'; throw new Error('network timeout'); };
+  out = await service.call('merge', { repoId: repo.id, prId: 7, ignoreChecks: true });
+  assert.equal(out.ok, true, out.error);
+  assert.equal(service.store.pr(repo.id, 7).state, 'MERGED');
+  assert.equal(service.engine.mergeRefusal(repo.id, 7), null);
+  client.merge = merge;
+});
+
+test('a merge takes the head the card showed: a refresh between looking and pressing merges nothing new', { skip }, async () => {
+  const { service, repo, forgeState } = setup([]);
+  await service.call('refreshPrs', { repoId: repo.id });
+  const live = forgeState.prs[0];
+  const seen = service.store.pr(repo.id, 7).headSha;
+  const client = service.engine.forge.of(repo);
+  const sent = [];
+  const merge = client.merge;
+  client.merge = async (prId, options) => { sent.push(options.headSha); return merge(prId, options); };
+  // Somebody pushes, and the background refresh takes the new head before Merge is pressed: board and forge agree on it.
+  live.headSha = 'f'.repeat(40);
+  await service.call('refreshPrs', { repoId: repo.id });
+  assert.equal(service.store.pr(repo.id, 7).headSha, live.headSha);
+  let out = await service.call('merge', { repoId: repo.id, prId: 7, headSha: seen });
+  assert.equal(out.ok, false);
+  assert.equal(out.refusal.reason, 'head-moved');
+  assert.match(out.error, /New commits arrived .* since you looked .*Review them first/);
+  assert.ok(!forgeState.calls.some((call) => call.startsWith('merge')), 'the forge was not asked to merge');
+  // Pushed between pressing and the forge being asked: still the head looked at, not the one the forge has.
+  live.headSha = 'e'.repeat(40);
+  out = await service.call('merge', { repoId: repo.id, prId: 7, headSha: 'f'.repeat(40) });
+  assert.equal(out.refusal.reason, 'head-moved');
+  assert.match(out.error, /since you looked \(fffffff → eeeeeee\)/);
+  // Opened again on the head that is there now (a short sha is the same commit): that one is merged, and only it is sent.
+  out = await service.call('merge', { repoId: repo.id, prId: 7, headSha: 'eeeeeee', ignoreChecks: true });
+  assert.equal(out.ok, true, out.error);
+  assert.deepEqual(sent, ['e'.repeat(40)]);
+});
+
+test('Bitbucket takes no expected head: a merge whose head it could not confirm is not done', { skip }, async () => {
+  const { service, repo, forgeState } = setup([]);
+  await service.call('refreshPrs', { repoId: repo.id });
+  const seen = service.store.pr(repo.id, 7).headSha;
+  const stored = service.engine.requireRepo(repo.id);
+  service.engine.requireRepo = () => ({ ...stored, provider: 'BITBUCKET' });
+  const client = service.engine.forge.of(repo);
+  const get = client.get;
+  client.get = async () => { throw new Error('503'); };
+  const out = await service.call('merge', { repoId: repo.id, prId: 7, headSha: seen });
+  assert.equal(out.ok, false);
+  assert.equal(out.refusal.reason, 'network');
+  assert.ok(!forgeState.calls.some((call) => call.startsWith('merge')), 'the forge was not asked to merge');
+  client.get = get;
+});
+
+test('a refused merge and a red build are kept with the pull request: across a restart, and on the board', { skip }, async () => {
+  const { service, repo, db } = setup([]);
+  await service.call('refreshPrs', { repoId: repo.id });
+  const client = service.engine.forge.of(repo);
+  client.checks = async () => ({ state: 'FAILED', failed: [{ name: 'ci/test', url: 'https://ci/1' }], pending: [], checks: [{ name: 'ci/test' }] });
+  client.merge = async () => { throw Object.assign(new Error('Approvals missing.'), { reason: 'approvals' }); };
+  const out = await service.call('merge', { repoId: repo.id, prId: 7, ignoreChecks: true });
+  assert.equal(out.refusal.reason, 'approvals');
+  // Another store over the same database — what the app sees after a restart.
+  const { ReviewStore } = require('../electron/review-store');
+  const again = new ReviewStore(db, { encrypt: (t) => t, decrypt: (t) => t }).pr(repo.id, 7);
+  assert.equal(again.mergeRefusal.reason, 'approvals');
+  assert.equal(again.mergeRefusal.headSha, again.headSha);
+  // The build was read on the way (ignoreChecks only skips the stop), and the board rows carry both.
+  const board = await service.call('dashboard');
+  assert.equal(board.rows[0].pr.checks.state, 'FAILED');
+  assert.deepEqual(board.rows[0].pr.checks.failed, [{ name: 'ci/test', url: 'https://ci/1' }]);
+  assert.equal(board.rows[0].pr.mergeRefusal.reason, 'approvals');
+  // Opening the pull request reads the build too, so the board learns of it before anybody presses Merge.
+  client.checks = async () => ({ state: 'SUCCESS', failed: [], pending: [], checks: [{ name: 'ci/test' }] });
+  await service.engine.loadPr(repo.id, 7);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(service.store.pr(repo.id, 7).checks.state, 'SUCCESS');
+  // New commits make the refusal old news, and it is cleared from the store.
+  service.store.upsertPr(repo.id, { ...service.store.pr(repo.id, 7), headSha: 'e'.repeat(40) });
+  assert.equal(service.engine.mergeRefusal(repo.id, 7), null);
+  assert.equal(service.store.pr(repo.id, 7).mergeRefusal, null);
+});
+
+test('a pull request merged on the forge meanwhile is recorded as merged, not merged twice', { skip }, async () => {
+  const { service, repo, forgeState } = setup([]);
+  await service.call('refreshPrs', { repoId: repo.id });
+  forgeState.prs[0].state = 'MERGED';
+  const out = await service.call('merge', { repoId: repo.id, prId: 7 });
+  assert.equal(out.ok, true, out.error);
+  assert.equal(out.alreadyMerged, true);
+  assert.ok(!forgeState.calls.some((call) => call.startsWith('merge')));
+  assert.equal(service.store.pr(repo.id, 7).state, 'MERGED');
+});
+
 test('the verb table: unknown names do not run, tokens never leave, repositories are validated', { skip }, async () => {
   const { service, repo, w } = setup([]);
   assert.match((await service.call('nope')).error, /No such Code Reviewer action/);
@@ -657,7 +701,7 @@ test('the verb table: unknown names do not run, tokens never leave, repositories
   assert.equal(edited.ok, true, edited.error);
   const stored = service.store.repo(repo.id);
   assert.deepEqual([stored.name, stored.provider, stored.owner, stored.token], ['Renamed', 'GITHUB', 'me', 'secret'], 'provider, owner and slug are fixed; a blank token keeps the stored one');
-  assert.match((await service.call('openUrl', { url: 'file:///etc/passwd' })).error, /Only GitHub and Bitbucket/);
+  assert.match((await service.call('openUrl', { url: 'file:///etc/passwd' })).error, /Only links to the forges of your repositories/);
 });
 
 test('runs left running by a previous process are failed and queued, once', { skip }, async () => {
@@ -924,891 +968,4 @@ test('an incremental review whose PR row is behind the branch still reads the ne
   const second = await service.call('review', { repoId: repo.id, prId: 7 });
   assert.equal(second.ok, true, second.error);
   assert.match(claude.runs[1].prompt, new RegExp(`Commits nuevos a revisar: ${w.head}\\.\\.${newer}`), 'the range ends at what was fetched, not at the stale row');
-});
-
-// ---------------------------------------------------------------- reviews side by side
-
-/*
- * Reviewing one pull request must not stop you reviewing another.
- *
- * Nothing in the engine ever said otherwise — the claim it keeps is per pull
- * request, which is right, and two different ones were always free to run. The
- * limit was the panel: it marked itself busy under the bare key `review`, and
- * since that call resolves only when the whole review has finished, one running
- * review greyed out the button everywhere. These cover the two things that had
- * to become true underneath before that key could be per pull request.
- */
-test('reviews run several at a time, and the rest wait rather than being refused', async () => {
-  const { Semaphore } = require('../electron/review-engine');
-  const slots = new Semaphore(4);
-
-  let running = 0;
-  let mostAtOnce = 0;
-  const finished = [];
-  const release = [];
-
-  const runs = Array.from({ length: 7 }, (_, i) =>
-    slots.use(async () => {
-      running += 1;
-      mostAtOnce = Math.max(mostAtOnce, running);
-      await new Promise((resolve) => release.push(resolve));
-      running -= 1;
-      finished.push(i);
-    }),
-  );
-
-  // Let the first four take their slots…
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.strictEqual(mostAtOnce, 4, 'four at once, not one');
-
-  // …then let them go, and keep letting go of whoever moves up behind them.
-  // Draining once would only release the first four and leave the queue holding
-  // three promises nobody ever settles.
-  while (finished.length < 7) {
-    while (release.length) release.shift()();
-    await new Promise((resolve) => setImmediate(resolve));
-  }
-  await Promise.all(runs);
-
-  assert.strictEqual(finished.length, 7, 'and the other three ran, they did not fail');
-  assert.ok(mostAtOnce <= 4, 'never more than the slots allow');
-});
-
-/*
- * The one thing two reviews of the same repository must not do together. A
- * review reads by sha and never touches the working tree — except the fetch,
- * which writes refs, and two of those at once is how you get "cannot lock ref"
- * on a review that had nothing wrong with the code it was reading.
- */
-test('two reviews of one repository never fetch into it at the same time', async () => {
-  const { ReviewEngine } = require('../electron/review-engine');
-  const engine = Object.create(ReviewEngine.prototype);
-  engine.fetching = new Map();
-
-  let inside = 0;
-  let overlapped = false;
-  const order = [];
-  const fetch = (name, ms) =>
-    engine.inClone('/clone', async () => {
-      inside += 1;
-      if (inside > 1) overlapped = true;
-      await new Promise((resolve) => setTimeout(resolve, ms));
-      inside -= 1;
-      order.push(name);
-    });
-
-  await Promise.all([fetch('a', 20), fetch('b', 1), fetch('c', 1)]);
-  assert.strictEqual(overlapped, false, 'one at a time in one clone');
-  assert.deepStrictEqual(order, ['a', 'b', 'c'], 'and in the order they asked');
-
-  // A different clone is a different queue: one repository's fetch must not
-  // hold up another's. The count is read on the way *in*, since the short one
-  // is long finished by the time the slow one wakes up.
-  inside = 0;
-  let together = 0;
-  const enter = async (ms) => {
-    inside += 1;
-    together = Math.max(together, inside);
-    await new Promise((resolve) => setTimeout(resolve, ms));
-    inside -= 1;
-  };
-  await Promise.all([engine.inClone('/one', () => enter(15)), engine.inClone('/two', () => enter(1))]);
-  assert.strictEqual(together, 2, 'two clones do run together');
-});
-
-/*
- * A fetch that throws must not leave everyone behind it waiting on a promise
- * that will never settle — the queue has to survive the failure, while the
- * caller still sees it.
- */
-test('a failed fetch does not wedge the queue behind it', async () => {
-  const { ReviewEngine } = require('../electron/review-engine');
-  const engine = Object.create(ReviewEngine.prototype);
-  engine.fetching = new Map();
-
-  const boom = engine.inClone('/clone', async () => {
-    throw new Error('cannot lock ref');
-  });
-  await assert.rejects(boom, /cannot lock ref/, 'the caller is told');
-
-  const after = await engine.inClone('/clone', async () => 'ran anyway');
-  assert.strictEqual(after, 'ran anyway');
-});
-
-// ---------------------------------------------------------------- does it land
-
-/*
- * Whether a branch merges is asked of the clone, not of the provider: GitHub
- * answers `mergeable: null` while it works it out in the background, Bitbucket
- * does not answer at all, and the clone has both sides already the moment a
- * review has fetched them.
- *
- * `merge-tree --write-tree` performs the merge in the object database and
- * writes nothing to the working tree, so a clone somebody is using is not
- * disturbed by being asked.
- */
-test('a branch is told apart as merging, conflicting, or unanswerable', async () => {
-  const { ReviewGit } = require('../electron/review-git');
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-conflict-'));
-  try {
-    git(dir, 'init', '-q', '.');
-    git(dir, 'config', 'user.email', 'test@example.com');
-    git(dir, 'config', 'user.name', 'Test');
-    fs.writeFileSync(path.join(dir, 'shared.txt'), 'one\n');
-    fs.writeFileSync(path.join(dir, 'apart.txt'), 'untouched\n');
-    git(dir, 'add', '.');
-    git(dir, 'commit', '-qm', 'base');
-
-    // One branch that touches a different file, one that touches the same line.
-    git(dir, 'checkout', '-q', '-b', 'clean');
-    fs.writeFileSync(path.join(dir, 'apart.txt'), 'changed over here\n');
-    git(dir, 'commit', '-qam', 'elsewhere');
-
-    git(dir, 'checkout', '-q', 'main');
-    git(dir, 'checkout', '-q', '-b', 'clashing');
-    fs.writeFileSync(path.join(dir, 'shared.txt'), 'theirs\n');
-    git(dir, 'commit', '-qam', 'theirs');
-
-    git(dir, 'checkout', '-q', 'main');
-    fs.writeFileSync(path.join(dir, 'shared.txt'), 'ours\n');
-    git(dir, 'commit', '-qam', 'ours');
-
-    const g = new ReviewGit();
-    assert.deepStrictEqual(await g.conflicts(dir, 'main', 'clean'), [], 'a branch that lands says so with nothing');
-    assert.deepStrictEqual(await g.conflicts(dir, 'main', 'clashing'), ['shared.txt'], 'and one that does not names the file');
-
-    /*
-     * The case that made this need a test. A branch that does not exist exits
-     * 1 as well — the same code as "merged with conflicts" — so reading the
-     * exit code and parsing what follows reports a missing ref as a clean
-     * merge. `null` is "could not tell", and it is the one answer that must
-     * never be confused with "clean".
-     */
-    assert.strictEqual(await g.conflicts(dir, 'main', 'no-such-branch'), null);
-    assert.strictEqual(await g.conflicts(dir, 'main', ''), null);
-    assert.strictEqual(await g.conflicts(dir, '', 'clean'), null);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-/*
- * The author answers "no, and here is why", the reason holds, and you say so.
- *
- * Before this the only ways out of a published comment were a fix or a verify
- * run deciding for you — so a comment that was argued away stayed open for
- * ever, the readiness never reached 100%, and a number that can never be
- * reached is a number nobody reads. Settling it is one decision written as
- * one: it will not be fixed, here is why, and the thread is over.
- */
-test('a published comment the author argued away can be settled, and that raises the readiness', { skip }, async () => {
-  const { service, repo, forgeState } = setup([
-    async () => ({ structured: { summary: 'One real bug.', findings: [finding()] } }),
-  ]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  await service.call('publishAll', { repoId: repo.id, prId: 7 });
-
-  forgeState.comments.push({
-    commentId: '901', author: 'Ana', body: 'It is deliberate: callers pass b negated.',
-    inlinePath: 'app.js', inlineLine: 2, deleted: false, createdOn: new Date(Date.now() + 1e6).toISOString(), parentId: '100',
-  });
-  await service.call('loadPr', { repoId: repo.id, prId: 7 });
-
-  const before = await service.call('pr', { repoId: repo.id, prId: 7 });
-  const findingId = before.findings[0].id;
-  assert.ok(before.readiness.percent < 100);
-
-  const settled = await service.call('settleFinding', { findingId, note: 'Callers pass b negated — deliberate.' });
-  assert.equal(settled.ok, true);
-
-  const after = await service.call('pr', { repoId: repo.id, prId: 7 });
-  const one = after.findings[0];
-  assert.equal(one.resolution, 'WONT_FIX');
-  assert.equal(one.resolutionBy, 'YOU', 'a person decided it, not the verifier');
-  assert.equal(one.resolutionNote, 'Callers pass b negated — deliberate.');
-  assert.ok(one.closedAt, 'and the thread is over');
-  assert.ok(after.readiness.percent > before.readiness.percent, `${after.readiness.percent}% should be above ${before.readiness.percent}%`);
-  assert.equal(after.mergeBlocker, null, 'nothing is waiting on it any more');
-  assert.equal(after.threads[0].state, 'OK');
-
-  // And it is reversible: a commit that proves the answer wrong puts it back.
-  await service.call('settleFinding', { findingId, settled: false });
-  const back = await service.call('pr', { repoId: repo.id, prId: 7 });
-  assert.equal(back.findings[0].resolution, null);
-  assert.equal(back.findings[0].closedAt, null);
-  assert.equal(back.readiness.percent, before.readiness.percent);
-});
-
-test('a finding that was never published is dismissed, not settled', { skip }, async () => {
-  const { service, repo } = setup([async () => ({ structured: { summary: 'x', findings: [finding()] } })]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  const view = await service.call('pr', { repoId: repo.id, prId: 7 });
-  const refused = await service.call('settleFinding', { findingId: view.findings[0].id });
-  assert.equal(refused.ok, false);
-  assert.match(refused.error, /dismiss it instead/);
-});
-
-// ---------------------------------------------------------------- judging a fix before taking it
-
-/*
- * A fix is committed the moment the working tree is dirty. That answers "did
- * anything change" and nothing at all about whether it is any good — and the
- * commit message the tool writes ends with "revisá el diff antes de subirlo",
- * which the app then gave you nowhere to do. These are the four things a
- * person needs between a fix being written and it reaching their branch.
- */
-
-/** A review, a published-less finding, and a fix that rewrites app.js. */
-async function fixed(service, repo, { checkCommand } = {}) {
-  if (checkCommand !== undefined) service.store.saveRepo({ ...service.store.repo(repo.id), token: '', checkCommand });
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  const [f] = service.store.findingsForReview(service.store.latestDone(repo.id, 7).id);
-  return { finding: f, fix: (await service.call('fix', { findingId: f.id })).fix };
-}
-
-const writes = (text) => async (options) => {
-  fs.writeFileSync(path.join(options.cwd, 'app.js'), text);
-  return { structured: { fixed: true, summary: 'Put the plus back.', files: ['app.js'] } };
-};
-const reviewRun = async () => ({ structured: { summary: 's', findings: [finding()] } });
-
-test('the diff of a fix can be read in the app, file by file', { skip }, async () => {
-  const { service, repo } = setup([reviewRun, writes('function add(a, b) {\n  return a + b;\n}\n')]);
-  const { fix } = await fixed(service, repo);
-
-  const diff = await service.call('fixDiff', { fixId: fix.id });
-  assert.equal(diff.ok, true, diff.error);
-  assert.equal(diff.files.length, 1);
-  assert.equal(diff.files[0].path, 'app.js');
-  assert.ok(diff.files[0].lines.length, 'parsed into the lines the panel draws, not a raw patch');
-  assert.ok(diff.files[0].lines.some((line) => line.kind === 'ADDED' && /a \+ b/.test(line.text)));
-  assert.ok(diff.files[0].lines.some((line) => line.kind === 'REMOVED' && /a - b/.test(line.text)));
-
-  // And the same thing asked as "what does my clone not have yet".
-  const all = await service.call('workshopDiff', { repoId: repo.id, prId: 7 });
-  assert.equal(all.ok, true, all.error);
-  assert.deepEqual(all.files.map((file) => file.path), ['app.js']);
-});
-
-test('a repository can name a check, and a fix that fails it says so', { skip }, async () => {
-  const { service, repo } = setup([reviewRun, writes('function add(a, b) {\n  return a + b;\n}\n')]);
-  const { fix } = await fixed(service, repo, { checkCommand: 'grep -q "a + b" app.js' });
-  const passed = service.store.fix(fix.id);
-  assert.equal(passed.check.state, 'PASSED');
-
-  const second = setup([reviewRun, writes('function add(a, b) {\n  return a * b;\n}\n')]);
-  const bad = await fixed(second.service, second.repo, { checkCommand: 'grep -q "a + b" app.js' });
-  assert.equal(second.service.store.fix(bad.fix.id).check.state, 'FAILED');
-});
-
-test('a fix with no check command says nothing ran, which is not the same as passing', { skip }, async () => {
-  const { service, repo } = setup([reviewRun, writes('function add(a, b) {\n  return a + b;\n}\n')]);
-  const { fix } = await fixed(service, repo);
-  assert.equal(service.store.fix(fix.id).check, null);
-});
-
-test('a fix can be taken back out of the workshop, and its finding comes back', { skip }, async () => {
-  const { service, repo, w } = setup([reviewRun, writes('function add(a, b) {\n  return a + b;\n}\n')]);
-  const { finding: f, fix } = await fixed(service, repo);
-  const workshop = fix.workspace;
-  const before = git(workshop, 'rev-parse', 'HEAD~1');
-
-  const dropped = await service.call('dropFix', { fixId: fix.id });
-  assert.equal(dropped.ok, true, dropped.error);
-  assert.equal(dropped.how, 'reset', 'it was the tip, so the commit simply goes');
-  assert.equal(git(workshop, 'rev-parse', 'HEAD'), before);
-
-  const row = service.store.fix(fix.id);
-  assert.equal(row.state, 'DROPPED');
-  assert.ok(row.droppedAt);
-  assert.equal(service.store.pendingReturn(repo.id, 7).length, 0, 'nothing is waiting to be handed back any more');
-
-  const back = service.store.finding(f.id);
-  assert.equal(back.closedAt, null, 'the finding was closed because of that commit');
-  assert.equal(back.resolution, null);
-
-  // And the clone never saw any of it.
-  assert.throws(() => git(w.clone, 'rev-parse', '--verify', '--quiet', 'refs/heads/feature'));
-});
-
-test('fixes are handed back up to one commit, and the rest stay in the workshop', { skip }, async () => {
-  const { service, repo, w } = setup([
-    async () => ({ structured: { summary: 's', findings: [finding(), finding({ line: 1, title: 'name it better' })] } }),
-    writes('function add(a, b) {\n  return a + b;\n}\n'),
-    writes('function add(first, second) {\n  return first + second;\n}\n'),
-  ]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  const found = service.store.findingsForReview(service.store.latestDone(repo.id, 7).id);
-  const first = (await service.call('fix', { findingId: found[0].id })).fix;
-  const second = (await service.call('fix', { findingId: found[1].id })).fix;
-  assert.equal(service.store.pendingReturn(repo.id, 7).length, 2);
-
-  const given = await service.call('giveBack', { repoId: repo.id, prId: 7, upToFixId: first.id });
-  assert.equal(given.ok, true, given.error);
-  assert.equal(given.count, 1);
-  assert.equal(given.left, 1, 'the one on top of it stays behind');
-  assert.equal(git(w.clone, 'rev-parse', 'refs/heads/feature'), first.sha, 'the clone has the first commit and not the second');
-  assert.deepEqual(service.store.pendingReturn(repo.id, 7).map((row) => row.id), [second.id]);
-
-  // The rest follow later, and then the branches agree.
-  const rest = await service.call('giveBack', { repoId: repo.id, prId: 7 });
-  assert.equal(rest.count, 1);
-  assert.equal(git(w.clone, 'rev-parse', 'refs/heads/feature'), second.sha);
-});
-
-test('a retry is told what to do differently, and what the last attempt did', { skip }, async () => {
-  let secondPrompt = null;
-  const { service, repo } = setup([
-    reviewRun,
-    writes('function add(a, b) {\n  return a + b;\n}\n'),
-    async (options) => { secondPrompt = options.prompt; return { structured: { fixed: false, reason: 'nothing left' } }; },
-  ]);
-  const { finding: f, fix } = await fixed(service, repo);
-  await service.call('dropFix', { fixId: fix.id });
-  await service.call('fix', { findingId: f.id, note: 'No toques el DTO; el mapeo va en el servicio.' });
-
-  assert.match(secondPrompt, /LO QUE TE PIDIERON ESTA VEZ[\s\S]*No toques el DTO/);
-  assert.match(secondPrompt, /UN INTENTO ANTERIOR[\s\S]*Put the plus back/);
-  assert.equal(service.store.fixesForFinding(f.id)[0].note, 'No toques el DTO; el mapeo va en el servicio.');
-});
-
-test('the check command is kept on the repository, and an edit that omits it leaves it alone', { skip }, async () => {
-  const { service, repo } = setup([]);
-  const saved = await service.call('saveRepo', { repo: { ...service.store.repo(repo.id), token: '', checkCommand: 'npm run lint && npm test' } });
-  assert.equal(saved.repo.checkCommand, 'npm run lint && npm test');
-  assert.equal(service.store.repo(repo.id).checkCommand, 'npm run lint && npm test');
-
-  // An older form, or another caller, that does not carry the field must not erase it.
-  const { checkCommand, ...without } = service.store.repo(repo.id);
-  void checkCommand;
-  await service.call('saveRepo', { repo: { ...without, token: '' } });
-  assert.equal(service.store.repo(repo.id).checkCommand, 'npm run lint && npm test');
-
-  // Emptied on purpose, it goes.
-  await service.call('saveRepo', { repo: { ...service.store.repo(repo.id), token: '', checkCommand: '' } });
-  assert.equal(service.store.repo(repo.id).checkCommand, null);
-});
-
-/*
- * The pull request this was found on: the author answered a published comment,
- * then rebased. The next review could not be incremental — the reviewed commit
- * was gone from the branch — so it read everything afresh, found nothing, and
- * the comment with its answer disappeared from the screen: "0 findings, 100%",
- * and two answers nobody would ever see.
- */
-test('a review of rewritten history keeps the comments already on the pull request, and their answers', { skip }, async () => {
-  const { service, repo, forgeState, w } = setup([
-    async () => ({ structured: { summary: 's', findings: [finding()] } }),
-    async () => ({ structured: { summary: 'Nothing new.', findings: [] } }),
-  ]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  await service.call('publishAll', { repoId: repo.id, prId: 7 });
-  forgeState.comments.push({ commentId: '900', author: 'Ana', body: 'fixed it', inlinePath: 'app.js', inlineLine: 2, deleted: false, createdOn: new Date(Date.now() + 1e6).toISOString(), parentId: '100' });
-
-  // Rewritten, not added to: the reviewed commit is no longer in the branch.
-  fs.writeFileSync(path.join(w.seed, 'app.js'), 'function add(a, b) {\n  return a + b;\n}\n// done\n');
-  git(w.seed, 'commit', '-q', '--amend', '-am', 'change, rebased');
-  git(w.seed, 'push', '-q', '-f', 'origin', 'feature');
-  forgeState.prs[0].headSha = git(w.seed, 'rev-parse', 'HEAD');
-  await service.call('refreshPrs', { repoId: repo.id });
-
-  const second = await service.call('review', { repoId: repo.id, prId: 7 });
-  assert.equal(second.ok, true, second.error);
-  const view = await service.call('pr', { repoId: repo.id, prId: 7 });
-  assert.equal(view.done.headSha, forgeState.prs[0].headSha, 'the rebased commit is what was reviewed');
-  assert.equal(view.done.previousReviewId, null, 'a full review, as it has to be after a rebase');
-  assert.deepEqual(view.findings.map((one) => one.title), ['add subtracts'], 'the published comment came with it');
-  assert.equal(view.threads.length, 1);
-  assert.equal(view.threads[0].state, 'NEEDS_ANSWER', 'and the answer to it is still waiting on us');
-  assert.notEqual(view.readiness.percent, 100);
-});
-
-test('a comment verified as fixed on an earlier review is still in the conversation', { skip }, async () => {
-  const { service, repo, forgeState, w } = setup([
-    async () => ({ structured: { summary: 's', findings: [finding()] } }),
-    async () => ({ structured: { summary: 'Nothing new.', findings: [] } }),
-  ]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  await service.call('publishAll', { repoId: repo.id, prId: 7 });
-  const first = service.store.findingsForPr(repo.id, 7)[0];
-  service.store.setResolution(first.id, 'RESOLVED', 'fixed');
-  forgeState.comments.push({ commentId: '901', author: 'Ana', body: 'done, with a test', inlinePath: 'app.js', inlineLine: 2, deleted: false, createdOn: new Date(Date.now() + 1e6).toISOString(), parentId: '100' });
-  fs.writeFileSync(path.join(w.seed, 'app.js'), 'function add(a, b) {\n  return a + b;\n}\n');
-  git(w.seed, 'commit', '-q', '-am', 'fix');
-  git(w.seed, 'push', '-q', 'origin', 'feature');
-  forgeState.prs[0].headSha = git(w.seed, 'rev-parse', 'HEAD');
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7, forceFull: true });
-
-  const view = await service.call('pr', { repoId: repo.id, prId: 7 });
-  assert.equal(view.findings.length, 0, 'a settled comment stays with the review that published it');
-  assert.deepEqual(view.threads.map((thread) => [thread.title, thread.entries.map((entry) => entry.author)]), [['add subtracts', ['Ana']]]);
-});
-
-test('comments left behind before reviews adopted them are brought back once', { skip }, async () => {
-  const { service, repo } = setup([async () => ({ structured: { summary: 's', findings: [finding()] } })]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  await service.call('publishAll', { repoId: repo.id, prId: 7 });
-  // What the old code left: a newer finished review that knows nothing of the comment.
-  const later = service.store.startReview({ repoId: repo.id, prId: 7, prTitle: 't', headSha: 'f00', depth: 'LIGHT', kind: 'GENERIC', model: 'haiku', auto: true, prAuthor: 'Ana' });
-  service.store.finishReview(later, { body: 'nothing', costUsd: 0 });
-  assert.equal((await service.call('pr', { repoId: repo.id, prId: 7 })).findings.length, 0);
-
-  assert.equal(service.store.adoptAllLiveFindings(), 1);
-  assert.equal(service.store.adoptAllLiveFindings(), 0, 'twice is once');
-  assert.deepEqual((await service.call('pr', { repoId: repo.id, prId: 7 })).findings.map((one) => one.title), ['add subtracts']);
-});
-
-/*
- * A pull request whose comments were all answered and fixed read "0 findings"
- * once a later review found nothing new: the fixed ones stayed with the review
- * that published them. What the reviewer asked, and what became of it, stays listed.
- */
-test('findings of earlier reviews that were published, ruled on or closed stay listed; stale drafts do not', { skip }, async () => {
-  const { service, repo, w, forgeState } = setup([
-    async () => ({ structured: { summary: 's', findings: [finding(), finding({ title: 'a draft nobody published', line: 1 })] } }),
-    async () => ({ structured: { summary: 'Nothing new.', findings: [] } }),
-  ]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  const [published, draft] = service.store.findingsForPr(repo.id, 7);
-  await service.call('publishFinding', { findingId: published.id });
-  service.store.setResolution(published.id, 'RESOLVED', 'fixed by the author');
-
-  fs.writeFileSync(path.join(w.seed, 'app.js'), 'function add(a, b) {\n  return a + b;\n}\n');
-  git(w.seed, 'commit', '-q', '-am', 'fix');
-  git(w.seed, 'push', '-q', 'origin', 'feature');
-  forgeState.prs[0].headSha = git(w.seed, 'rev-parse', 'HEAD');
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7, forceFull: true });
-
-  const view = await service.call('pr', { repoId: repo.id, prId: 7 });
-  assert.deepEqual(view.findings, [], 'the latest review found nothing new');
-  assert.deepEqual(view.earlierFindings.map((one) => [one.title, one.resolution]), [['add subtracts', 'RESOLVED']],
-    'the fixed one is still there, as done; the draft it replaced is not');
-  assert.ok(!view.earlierFindings.some((one) => one.id === draft.id));
-  // And they count: the readiness weighs the inherited comment, fixed, instead of leaving it out.
-  const inherited = view.readiness.items.filter((item) => item.key === 'finding');
-  assert.equal(inherited.length, 1, 'the earlier review\'s comment is judged');
-  assert.equal(inherited[0].done, true);
-});
-
-test('the sidebar gets a count per repository, and nothing about a hidden one', { skip }, async () => {
-  const { service, repo, w } = setup([]);
-  const before = await service.call('sidebar');
-  assert.equal(before.ok, true, before.error);
-  assert.deepEqual(before.repos.map((one) => [one.name, one.open]), [['Demo App', 0]]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  const after = await service.call('sidebar');
-  assert.deepEqual(after.repos.map((one) => [one.id, one.open, one.readError]), [[repo.id, 1, false]]);
-  assert.equal(typeof after.waiting, 'number');
-  assert.equal(after.running, 0);
-  const other = service.store.saveRepo({ name: 'Hidden One', provider: 'GITHUB', owner: 'me', slug: 'hid', localPath: w.clone, token: 'secret' });
-  service.store.setHidden(other.id, true);
-  assert.deepEqual((await service.call('sidebar')).repos.map((one) => one.name), ['Demo App']);
-  assert.equal(JSON.stringify(after).includes('secret'), false);
-});
-
-test('conflicts: analyzed without changing anything, resolved in a copy, pushed only when asked, and the merge refused meanwhile', { skip }, async () => {
-  const analysis = { cause: 'main multiplied where the branch subtracted.', summary: 'Keep the branch.', files: [{ path: 'app.js', approach: 'OURS', what: 'both edited the return', proposal: 'keep a - b' }], risks: '' };
-  const { service, repo, w, forgeState } = setup([
-    async () => ({ structured: analysis }),
-    async ({ cwd }) => {
-      // The resolver writes the file the way the proposal says, markers gone.
-      fs.writeFileSync(path.join(cwd, 'app.js'), 'function add(a, b) {\n  return a - b;\n}\n// main wanted a * b\n');
-      return { structured: { resolved: true, summary: 'Kept the branch, noted main.', files: ['app.js'] } };
-    },
-  ]);
-  service.conflicts.claude = service.engine.claude;
-  // The target moves under the branch, on the same line.
-  git(w.seed, 'checkout', '-q', 'main');
-  fs.writeFileSync(path.join(w.seed, 'app.js'), 'function add(a, b) {\n  return a * b;\n}\n');
-  git(w.seed, 'commit', '-qam', 'multiply');
-  git(w.seed, 'push', '-q', 'origin', 'main');
-  await service.call('refreshPrs', { repoId: repo.id });
-  assert.deepEqual(await service.call('checkConflicts', { repoId: repo.id, prId: 7 }), ['app.js']);
-
-  let view = await service.call('pr', { repoId: repo.id, prId: 7 });
-  assert.equal(view.nextStep.action, 'conflicts-open');
-  assert.match(view.mergeBlocker, /conflict/);
-  assert.ok(view.readiness.percent < 100);
-  await assert.rejects(service.engine.merge(repo.id, 7, {}), /conflict/);
-  assert.ok(!forgeState.calls.some((call) => call.startsWith('merge')), 'the forge was never asked');
-
-  const before = git(w.clone, 'rev-parse', 'origin/feature');
-  const analyzed = await service.call('conflictsAnalyze', { repoId: repo.id, prId: 7 });
-  assert.equal(analyzed.job.state, 'PROPOSED');
-  assert.deepEqual(analyzed.job.paths, ['app.js']);
-  assert.match(analyzed.job.plan.cause, /multiplied/);
-  assert.equal(git(w.origin, 'rev-parse', 'feature'), before, 'analyzing pushed nothing');
-
-  const resolved = await service.call('conflictsResolve', { repoId: repo.id, prId: 7 });
-  assert.equal(resolved.job.state, 'RESOLVED');
-  assert.match(resolved.job.diff, /\+\/\/ main wanted a \* b/, 'the change the merge makes on the branch, to read before pushing');
-  assert.equal(git(w.origin, 'rev-parse', 'feature'), before, 'resolving pushed nothing either');
-
-  const pushed = await service.call('conflictsPush', { repoId: repo.id, prId: 7 });
-  assert.equal(pushed.ok, true, pushed.error);
-  assert.equal(git(w.origin, 'rev-parse', 'feature'), resolved.job.sha);
-  // A merge commit with both parents: the branch now contains main.
-  assert.equal(git(w.origin, 'rev-list', '--parents', '-n', '1', 'feature').split(' ').length, 3);
-  view = await service.call('pr', { repoId: repo.id, prId: 7 });
-  assert.deepEqual(view.pr.conflicts, []);
-  assert.equal(view.conflictJob.state, 'PUSHED');
-});
-
-test('conflicts: a resolution that leaves a marker is not committed', { skip }, async () => {
-  const { service, repo, w } = setup([
-    async () => ({ structured: { cause: 'c', summary: 's', files: [{ path: 'app.js', approach: 'COMBINE', what: '', proposal: 'p' }] } }),
-    async () => ({ structured: { resolved: true, summary: 'done, it says' } }),
-  ]);
-  service.conflicts.claude = service.engine.claude;
-  git(w.seed, 'checkout', '-q', 'main');
-  fs.writeFileSync(path.join(w.seed, 'app.js'), 'function add(a, b) {\n  return a * b;\n}\n');
-  git(w.seed, 'commit', '-qam', 'multiply');
-  git(w.seed, 'push', '-q', 'origin', 'main');
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('conflictsAnalyze', { repoId: repo.id, prId: 7 });
-  const result = await service.call('conflictsResolve', { repoId: repo.id, prId: 7 });
-  assert.match(result.error, /markers are still in app\.js/);
-  const job = (await service.call('pr', { repoId: repo.id, prId: 7 })).conflictJob;
-  assert.equal(job.state, 'PROPOSED', 'back to the proposal, to try again');
-  assert.match(job.error, /markers/);
-});
-
-test('re-check: a draft the author already fixed is dismissed, a published one resolved, one still true stays', { skip }, async () => {
-  const { service, repo } = setup([
-    async () => ({ structured: { summary: 's', findings: [finding(), finding({ line: 1, title: 'second' })] } }),
-    async ({ prompt }) => {
-      assert.match(prompt, /git show origin\/feature:<archivo>/, 'read from the branch, not the working tree');
-      assert.match(prompt, /Un comando por llamada/);
-      return { structured: { verdict: 'NOT_APPLICABLE', evidence: 'The file is V0669 now.' } };
-    },
-    async () => ({ structured: { verdict: 'STILL', evidence: 'Still returns a - b.' } }),
-    async () => ({ structured: { verdict: 'FIXED', evidence: 'Returns a + b on the tip.' } }),
-  ]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  const [draft, other] = service.store.findingsForPr(repo.id, 7);
-
-  const gone = await service.call('recheckFinding', { findingId: draft.id });
-  assert.equal(gone.verdict, 'NOT_APPLICABLE');
-  const after = service.store.finding(draft.id);
-  assert.ok(after.dismissedAt, 'a stale draft must not go out');
-  assert.match(after.resolutionNote, /V0669/);
-
-  await service.call('publishFinding', { findingId: other.id });
-  const still = await service.call('recheckFinding', { findingId: other.id });
-  assert.equal(still.verdict, 'STILL');
-  assert.equal(service.store.finding(other.id).resolution, 'UNRESOLVED');
-  assert.equal(service.store.finding(other.id).dismissedAt, null);
-
-  await service.call('recheckFinding', { findingId: other.id });
-  const fixed = service.store.finding(other.id);
-  assert.equal(fixed.resolution, 'RESOLVED');
-  assert.equal(fixed.dismissedAt, null, 'published: resolved, not dismissed');
-});
-
-test('a review whose every git command was refused is failed, not kept', { skip }, async () => {
-  const { service, repo } = setup([
-    async () => ({ bashUses: 2, denials: ['Bash(git fetch -q origin; git diff --stat x)', 'Bash(git -C /x diff)'], structured: { summary: 'I could not read it', findings: [finding()] } }),
-  ]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  const result = await service.call('review', { repoId: repo.id, prId: 7 });
-  assert.match(String(result.error ?? JSON.stringify(result)), /Every git command it tried was refused/);
-  assert.equal(service.store.findingsForPr(repo.id, 7).length, 0, 'none of what it said was kept');
-});
-
-test('commits are marked read or new, a rebased one is still read, and a commit names what it fixed', { skip }, async () => {
-  const { service, repo, w, forgeState } = setup([async () => ({ structured: { summary: 's', findings: [finding()] } })]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  let list = await service.call('commits', { repoId: repo.id, prId: 7 });
-  assert.equal(list.unreviewed, 0);
-  assert.equal(list.commits[0].reviewed.how, 'read');
-
-  // A new commit on the branch: one new, the reviewed one still read.
-  git(w.seed, 'checkout', '-q', 'feature');
-  fs.writeFileSync(path.join(w.seed, 'app.js'), 'function add(a, b) {\n  return a + b;\n}\n');
-  git(w.seed, 'commit', '-qam', 'fix the sign');
-  git(w.seed, 'push', '-q', 'origin', 'feature');
-  const fixSha = git(w.seed, 'rev-parse', 'HEAD');
-  forgeState.prs[0].headSha = fixSha;
-  await service.call('refreshPrs', { repoId: repo.id });
-  list = await service.call('commits', { repoId: repo.id, prId: 7 });
-  assert.equal(list.unreviewed, 1);
-  assert.deepEqual(list.commits.map((commit) => [commit.subject, Boolean(commit.reviewed)]), [['fix the sign', false], ['change', true]]);
-  assert.equal(list.sinceReview, 1, 'the marker where the review stopped, even with a short head');
-
-  // The verdict names the fixing commit; the list says so.
-  const [first] = service.store.findingsForPr(repo.id, 7);
-  service.store.setResolution(first.id, 'RESOLVED', 'fixed', 'VERIFY', fixSha.slice(0, 10));
-  list = await service.call('commits', { repoId: repo.id, prId: 7 });
-  assert.deepEqual(list.fixes.map((fix) => [fix.commit, fix.title]), [[fixSha.slice(0, 10), 'add subtracts']]);
-  service.store.setResolution(first.id, 'UNRESOLVED', 'not yet', 'VERIFY', fixSha);
-  assert.equal(service.store.finding(first.id).resolutionCommit, null, 'only a fix names a commit');
-
-  // Rebased: the reviewed change under a new hash is still read; the new one is still new.
-  git(w.seed, 'checkout', '-q', 'main');
-  fs.writeFileSync(path.join(w.seed, 'other.txt'), 'x\n');
-  git(w.seed, 'add', '.');
-  git(w.seed, 'commit', '-qm', 'main moves');
-  git(w.seed, 'push', '-q', 'origin', 'main');
-  git(w.seed, 'checkout', '-q', 'feature');
-  git(w.seed, 'rebase', '-q', 'main');
-  git(w.seed, 'push', '-qf', 'origin', 'feature');
-  forgeState.prs[0].headSha = git(w.seed, 'rev-parse', 'HEAD');
-  await service.call('refreshPrs', { repoId: repo.id });
-  list = await service.call('commits', { repoId: repo.id, prId: 7 });
-  assert.deepEqual(list.commits.map((commit) => [commit.subject, commit.reviewed && commit.reviewed.how]), [['fix the sign', null], ['change', 'rebased']]);
-});
-
-test('the author is told, by direct message from you, which files conflict and what the analysis found', { skip }, async () => {
-  const { service, repo } = setup([]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  const sent = [];
-  service.deliver = async (message) => {
-    sent.push(message);
-    return { ok: true };
-  };
-  await assert.rejects(service.tellConflicts(repo.id, 7), /nothing to tell/);
-  service.store.setConflicts(repo.id, 7, ['src/a.ts', 'src/b.ts']);
-  service.store.setPref(service.conflicts.key(repo.id, 7), JSON.stringify({
-    state: 'PROPOSED',
-    plan: { cause: 'KS-718 went into main as a squash.', summary: '', risks: 'Run the stock tests.', files: [{ path: 'src/a.ts', approach: 'THEIRS', what: '', proposal: 'take main' }] },
-  }));
-  const result = await service.call('tellConflicts', { repoId: repo.id, prId: 7 });
-  assert.equal(result.person.ok, true);
-  const [message] = sent;
-  assert.equal(message.voice, 'me', 'from you, never the bot');
-  assert.equal(message.to.handle, 'github:Ana');
-  assert.match(message.body, /`feature` \(#7\) ya no se puede mergear en `main`: 2 archivos/);
-  assert.match(message.body, /• `src\/a\.ts` — take main/);
-  assert.match(message.body, /• `src\/b\.ts`$/m);
-  assert.match(message.body, /Qué pasó: KS-718 went into main as a squash/);
-  assert.match(message.body, /Para probar después: Run the stock tests/);
-});
-
-
-test('a fix that needs another repository: the change made there in a copy, pushed as a new branch, a pull request opened', { skip }, async () => {
-  // The backend: its own origin and clone, configured as a second repository.
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'review-backend-'));
-  const origin = path.join(root, 'origin.git');
-  const seed = path.join(root, 'seed');
-  const clone = path.join(root, 'clone');
-  git(root, 'init', '--bare', origin);
-  git(root, 'clone', '-q', origin, seed);
-  fs.writeFileSync(path.join(seed, 'Dto.java'), 'class Dto { String id; }\n');
-  git(seed, 'add', '.');
-  git(seed, 'commit', '-qm', 'base');
-  git(seed, 'push', '-q', 'origin', 'HEAD:main');
-  git(root, 'clone', '-q', origin, clone);
-
-  const { service, repo, forgeState } = setup([
-    async () => ({ structured: { summary: 's', findings: [finding()] } }),
-    async ({ prompt }) => {
-      assert.match(prompt, /Estos repositorios también los tenemos: Backend/);
-      return { structured: { fixed: false, summary: '', reason: 'The backend has to return openedAt first.', elsewhere: [{ repo: 'Backend', change: 'Add `openedAt` to Dto and fill it.' }] } };
-    },
-    async ({ cwd, prompt }) => {
-      assert.match(prompt, /Add `openedAt` to Dto/);
-      assert.match(git(cwd, 'rev-parse', '--abbrev-ref', 'HEAD'), /^feature-for-demo-app$/);
-      fs.writeFileSync(path.join(cwd, 'Dto.java'), 'class Dto { String id; String openedAt; }\n');
-      return { structured: { title: 'Return openedAt in Dto', summary: 'Added the field.' } };
-    },
-  ]);
-  const backend = service.store.saveRepo({ name: 'Backend', provider: 'GITHUB', owner: 'me', slug: 'backend', localPath: clone, token: 'secret' });
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  const [first] = service.store.findingsForPr(repo.id, 7);
-  const fixed = await service.call('fix', { findingId: first.id });
-  assert.equal(fixed.fix.state, 'NOTHING');
-  assert.deepEqual(fixed.fix.elsewhere, [{ repo: 'Backend', change: 'Add `openedAt` to Dto and fill it.' }]);
-
-  let view = await service.call('pr', { repoId: repo.id, prId: 7 });
-  assert.equal(view.crossfixes[fixed.fix.id][0].known, true);
-
-  const prepared = await service.call('crossfixPrepare', { fixId: fixed.fix.id, index: 0 });
-  assert.equal(prepared.job?.state, 'PREPARED', JSON.stringify(prepared));
-  assert.equal(prepared.job.base, 'main', 'from the branch the original pull request targets');
-  assert.match(prepared.job.diff, /\+class Dto \{ String id; String openedAt; \}/);
-  assert.throws(() => git(origin, 'rev-parse', '--verify', 'feature-for-demo-app'), 'nothing pushed yet');
-
-  const opened = await service.call('crossfixPublish', { fixId: fixed.fix.id, index: 0 });
-  assert.equal(opened.prId, 501);
-  assert.equal(git(origin, 'rev-parse', 'feature-for-demo-app'), prepared.job.sha, 'the branch is on the backend');
-  assert.ok(forgeState.calls.includes('createPr:feature-for-demo-app->main'));
-  assert.match(forgeState.created[0].description, /Needed by Demo App #7/);
-  view = await service.call('pr', { repoId: repo.id, prId: 7 });
-  assert.equal(view.crossfixes[fixed.fix.id][0].job.state, 'OPENED');
-
-  // A repository nobody configured is said plainly, not guessed at.
-  service.store.setFixElsewhere(fixed.fix.id, [{ repo: 'Nowhere', change: 'x' }]);
-  assert.match((await service.call('crossfixPrepare', { fixId: fixed.fix.id, index: 0 })).error, /not one of the repositories configured here/);
-  assert.ok(backend.id);
-});
-
-test('publishing tells the channel once per batch, unless switched off; and the open comments can be asked for', { skip }, async () => {
-  const { service, repo } = setup([async () => ({ structured: { summary: 's', findings: [finding(), finding({ line: 1, title: 'second', severity: 'minor' })] } })]);
-  const sent = [];
-  service.deliver = async (message) => {
-    sent.push(message);
-    return { ok: true };
-  };
-  service.publishedSettleMs = 20;
-  service.store.setPref('announce.channel', 'code-review');
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  await service.call('publishAll', { repoId: repo.id, prId: 7 });
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  assert.equal(sent.length, 1, 'one message for the batch, not one per comment');
-  assert.equal(sent[0].to.channel, 'code-review');
-  assert.match(sent[0].title, /2 new comments to resolve on Demo App #7/);
-  assert.ok(sent[0].body.indexOf('add subtracts') < sent[0].body.indexOf('second'), 'the worst first');
-
-  // Asking for one, to the author, from you.
-  sent.length = 0;
-  const [first] = service.store.findingsForPr(repo.id, 7);
-  const one = await service.call('notifyFindings', { repoId: repo.id, prId: 7, findingId: first.id, person: true });
-  assert.equal(one.person.ok, true);
-  assert.equal(sent[0].voice, 'me');
-  assert.match(sent[0].title, /Please resolve this comment/);
-
-  // Every open one, in the channel; a resolved one is left out.
-  sent.length = 0;
-  service.store.setResolution(first.id, 'RESOLVED', 'fixed');
-  await service.call('notifyFindings', { repoId: repo.id, prId: 7, channel: true });
-  assert.doesNotMatch(sent[0].body, /add subtracts/);
-  assert.match(sent[0].body, /second/);
-
-  // Switched off: publishing says nothing.
-  service.store.setPref('announce.published', 'false');
-  sent.length = 0;
-  assert.equal((await service.announcePublished(repo.id, 7, [first.id])).why, 'off');
-  assert.equal(sent.length, 0);
-});
-
-test('a reminder is remembered on the board and restarts the clock, so the automatic one repeats only after its days', { skip }, async () => {
-  const { service, repo } = setup([async () => ({ structured: { summary: 's', findings: [finding()] } })]);
-  service.deliver = async () => ({ ok: true });
-  await service.call('refreshPrs', { repoId: repo.id });
-  await service.call('review', { repoId: repo.id, prId: 7 });
-  await service.call('publishAll', { repoId: repo.id, prId: 7 });
-  const [published] = service.store.findingsForPr(repo.id, 7);
-  // As if published four days ago, with the rule asking after three.
-  service.store.db.prepare('UPDATE cr_pr_comment SET created_on = ? WHERE repo_id = ?').run('2026-01-01T00:00:00Z', repo.id);
-  service.store.setPref('reminders.rules', JSON.stringify({ UNANSWERED: { mode: 'AUTO', days: 3 } }));
-  const dueBefore = service.due().filter((one) => one.prId === 7 && one.rule.id === 'UNANSWERED');
-  assert.equal(dueBefore.length, 1, 'waiting long enough: due');
-
-  await service.call('notifyFindings', { repoId: repo.id, prId: 7, person: true });
-  assert.ok(service.store.finding(published.id).followedUpAt, 'the comment is stamped');
-  const row = (await service.call('dashboard')).rows.find((one) => one.pr.id === 7);
-  assert.equal(row.reminded.how, 'author');
-  assert.equal(service.due().filter((one) => one.prId === 7 && one.rule.id === 'UNANSWERED').length, 0, 'just reminded: not due again until its days pass');
-});
-
-test('the author\'s Teams address, given from the reviewer, is matched to the name the forge uses', { skip }, async () => {
-  const { service, repo } = setup([]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  const matched = [];
-  service.matchPerson = (handle, address) => {
-    matched.push([handle, address]);
-    return { ok: true, person: { handle, address } };
-  };
-  assert.match((await service.call('matchAuthor', { repoId: repo.id, prId: 7, address: 'Mateo' })).error, /somebody@yourcompany\.com/);
-  const saved = await service.call('matchAuthor', { repoId: repo.id, prId: 7, address: ' ana@example.com ' });
-  assert.equal(saved.ok, true);
-  assert.deepEqual(matched, [['github:Ana', 'ana@example.com']], 'the same handle every message to them uses');
-});
-
-test('the author can be told with no comments open, and in the default room when none is named', { skip }, async () => {
-  const { service, repo } = setup([]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  const said = [];
-  service.deliver = async (message) => { said.push(message); return { ok: true }; };
-  service.deliveryState = () => ({ defaultChannel: true });
-
-  const out = await service.call('notifyFindings', { repoId: repo.id, prId: 7, channel: true, person: true });
-  assert.equal(out.channel.ok, true);
-  assert.equal(out.person.ok, true);
-  assert.match(said[0].title, /take a look/);
-  assert.equal(said[0].to.channel, 'the default room');
-  assert.deepEqual(said[0].to.mention, { handle: 'github:Ana', display: 'Ana' }, 'tagged, so they hear about it');
-  assert.equal(said[1].to.handle, 'github:Ana');
-  assert.ok(said.every((message) => message.byHand), 'somebody pressed this');
-
-  service.deliveryState = () => ({ defaultChannel: false });
-  assert.equal((await service.call('notifyFindings', { repoId: repo.id, prId: 7, channel: true })).channel.why, 'no-channel');
-});
-
-test('your own pull request tags nobody, and you are known by who signed in', { skip }, async () => {
-  const { service, repo } = setup([]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  const said = [];
-  service.deliver = async (message) => { said.push(message); return { ok: true }; };
-  service.deliveryState = () => ({ defaultChannel: true, signedInName: 'ana' });
-  await service.call('notifyFindings', { repoId: repo.id, prId: 7, channel: true });
-  assert.equal(said[0].to.mention, null);
-  service.deliveryState = () => ({ defaultChannel: true, signedInName: 'someone else' });
-  await service.call('notifyFindings', { repoId: repo.id, prId: 7, channel: true });
-  assert.equal(said[1].to.mention.display, 'Ana');
-});
-
-test('a notice says what it is for: a review, the merge, or whatever you write', { skip }, async () => {
-  const { service, repo } = setup([]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  const said = [];
-  service.deliver = async (message) => { said.push(message); return { ok: true }; };
-  service.deliveryState = () => ({ defaultChannel: false });
-  const tell = (args) => service.call('notifyFindings', { repoId: repo.id, prId: 7, person: true, ...args });
-
-  await tell({ reason: 'review' });
-  assert.match(said.at(-1).title, /^Please review .* #7$/);
-
-  service.store.setConflicts(repo.id, 7, ['src/a.js']);
-  await tell({ reason: 'merge', note: 'before Friday' });
-  assert.match(said.at(-1).title, /^Please resolve the merge conflict on .* #7$/);
-  assert.match(said.at(-1).body, /src\/a\.js[^]*before Friday/, 'the files, then what you added');
-
-  await tell({ reason: 'other', note: 'Can you pair on this?' });
-  assert.match(said.at(-1).title, /^About .* #7$/);
-  assert.match(said.at(-1).body, /Can you pair on this\?/);
-  assert.match((await tell({ reason: 'other', note: '  ' })).error, /Say what you need/, 'something else has to say what');
-
-  await tell({ reason: 'nonsense' });
-  assert.match(said.at(-1).title, /^Please take a look at/, 'an unknown reason is no reason');
-});
-
-test('telling several from a pull request: each privately, or one chat with all of them', { skip }, async () => {
-  const { service, repo } = setup([]);
-  await service.call('refreshPrs', { repoId: repo.id });
-  const said = [];
-  service.deliver = async (message) => { said.push(message); return { ok: true }; };
-  service.deliveryState = () => ({ defaultChannel: false });
-  service.personAddress = () => 'ana@example.com';
-
-  const apart = await service.call('notifyFindings', { repoId: repo.id, prId: 7, person: true, also: ['b@example.com', 'b@example.com', 'c@example.com'] });
-  assert.equal(apart.person.ok, true);
-  assert.deepEqual(apart.others.map((one) => one.address), ['b@example.com', 'c@example.com']);
-  assert.deepEqual(said.map((one) => one.to.email ?? one.to.handle), ['github:Ana', 'b@example.com', 'c@example.com']);
-  assert.ok(said.every((one) => one.byHand && one.voice === 'me' && !one.group));
-
-  said.length = 0;
-  const together = await service.call('notifyFindings', { repoId: repo.id, prId: 7, person: true, also: ['b@example.com'], together: true });
-  assert.equal(together.group.ok, true);
-  assert.deepEqual(said.map((one) => one.group), [['ana@example.com', 'b@example.com']], 'one message, one chat');
-
-  said.length = 0;
-  service.personAddress = () => null;
-  const unknown = await service.call('notifyFindings', { repoId: repo.id, prId: 7, person: true, also: ['b@example.com'], together: true });
-  assert.equal(unknown.person.why, 'no-address', 'the author is asked about, so the chat is not started without them');
-  assert.equal(said.length, 0);
 });

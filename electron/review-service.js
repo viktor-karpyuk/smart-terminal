@@ -16,18 +16,19 @@ function readJson(text) {
     return {};
   }
 }
-const { ReviewStore } = require('./review-store');
-const { Forge, parseRemote } = require('./review-forge');
-const { ReviewGit, personKey } = require('./review-git');
+const { ReviewStore, cleanBaseUrl, TASK_ASKER } = require('./review-store');
+const { Forge, parseRemote, parseHostRemote } = require('./review-forge');
+const { ReviewGit, personKey, knownForgeRemote, forgetForgeRemote, liveRemoteOfClone } = require('./review-git');
 const { ClaudeRunner, orderAccounts } = require('./review-claude');
-const { ReviewEngine } = require('./review-engine');
-const { FixEngine } = require('./review-fix');
+const { ReviewEngine, conflictsWantChecking } = require('./review-engine');
+const { FixEngine, AUTO_FIX_BUDGET_USD, AUTO_FIX_MAX_PER_REVIEW } = require('./review-fix');
 const { AutoReviewer } = require('./review-auto');
 const importer = require('./review-import');
 const { ReviewBus } = require('./review-bus');
 const { MigrationWatch, clashFor, clashSentence, foldersOf } = require('./review-migrations');
 const { ConflictResolver } = require('./review-conflicts');
 const { CrossFix } = require('./review-crossfix');
+const { AfterMerge } = require('./review-aftermerge');
 
 /**
  * Code Reviewer: the one door the panel knocks on.
@@ -43,9 +44,11 @@ const { CrossFix } = require('./review-crossfix');
  */
 
 const GUIDELINE_MAX = 60000;
+/** Before telling the author about conflicts the forge says are not there, ours is asked again unless this fresh. */
+const TELL_FORGE_RECHECK = 60 * 1000;
 
 class ReviewService {
-  constructor({ db, secrets, fetch, profiles, resolvePath, notify, emit, dataDir, pickFolder, openExternal, DatabaseSync, importSource, busServer, deliver, deliveryState, matchPerson, personAddress }) {
+  constructor({ db, secrets, fetch, profiles, resolvePath, notify, emit, dataDir, pickFolder, openExternal, DatabaseSync, importSource, busServer, deliver, deliveryState, matchPerson, personAddress, taskInfo, jenkins, redirectOf }) {
     this.emitRaw = emit ?? (() => {});
     this.store = new ReviewStore(db, secrets);
     this.profiles = profiles ?? { list: () => [] };
@@ -65,6 +68,11 @@ class ReviewService {
     this.deliver = deliver ?? (async () => ({ ok: false, why: 'no-delivery' }));
     this.deliveryState = deliveryState ?? (() => ({ installed: false, ready: false }));
     this.matchPerson = matchPerson ?? (() => ({ ok: false, why: 'no-delivery' }));
+    /** A Timelogbook task by its key, or why not. Set by main. */
+    this.taskInfo = taskInfo ?? (async () => ({ ok: false, why: 'no-timelogbook' }));
+    this.tasks = new Map();
+    /** Links the app itself was handed (a task's page), which may be opened as they are. */
+    this.openable = new Set();
     /** The Teams address somebody was matched to, by handle, or null. Set by main. */
     this.personAddress = personAddress ?? (() => null);
     /** Each clone's committers, name → email, read from its history now and then rather than on every draw. */
@@ -87,21 +95,25 @@ class ReviewService {
       }
       this.emitRaw(event);
     };
-    const notifier = (title, body) => {
+    // `place`, when given, is where a click on it goes: `{ view: 'pr', repoId, prId }`.
+    const notifier = (title, body, place) => {
       if (this.store.pref('notify.enabled', 'true') === 'false') return;
-      this.notifyRaw(title, body);
+      this.notifyRaw(title, body, place ?? null);
     };
-    this.forge = new Forge({ fetch });
+    this.forge = new Forge({ fetch, redirectOf });
+    /** The network as it is, for asking a server what it is; and the answers, by address. */
+    this.fetchRaw = fetch ?? globalThis.fetch;
+    this.forgejoHosts = new Map();
     this.git = new ReviewGit({ resolvePath: () => resolvePath() });
     this.claude = new ClaudeRunner({
       accounts: async () => orderAccounts(this.profiles.list(), this.store.pref('claude.profileId')),
       resolvePath: (shell) => resolvePath(shell),
       onUsage: (entry) => this.store.recordUsage(entry),
     });
-    this.engine = new ReviewEngine({ store: this.store, forge: this.forge, git: this.git, claude: this.claude, notify: notifier, emit: emitter });
+    this.engine = new ReviewEngine({ store: this.store, forge: this.forge, git: this.git, claude: this.claude, notify: notifier, emit: emitter, jenkins: jenkins ?? null });
     const workshops = path.join(dataDir, 'code-review', 'fixes');
     this.bus = new ReviewBus({ store: this.store, git: this.git, workshopRoot: workshops, emit: emitter });
-    this.fixer = new FixEngine({ store: this.store, forge: this.forge, git: this.git, claude: this.claude, engine: this.engine, root: workshops, notify: notifier, emit: emitter, bus: this.bus, busServer: busServer ?? (() => null) });
+    this.fixer = new FixEngine({ store: this.store, forge: this.forge, git: this.git, claude: this.claude, engine: this.engine, root: workshops, legacyRoots: [(importSource ?? importer.defaultSource()).fixesDir], notify: notifier, emit: emitter, bus: this.bus, busServer: busServer ?? (() => null) });
     /*
      * Published first, fixed second: a fix answers its finding's thread, and a
      * finding that is not on the pull request yet has no thread to answer in.
@@ -123,6 +135,7 @@ class ReviewService {
       // Read at the moment it is used, so a forge swapped in later (tests, a token changed) is the one that answers.
       forge: { of: (repo) => this.forge.of(repo) },
       scratch: path.join(dataDir, 'code-review', 'renumber'),
+      activity: this.engine.activity,
     });
     /*
      * Claude, asked for at the moment it is used rather than held: whatever
@@ -137,6 +150,8 @@ class ReviewService {
       engine: this.engine,
       scratch: path.join(dataDir, 'code-review', 'conflicts'),
       language: () => this.engine.language(),
+      // A clashing migration number is renumbered as a step of the same flow, with the repository's own plan.
+      migrations: this.migrations,
     });
     this.crossfix = new CrossFix({
       store: this.store,
@@ -146,8 +161,32 @@ class ReviewService {
       forge: { of: (repo) => this.forge.of(repo) },
       scratch: path.join(dataDir, 'code-review', 'crossfix'),
       language: () => this.engine.language(),
+      notify: notifier,
     });
-    this.engine.onBranches = (repoId) => this.migrations.check(repoId);
+    // A merge that turned its target red: fixed on a new branch from the target, or reverted, as a pull request of its own.
+    this.afterMerge = new AfterMerge({
+      store: this.store,
+      git: this.git,
+      claude,
+      engine: this.engine,
+      forge: { of: (repo) => this.forge.of(repo) },
+      crossfix: this.crossfix,
+      scratch: path.join(dataDir, 'code-review', 'aftermerge'),
+      language: () => this.engine.language(),
+    });
+    // After each read of a list: migration numbers, and the pull requests opened here for another repository's fix that just closed.
+    this.engine.onBranches = async (repoId) => {
+      await this.crossfix.sweep(repoId).catch(() => []);
+      // Conflict jobs of pull requests that closed or merge now, and their copies.
+      try {
+        this.conflicts.sweep(repoId);
+      } catch {
+        /* tidying; the list is read without it */
+      }
+      // A push or force-push under a workshop's fixes, said now (LOST, needs replaying) rather than at the next fix.
+      await this.fixer.watch(repoId).catch(() => []);
+      return this.migrations.check(repoId);
+    };
     /** Findings published, gathered per pull request so a batch is one message in the channel, not ten. */
     this.publishedBatches = new Map();
     this.engine.onPublished = (repoId, prId, findingId) => this.queuePublished(repoId, prId, findingId);
@@ -191,6 +230,8 @@ class ReviewService {
   start() {
     this.bus.sweep();
     this.store.orphanedRuns();
+    // Automatic fixing cut short is taken up again by the sweep (resumeAutomatic), within the same limits.
+    this.fixer.interrupted = this.store.orphanedAutomatic();
     this.store.orphanedFixes();
     // Comments a review of rewritten history left behind, before reviews adopted them.
     try {
@@ -264,6 +305,9 @@ class ReviewService {
       autoEnabled: prefs['auto.enabled'] !== 'false',
       autoInterval: Number(prefs['auto.interval.minutes'] ?? 10),
       autoMax: Number(prefs['auto.max.per.cycle'] ?? 3),
+      // What automatic fixing may spend on one pull request, and how many fixes it starts after one review.
+      autoFixBudget: Number(prefs['fix.auto.budget.usd'] ?? AUTO_FIX_BUDGET_USD),
+      autoFixMax: Number(prefs['fix.auto.max.per.review'] ?? AUTO_FIX_MAX_PER_REVIEW),
       followUpDays: Number(prefs['followup.days'] ?? 3),
       /*
        * The reminder rules and where they can be delivered.
@@ -397,9 +441,20 @@ class ReviewService {
     return { head: current.head, files: Object.keys(marks) };
   }
 
-  /** A file's content id on the PR's branch; '' when the branch does not have it (deleted). */
+  /** A file's content id on the PR's branch; '' when the branch does not have it (deleted), null when the clone has no remote on the forge. */
   async blobAt(repo, pr, file) {
-    return (await this.git.revParse(repo.localPath, `origin/${pr.sourceBranch}:${file}`)) ?? '';
+    const remote = await this.engine.remoteName(repo);
+    if (!remote) return null;
+    return (await this.git.revParse(repo.localPath, `${remote}/${pr.sourceBranch}:${file}`)) ?? '';
+  }
+
+  /**
+   * The clone's remote for the repository's forge (engine.remoteOf), whose
+   * `<remote>/<branch>` refs the PR's diff, files and commits are read from.
+   * Throws, naming the remote to add, when the clone has none there.
+   */
+  async refRemote(repo) {
+    return (await this.engine.remoteOf(repo)).name;
   }
 
   /** What a board row says about a pull request's migrations: how many, which numbers, whether any clashes. `null`: none, or not read yet. */
@@ -433,14 +488,14 @@ class ReviewService {
    * `refresh` fetches the open branches first, for an answer about now.
    */
   async migrationInventory({ repoId = null, refresh = false } = {}) {
-    const repos = this.store.repos().filter((repo) => foldersOf(repo).length && repo.localPath && (!repoId || repo.id === repoId));
+    const repos = this.store.repos().filter((repo) => !repo.movedTo && foldersOf(repo).length && repo.localPath && (!repoId || repo.id === repoId));
     const out = [];
     for (const repo of repos) {
       let error = null;
       try {
         if (refresh) {
           const branches = [...new Set(this.store.prs(repo.id, { states: ['OPEN'] }).flatMap((pr) => [pr.targetBranch, pr.sourceBranch]).filter((one) => one && !/^[-+]|:/.test(one)))];
-          if (branches.length) await this.git.fetch(repo.localPath, ...branches);
+          if (branches.length) await this.engine.fetchLive(repo, ...branches);
         }
         if (refresh || !this.migrations.inventory(repo.id)) await this.migrations.check(repo.id);
       } catch (caught) {
@@ -457,6 +512,31 @@ class ReviewService {
         clashes: this.store.migrationClashes(repo.id).map((clash) => ({ key: clash.number, members: clash.members, notifyResult: clash.notifyResult })),
         error,
       });
+    }
+    return out;
+  }
+
+  /**
+   * The open pull requests this one will clash with once either merges: the
+   * conflicts foreseen in the clone (engine.predictedOf), and the ones git
+   * never sees — another open pull request adding a migration with the same
+   * number (`clash.with`, not the target's: that one is a clash now, not a
+   * foreseen one). One entry per pull request; `migration` names the numbers and
+   * `migrationFiles` the other's files.
+   */
+  foreseenOf(repoId, prId, clash = null) {
+    const out = (this.engine.predictedOf?.(repoId, prId) ?? []).map((one) => ({ ...one }));
+    for (const other of clash?.with ?? []) {
+      if (other.prId === null || other.prId === undefined) continue;
+      let entry = out.find((one) => Number(one.prId) === Number(other.prId));
+      if (!entry) {
+        const pr = this.store.pr(repoId, other.prId);
+        entry = { prId: other.prId, title: pr?.title ?? '', author: pr?.author ?? null, files: [], landed: Boolean(pr && pr.state !== 'OPEN') };
+        out.push(entry);
+      }
+      entry.migration = [...new Set([...(entry.migration ?? []), String(other.number)])];
+      // Apart from `files`: those are the files git will stop on; these merge without a word.
+      entry.migrationFiles = [...new Set([...(entry.migrationFiles ?? []), other.path])];
     }
     return out;
   }
@@ -483,8 +563,19 @@ class ReviewService {
         const fixing = runs.some((run) => run.kind === 'fix');
         const clash = pr.state === 'OPEN' ? clashFor(pr.id, clashesOf(pr.repoId)) : null;
         const flags = rules.prFlags(pr, { ...fact, reviewing, fixing, migrationClash: Boolean(clash) });
+        const open = pr.state === 'OPEN';
+        // Whether it can merge, judged once for the board, the PR's doors (mergeStatus) and the bot alike.
+        const { hold, forgeMerge, refusal, behind, blocked } = open
+          ? this.mergeState(repo, pr, { clash, reviewed: Boolean(fact.reviewId) })
+          : { hold: null, forgeMerge: null, refusal: null, behind: null, blocked: null };
         const blocker = rules.mergeBlocker({
           migrationClash: clashSentence(clash),
+          // The board said "ready" over a branch in conflict: the PR screen counted them, the rows did not.
+          conflicts: rules.conflictCount(pr),
+          forgeConflicts: forgeMerge?.disagreement?.blocks ? forgeMerge.disagreement.message : null,
+          targetBranch: pr.targetBranch,
+          // The refusal the forge gave still standing outranks what was foreseen: never "ready" beside "Merge refused".
+          mergeHeld: refusal ?? hold ?? null,
           prHeadSha: pr.headSha,
           reviewHeadSha: fact.reviewedSha,
           hasReview: Boolean(fact.reviewId),
@@ -499,7 +590,10 @@ class ReviewService {
           repoId: pr.repoId,
           repoName: repo.name,
           provider: repo.provider,
-          pr,
+          behind,
+          blocked,
+          // A refusal the build or a conflict check has since answered is not shown as still standing.
+          pr: pr.mergeRefusal ? { ...pr, mergeRefusal: refusal } : pr,
           flags,
           rank: rules.rowRank(flags),
           mine: flags.some((flag) => rules.FLAGS[flag]?.mine),
@@ -533,6 +627,13 @@ class ReviewService {
             step: run.lines.length ? run.lines[run.lines.length - 1] : null,
           })),
           mergeBlocker: blocker,
+          mergeHold: hold,
+          // The forge's own "does it merge", and how it sits beside ours.
+          forgeMerge,
+          // Other open pull requests into the same target it will conflict with once either merges (worked out in the clone).
+          foreseen: open ? this.foreseenOf(pr.repoId, pr.id, clash) : [],
+          // "1/2 approvals", when the target requires some and the stances still match what the forge shows.
+          approvals: open ? this.engine.approvalCount?.(pr.repoId, pr.id) ?? null : null,
           migrationClash: clash,
           // Every migration it adds, clashing or not, so the board says it the moment one appears.
           migrations: pr.state === 'OPEN' ? this.migrationSummary(pr.repoId, pr.id) : null,
@@ -628,7 +729,7 @@ class ReviewService {
     }
 
     const delivered = await this.deliver(
-      reminders.asMessage(found, { row: found.row, provider: repo.provider, me: settings.me }),
+      reminders.asMessage(found, { row: found.row, provider: repo.provider, me: settings.me, emailFor: (who) => this.authorTo(repo, found.row.pr, who).email ?? null }),
     );
     if (delivered?.ok || posted?.ok) {
       // The open comments' clocks start again from here: the next one is due in the rule's days, not at the next sweep.
@@ -707,11 +808,12 @@ class ReviewService {
     const pr = this.store.pr(repoId, prId);
     const channel = this.channelFor(repo);
     if (!repo || !pr || !channel) return { ok: false, why: channel ? 'gone' : 'no-channel' };
-    const findings = findingIds.map((id) => this.store.finding(id)).filter(Boolean);
+    // A finding that went with the repository's old pull requests when it moved forge is not about this #N.
+    const findings = findingIds.map((id) => this.store.finding(id)).filter((one) => one && one.repoId === repoId);
     if (!findings.length) return { ok: false, why: 'gone' };
     const message = findingsMessage({ repo, pr, findings, intro: `${findings.length} new comment${findings.length === 1 ? '' : 's'} to resolve on ${repo.name} #${pr.id}` });
     try {
-      return await this.deliver({ ...message, to: { channel }, key: `code-review:${repoId}:${prId}:published:${findings.map((one) => one.id).sort().join(',')}`, level: 'normal' });
+      return await this.deliver({ ...message, to: { channel }, key: `code-review:${repoId}:${reminders.prTag(repo, prId)}:published:${findings.map((one) => one.id).sort().join(',')}`, level: 'normal' });
     } catch (error) {
       return { ok: false, why: 'failed', detail: String(error?.message ?? error) };
     }
@@ -755,24 +857,25 @@ class ReviewService {
     const out = { channel: null, person: null };
     // Pressed by somebody, so the webhook there always was will do when no room is named.
     const where = this.channelFor(repo) || (this.deliveryState().defaultChannel ? 'the default room' : '');
-    const provider = String(repo.provider ?? 'forge').toLowerCase();
     if (channel) {
       // Tagged, so the author is told: a post nobody is named in is a post for whoever looks.
       out.channel = where
-        ? await this.deliver({ ...message, to: { channel: where, mention: this.isMe(pr.author) ? null : { handle: `${provider}:${pr.author}`, display: pr.author } }, level: 'urgent', key: null }).catch((error) => ({ ok: false, why: 'failed', detail: String(error?.message ?? error) }))
+        ? await this.deliver({ ...message, to: { channel: where, mention: this.isMe(pr.author) ? null : this.authorTo(repo, pr) }, level: 'urgent', key: null }).catch((error) => ({ ok: false, why: 'failed', detail: String(error?.message ?? error) }))
         : { ok: false, why: 'no-channel' };
     }
     const failed = (error) => ({ ok: false, why: 'failed', detail: String(error?.message ?? error) });
-    const others = [...new Set(also.map((one) => String(one).trim()).filter(Boolean))];
     const direct = { ...message, voice: 'me', level: 'urgent', key: null };
-    const author = { handle: `${provider}:${pr.author}`, display: pr.author };
+    const author = this.authorTo(repo, pr);
+    const authorKnown = person ? this.personAddress(author.handle, author.email) : null;
+    // Each once, whatever the case it was typed in, and the author not again among the others.
+    const seen = new Set(authorKnown ? [authorKnown.toLowerCase()] : []);
+    const others = also.map((one) => String(one).trim()).filter((one) => one && !seen.has(one.toLowerCase()) && seen.add(one.toLowerCase()));
     if (together && others.length + (person ? 1 : 0) > 1) {
       // One chat with all of them. The author has to be known first: it is asked, not skipped.
-      const authorAddress = person ? this.personAddress(`${provider}:${pr.author}`) : null;
-      if (person && !authorAddress) {
+      if (person && !authorKnown) {
         out.person = { ok: false, why: 'no-address' };
       } else {
-        const group = [...(authorAddress ? [authorAddress] : []), ...others];
+        const group = [...(authorKnown ? [authorKnown] : []), ...others];
         out.group = await this.deliver({ ...direct, group, to: { email: group[0] } }).catch(failed);
       }
     } else {
@@ -808,7 +911,7 @@ class ReviewService {
         links: pr.url ? [{ text: 'Open the pull request', url: pr.url }] : [],
         // Its own key per pull request and per head, so starting a review of the
         // same commit twice says it once — and a new commit is news again.
-        key: `code-review:${repoId}:${pr.id}:${kind}:${pr.headSha ?? ''}`,
+        key: `code-review:${repoId}:${reminders.prTag(repo, pr.id)}:${kind}:${pr.headSha ?? ''}`,
         level: 'normal',
       });
     } catch (error) {
@@ -963,13 +1066,12 @@ class ReviewService {
     }
 
     if (to.person) {
-      const provider = String(repo.provider ?? 'forge').toLowerCase();
       const who = to.person === true ? pr.author : to.person;
       out.person = await this.deliver({
         ...shared,
         // You, in your own words: from your account, never from the bot.
         voice: 'me',
-        to: { handle: `${provider}:${who}`, display: who },
+        to: this.authorTo(repo, pr, who),
       }).catch((error) => ({ ok: false, why: 'failed', detail: String(error?.message ?? error) }));
     }
 
@@ -984,26 +1086,293 @@ class ReviewService {
    * what happened and what each file needs, which is the part that saves them
    * the hour. Sent as you, by direct message, like anything said from here.
    */
-  async tellConflicts(repoId, prId, { note = '' } = {}) {
-    const pr = this.store.pr(repoId, prId);
+  async tellConflicts(repoId, prId, { note = '', anyway = false } = {}) {
+    let pr = this.store.pr(repoId, prId);
     if (!pr) throw new Error('That pull request is gone.');
-    const paths = Array.isArray(pr.conflicts) ? pr.conflicts : [];
-    if (!paths.length) throw new Error('This pull request merges: there is nothing to tell.');
+    if (pr.state && pr.state !== 'OPEN') throw new Error(`#${pr.id} is ${String(pr.state).toLowerCase()}: there is nothing to tell.`);
+    /*
+     * An answer from before the branch or its target moved is asked again
+     * first: telling somebody to fix conflicts their last push (or another
+     * merge into the target) already took away is the message that costs trust.
+     */
+    if (conflictsWantChecking(pr)) {
+      await this.engine.checkConflicts(repoId, prId, { fetch: true }).catch(() => null);
+      pr = this.store.pr(repoId, prId) ?? pr;
+    }
+    /*
+     * The forge's own answer, beside ours. Saying "it merges" or "could not
+     * tell" while GitHub plainly says it has conflicts left the author untold;
+     * telling them about conflicts GitHub — which is what merges — does not
+     * see sends them after nothing. When the forge says it merges and ours is
+     * not fresh, ours is asked again first, as opening the pull request does.
+     */
+    let forge = this.engine.forgeMergeOf?.(repoId, prId) ?? null;
+    if (forge?.disagreement?.kind === 'forge-clean' && Date.now() - (Date.parse(pr.conflictsAt ?? '') || 0) > TELL_FORGE_RECHECK) {
+      await this.engine.checkConflicts(repoId, prId, { fetch: true }).catch(() => null);
+      pr = this.store.pr(repoId, prId) ?? pr;
+      forge = this.engine.forgeMergeOf?.(repoId, prId) ?? null;
+    }
+    const ours = Array.isArray(pr.conflicts) ? pr.conflicts : null;
+    // GitHub's "dirty" is sure; Forgejo's false may be "still checking", which is not something to send anybody.
+    const forgeSure = forge?.said === 'conflicts' && forge.disagreement?.blocks ? forge : null;
+    if (!ours?.length && !forgeSure) {
+      if (ours === null) {
+        const theirs = forge?.said === 'conflicts-or-checking' ? ` ${forge.forge} says it cannot merge it automatically, but that may only mean it is still checking.` : '';
+        throw new Error(`Whether it merges could not be worked out here (a branch could not be fetched or read).${theirs} Check again before telling anybody.`);
+      }
+      throw new Error('This pull request merges: there is nothing to tell.');
+    }
+    if (forge?.disagreement?.kind === 'forge-clean' && !anyway) {
+      throw new Error(`${forge.disagreement.message} Telling ${String(pr.author ?? 'the author').split(' ')[0]} now may send them after conflicts ${forge.forge} does not see: look on ${forge.forge} first, or tell them anyway.`);
+    }
+    const paths = ours ?? [];
     const job = this.conflicts.state(repoId, prId);
-    const plan = job?.plan && (job.state === 'PROPOSED' || job.state === 'RESOLVED') ? job.plan : null;
-    const lines = [
-      `Hola ${String(pr.author ?? '').split(' ')[0] || ''}, la rama \`${pr.sourceBranch}\` (#${pr.id}) ya no se puede mergear en \`${pr.targetBranch}\`: ${paths.length} archivo${paths.length === 1 ? '' : 's'} en conflicto.`,
+    // A proposal about an older head is about code the author no longer has: the files are told, not that advice.
+    const current = job && !job.moved && (job.state === 'PROPOSED' || job.state === 'RESOLVED') ? job : null;
+    const plan = current?.plan ?? null;
+    const kindWords = { binary: 'binario: hay que quedarse con una de las dos versiones', submodule: 'submódulo: cada lado apunta a otro commit', deleted: 'un lado lo borró y el otro lo cambió', renamed: 'renombrado distinto en cada lado' };
+    const SHOWN = 25;
+    const hello = `Hola ${String(pr.author ?? '').split(' ')[0] || ''}, la rama \`${pr.sourceBranch}\` (#${pr.id}) ya no se puede mergear en \`${pr.targetBranch}\``;
+    const lines = paths.length ? [
+      `${hello}: ${paths.length} archivo${paths.length === 1 ? '' : 's'} en conflicto.`,
       '',
-      ...paths.map((file) => {
+      ...paths.slice(0, SHOWN).map((file) => {
         const proposal = plan?.files?.find((one) => one.path === file);
-        return `• \`${file}\`${proposal ? ` — ${String(proposal.proposal).replace(/\s+/g, ' ').slice(0, 300)}` : ''}`;
+        const kind = kindWords[current?.kinds?.[file]];
+        return `• \`${file}\`${kind ? ` (${kind})` : ''}${proposal?.proposal ? ` — ${String(proposal.proposal).replace(/\s+/g, ' ').slice(0, 300)}` : ''}`;
       }),
+      // Hundreds of files are a wall nobody reads in a chat: the first ones, and how many more.
+      ...(paths.length > SHOWN ? [`• … y ${paths.length - SHOWN} más`] : []),
+    ] : [
+      // Only the forge sees them: said in its name, without a list of files nobody here could make.
+      `${hello}: ${forgeSure.forge} dice que tiene conflictos con \`${pr.targetBranch}\` (acá no los pude ver, así que no tengo la lista de archivos).`,
     ];
     if (plan?.cause) lines.push('', `Qué pasó: ${String(plan.cause).replace(/\s+/g, ' ').slice(0, 800)}`);
     if (plan?.risks) lines.push('', `Para probar después: ${String(plan.risks).replace(/\s+/g, ' ').slice(0, 500)}`);
-    lines.push('', `Para resolverlo: traé \`${pr.targetBranch}\` a tu rama (merge o rebase), resolvé esos archivos y subí la rama.`);
+    lines.push('', `Para resolverlo, en tu rama: \`git fetch origin && git merge origin/${pr.targetBranch}\` (o rebase, si es lo que usan), resolvé esos archivos y subí la rama.`);
+    // A resolution already made here is the shorter way: the author can just say yes.
+    if (current?.state === 'RESOLVED' && current.sha) {
+      const check = current.check ? ` (el check ${current.check.state === 'PASSED' ? 'pasó' : 'no pasó'})` : '';
+      lines.push('', `Ya tengo ese merge resuelto en una copia aparte${check}, sin subir: si te parece bien, lo subo yo a tu rama. Avisame.`);
+    }
     if (String(note ?? '').trim()) lines.push('', String(note).trim().slice(0, 1000));
     return this.speak(repoId, prId, { text: lines.join('\n'), to: { person: true } });
+  }
+
+  /**
+   * Tell the author why their pull request could not be merged from here, in
+   * the forge's words and what it needs from them — for the refusals only they
+   * can get past: a red build, a branch behind or gone, a draft, changes asked.
+   */
+  async tellMergeRefusal(repoId, prId, { note = '' } = {}) {
+    const pr = this.store.pr(repoId, prId);
+    if (!pr) throw new Error('That pull request is gone.');
+    const repo = this.store.repo(repoId);
+    if (repo) this.engine.notLeftBehind(repo, 'asking the author about a merge');
+    // A refusal the forge gave, or one foreseen before the click: the author's part is the same.
+    const given = this.engine.mergeRefusal(repoId, prId);
+    const foreseen = this.engine.mergeHold(repoId, prId);
+    // Only what the author can get past: our token's rights, a busy forge or a strategy are not theirs to chase.
+    const refusal = [given, foreseen].find((one) => rules.authorCanFix(one));
+    if (!refusal) {
+      const ours = given ?? foreseen;
+      if (ours) throw new Error(`What holds the merge is not the author's to fix (${ours.message}) — telling them would send them looking for nothing.`);
+      throw new Error('Nothing is holding the merge that the author could fix: try the merge first.');
+    }
+    const ask = rules.authorAsk(refusal.reason, pr.targetBranch);
+    // The reason in the author's language too, from the facts (the forge's own words follow as it said them).
+    const reason = rules.blockedSpanish({ reason: refusal.reason }, {
+      pr,
+      conflicts: rules.conflictCount(pr),
+      hold: refusal === foreseen ? refusal : null,
+      refusal: refusal === given ? refusal : null,
+      behind: this.engine.behindOf?.(repoId, prId, pr) ?? null,
+    }) ?? refusal.message;
+    const lines = [
+      refusal.predicted
+        ? `Hola ${String(pr.author ?? '').split(' ')[0] || ''}, quiero mergear \`${pr.sourceBranch}\` (#${pr.id}) en \`${pr.targetBranch}\` y todavía no se puede.`
+        : `Hola ${String(pr.author ?? '').split(' ')[0] || ''}, intenté mergear \`${pr.sourceBranch}\` (#${pr.id}) en \`${pr.targetBranch}\` y no se pudo.`,
+      '',
+      reason,
+      ...(refusal.checks?.length ? ['', ...refusal.checks.slice(0, 10).map((one) => `• ${one.name}${one.url ? ` — ${one.url}` : ''}`)] : []),
+      '',
+      ask,
+    ];
+    if (String(note ?? '').trim()) lines.push('', String(note).trim().slice(0, 1000));
+    return this.speak(repoId, prId, { text: lines.join('\n'), to: { person: true } });
+  }
+
+  /**
+   * Whether one pull request can merge now, judged exactly as its board row
+   * is (mergeState): `{ open, headSha, blocked, hold, refusal, update, rerun,
+   * behind, conflicts }`. For the doors that report on a merge besides the panel —
+   * the Teams bot, the forge MCP tools — so they say the same reason and the
+   * same next step, not a raw error or a reason of their own. Null when the
+   * pull request is not known here. Nothing is asked of the forge.
+   */
+  mergeStatus(repoId, prId) {
+    const repo = this.store.repo(repoId);
+    const pr = this.store.pr(repoId, prId);
+    // The old copy of a moved repository: whether it merges is asked of where it moved, not of this one (Teams, the MCP).
+    if (!repo || !pr || repo.movedTo) return null;
+    if (pr.state !== 'OPEN') {
+      // Merged: whether its target stayed green after it — a merge that went through can still have gone wrong.
+      const after = pr.state === 'MERGED' && pr.afterMerge && !pr.afterMerge.dismissedAt ? pr.afterMerge : null;
+      // A fix or revert already opened for it: said, so nobody starts a second one.
+      const job = after ? this.afterMerge.state(repoId, prId) : null;
+      const opened = job?.state === 'OPENED' ? { kind: job.kind, prId: job.prId, url: job.url ?? null, branch: job.branch } : null;
+      return { open: false, state: pr.state, headSha: pr.headSha ?? null, targetBranch: pr.targetBranch ?? null, afterMerge: after && { ...after, opened } };
+    }
+    const state = this.mergeState(repo, pr, { reviewed: Boolean(this.store.latestDone?.(repoId, prId)) });
+    return { open: true, headSha: pr.headSha ?? null, targetBranch: pr.targetBranch ?? null, ...state, conflicts: rules.conflictCount(pr) };
+  }
+
+  /**
+   * Whether an open pull request can merge now, from what is kept — the one
+   * place the board row and `mergeStatus` (Teams, the forge MCP) get it from,
+   * so they cannot say different things: what the forge will hold it on
+   * (stances weighed only while they still match what the forge shows), the
+   * last refusal that still stands, how far behind it is, whether "Update
+   * the branch" and "Re-run" are offered, and the one reason and step of the
+   * "Can't merge" list (rules.blockedOf). Nothing is asked of the forge.
+   */
+  mergeState(repo, pr, { clash = undefined, reviewed = false } = {}) {
+    const repoId = repo.id;
+    // Left behind on a forge the repository moved from (a pull request a dev build opened again there): nothing holds or offers a merge of it.
+    if (repo.movedTo) return { hold: null, refusal: null, forgeMerge: null, behind: null, update: null, rerun: null, blocked: null };
+    const hold = this.engine.mergeHold(repoId, pr.id);
+    const refusal = pr.mergeRefusal ? this.engine.mergeRefusal(repoId, pr.id) : null;
+    const forgeMerge = this.engine.forgeMergeOf?.(repoId, pr.id) ?? null;
+    const behind = this.engine.behindOf?.(repoId, pr.id, pr) ?? null;
+    const update = this.engine.branchUpdate?.(repoId, pr.id, { hold, refusal }) ?? null;
+    const rerun = this.buildRerun(repo, pr);
+    const clashing = clash === undefined ? clashFor(pr.id, this.store.migrationClashes?.(repoId) ?? []) : clash;
+    const blocked = rules.blockedOf({
+      pr,
+      conflicts: rules.conflictCount(pr),
+      conflictsStale: conflictsWantChecking(pr),
+      forgeConflicts: forgeMerge?.disagreement?.blocks ? forgeMerge.disagreement.message : null,
+      hold,
+      refusal,
+      behind,
+      update: update?.how ?? null,
+      canRerun: Boolean(rerun),
+      canFixBuild: repo.fixMode !== 'OFF' && Boolean(repo.localPath) && reviewed,
+      migrationClash: clashSentence(clashing),
+    });
+    return { hold, refusal, forgeMerge, behind, update, rerun, blocked };
+  }
+
+  /** What "Re-run" can do for the red build of a pull request's head: `{ names, at }`, or null when nothing. */
+  buildRerun(repo, pr) {
+    const build = pr?.checks;
+    if (!repo || pr?.state !== 'OPEN' || build?.state !== 'FAILED' || build.headSha !== pr.headSha) return null;
+    const names = (build.failed ?? []).filter((one) => this.engine.canRerun(repo, one)).map((one) => one.name);
+    return names.length ? { names, at: build.rerunAt ?? null } : null;
+  }
+
+  /** The failed checks run again where they can be (see engine.rerunBuild), said in one sentence for the panel. */
+  async rerunBuild(repoId, prId) {
+    const done = await this.engine.rerunBuild(repoId, prId);
+    const parts = [`Re-running ${done.rerun.map((one) => one.name).join(', ')}.`];
+    const unset = [...new Set(done.rerun.flatMap((one) => one.unset ?? []))];
+    if (unset.length) parts.push(`Jenkins hides ${unset.join(', ')}: rebuilt with that parameter's default.`);
+    if (done.refused.length) parts.push(`Not re-run: ${done.refused.map((one) => `${one.name} (${one.error})`).join('; ')}.`);
+    if (done.linkOnly.length) parts.push(`Re-run from its own page: ${done.linkOnly.map((one) => one.name).join(', ')}.`);
+    return { ok: true, ...done, message: parts.join(' ') };
+  }
+
+  /**
+   * "Update the branch": the target brought into a pull request's branch that
+   * is only behind — by the forge where it can (GitHub merges, Forgejo merges
+   * or rebases), else merged in a separate copy and pushed when it goes in
+   * cleanly (Bitbucket). Conflicts come back as a refusal `conflicts`: the
+   * conflict flow takes over from there.
+   */
+  async updateBranch(repoId, prId, { style = 'merge' } = {}) {
+    let done;
+    try {
+      done = await this.engine.updateBranch(repoId, prId, { style });
+    } catch (error) {
+      if (!error?.noForgeUpdate) throw error;
+      if (style === 'rebase') throw new Error('Here the branch can only be updated by merging the target into it; rebase it locally.');
+      const before = this.store.pr(repoId, prId)?.headSha;
+      done = await this.conflicts.updateBranch(repoId, prId);
+      // Up to date on the head the board shows: the clone's older count, or a "behind" refusal, is not offered again before the new head is read.
+      if (done.upToDate) this.engine.notBehind?.(repoId, prId, before);
+      else this.engine.branchUpdated?.(repoId, prId, before);
+    }
+    const pr = this.store.pr(repoId, prId);
+    // The new head read at once and again a moment later: GitHub does the update in the background.
+    if (done.moved || done.pending) this.afterPush(repoId, prId);
+    const target = pr?.targetBranch ?? 'the target';
+    const message = done.upToDate
+      ? `${pr?.sourceBranch ?? 'The branch'} already has everything ${target} has.`
+      : done.moved
+        ? `${done.style === 'rebase' ? 'Rebased' : 'Merged'} ${target} into ${pr?.sourceBranch ?? 'the branch'}: the head is ${String(done.headSha ?? '').slice(0, 7)} now, and its build starts over.`
+        : `Asked to bring ${target} into ${pr?.sourceBranch ?? 'the branch'}; the new head shows up in a moment.`;
+    return { ...done, ok: true, message };
+  }
+
+  /**
+   * A red build handed to the workshop: which checks failed, their links and
+   * the end of each log the forge gives cheaply, written as a task on the
+   * pull request — the one way the workshop fixes anything, so the fix is
+   * queued, checked, handed back and pushed like every other. The panel
+   * starts it (`fix`), the same as a task typed by hand and run at once.
+   * A task already open for this head's build is handed back rather than a
+   * second one written.
+   */
+  async fixBuild(repoId, prId) {
+    const repo = this.engine.requireRepo(repoId);
+    this.engine.notLeftBehind(repo, 'fixing the build');
+    if (repo.fixMode === 'OFF') throw new Error(`Fixes are switched off for ${repo.name}. Turn them on in its settings to fix the build from here.`);
+    this.engine.requireClone(repo);
+    this.engine.prOrThrow(repoId, prId);
+    if (!this.store.reviewsFor(repoId, prId).length) throw new Error('The workshop works on a reviewed pull request: run a review of it first, then fix the build.');
+    const failure = await this.engine.buildFailure(repoId, prId);
+    const title = `Make the build pass on ${failure.headSha.slice(0, 7)}`;
+    const open = this.store.findingsForPr(repoId, prId)
+      .find((one) => one.askedBy === TASK_ASKER && one.title === title && !one.dismissedAt && !rules.closed(one) && one.resolution !== 'RESOLVED');
+    const failed = failure.failed.map((one) => ({ name: one.name, url: one.url, logRead: Boolean(one.log) }));
+    if (open) {
+      if (this.fixer.isFixing(open.id)) throw new Error('The build is already being fixed in the workshop.');
+      return { ok: true, finding: open, again: true, failed };
+    }
+    const finding = this.fixer.addTask(repoId, prId, { title, text: rules.buildTaskText(failure) });
+    return { ok: true, finding, failed };
+  }
+
+  /**
+   * The after-merge watch of a merged pull request as the screen draws it,
+   * with what can be done about a red target: a fix (fixes on, a clone) and
+   * a revert (always offered; refused with the reason when it cannot be one
+   * commit), and the job either is in. Null once dismissed.
+   */
+  afterMergeView(repo, pr) {
+    const watch = pr.afterMerge;
+    // Left behind on a forge the repository moved from: not watched, nothing offered (engine.leftBehind).
+    if (!watch || watch.dismissedAt || repo.movedTo) return null;
+    const job = this.afterMerge.state(repo.id, pr.id);
+    const red = watch?.state === 'RED' && !watch.alreadyRed;
+    return {
+      ...watch,
+      canFix: red && repo.fixMode !== 'OFF' && Boolean(repo.localPath) && Boolean(watch.mergeCommit),
+      canRevert: Boolean(watch.state === 'RED' && watch.mergeCommit && repo.localPath),
+      job: job ? { ...job, dir: undefined } : null,
+    };
+  }
+
+  /** "Dismiss": the red target is known and being dealt with elsewhere; the screen stops saying it. A job in flight is finished or discarded first. */
+  async dismissAfterMerge(repoId, prId) {
+    const pr = this.engine.prOrThrow(repoId, prId);
+    const job = this.afterMerge.state(repoId, prId);
+    if (job?.busy || job?.publishing) throw new Error('It is being prepared or pushed right now. Wait for it, or cancel it, first.');
+    if (pr.afterMerge) this.store.setAfterMerge(repoId, prId, { ...pr.afterMerge, dismissedAt: new Date().toISOString(), done: true });
+    // A branch pushed whose pull request never opened is taken back with it (or said, when it stays).
+    const discarded = job && job.state !== 'OPENED' ? await this.afterMerge.discard(repoId, prId) : null;
+    this.engine.changed(repoId, prId);
+    return { ok: true, ...(discarded?.message ? { message: discarded.message } : {}) };
   }
 
   async sweepReminders() {
@@ -1020,12 +1389,43 @@ class ReviewService {
     return { ok: true, sent };
   }
 
+  /**
+   * The owner's overview of fixes across every pull request: one entry per PR
+   * with something left to do about its fixes, its loose ends most urgent
+   * first (FixEngine.standing). Fixes used to be seen only inside each PR's
+   * workshop, so one waiting on a PR nobody opened again — or pushed to a PR
+   * that then merged, declined or was force-pushed — was simply forgotten.
+   */
+  fixBoard(reposById) {
+    const out = [];
+    for (const [key, fixes] of this.store.fixesInFlight()) {
+      const repo = reposById.get(fixes[0].repoId);
+      if (!repo || repo.movedTo) continue;
+      const pr = this.store.pr(repo.id, fixes[0].prId);
+      if (!pr) continue;
+      const items = this.fixer.standing(repo.id, pr, fixes);
+      if (!items.length) continue;
+      items.sort((a, b) => a.order - b.order);
+      out.push({
+        key,
+        repoId: repo.id,
+        repoName: repo.name,
+        provider: repo.provider,
+        pr: { id: pr.id, title: pr.title, author: pr.author, sourceBranch: pr.sourceBranch, targetBranch: pr.targetBranch, state: pr.state, url: pr.url ?? null },
+        items,
+        order: items[0].order,
+      });
+    }
+    return out.sort((a, b) => a.order - b.order || String(a.repoName).localeCompare(String(b.repoName)) || a.pr.id - b.pr.id);
+  }
+
   dashboard() {
     const repos = this.store.repos({ withHidden: false });
     const reposById = new Map(repos.map((repo) => [repo.id, repo]));
     const facts = this.store.boardFacts();
     const rows = this.rows(this.store.openPrs(), reposById, facts).sort((a, b) => a.rank - b.rank || String(b.pr.updatedOn).localeCompare(String(a.pr.updatedOn)));
     const count = (flag) => rows.filter((row) => row.flags.includes(flag)).length;
+    const fixBoard = this.fixBoard(reposById);
     return {
       rows,
       stats: {
@@ -1035,13 +1435,30 @@ class ReviewService {
         replied: count('REPLIED'),
         reviewed: rows.filter((row) => row.reviewedSha).length,
         toVerify: count('TO_VERIFY'),
+        blocked: rows.filter((row) => row.blocked).length,
+        fixes: fixBoard.length,
       },
+      // Every pull request with a fix still wanting something — waiting, failed its check, lost, cut off, not pushed — and its next step.
+      fixBoard,
       recent: this.store.recentActivity(20),
       readErrors: repos.map((repo) => ({ repoId: repo.id, repoName: repo.name, ...this.readError(repo.id) })).filter((entry) => entry.message),
+      redTargets: this.redTargets(repos),
       usage: this.store.usageSummary(),
       auto: { ...this.auto.status },
       activity: this.engine.activity.list(),
     };
+  }
+
+  /**
+   * Targets a merge left red, one line per repository and branch (not under
+   * every pull request merged since), with the fix or revert already opened
+   * for it, so the board says it until it is green, dismissed, or a day old.
+   */
+  redTargets(repos) {
+    return repos.flatMap((repo) => rules.redTargets(this.store.afterMergeWatched(repo.id)).map((one) => {
+      const job = this.afterMerge.state(repo.id, one.prId);
+      return { ...one, repoId: repo.id, repoName: repo.name, opened: job?.state === 'OPENED' ? { kind: job.kind, prId: job.prId, url: job.url ?? null } : null };
+    }));
   }
 
   /**
@@ -1117,12 +1534,13 @@ class ReviewService {
   }
 
   /**
-   * Who each of these people is, as an email: the address Teams was given for
-   * them, else the one they commit with in this repository. The history is read
-   * in the background and the screen drawn again when it is in, so opening a
-   * pull request never waits on git.
+   * Who each of these people is, as an email: what Teams would reach them at
+   * (matched to them, or the address the forge gave — Forgejo does — when Teams
+   * may go by address), else the one they commit with in this repository. The
+   * history is read in the background and the screen drawn again when it is in,
+   * so opening a pull request never waits on git.
    */
-  emailsFor(repo, names) {
+  emailsFor(repo, names, forgeEmails = null) {
     let known = this.emailsByRepo.get(repo.id);
     if ((!known || Date.now() - known.at > 10 * 60 * 1000) && !known?.loading && repo.localPath && this.git.isRepo(repo.localPath)) {
       known = { at: known?.at ?? 0, map: known?.map ?? new Map(), loading: true };
@@ -1135,7 +1553,7 @@ class ReviewService {
     const people = {};
     for (const name of new Set(names.filter(Boolean))) {
       let email = null;
-      try { email = this.personAddress(`${provider}:${name}`); } catch { email = null; }
+      try { email = this.personAddress(`${provider}:${name}`, forgeEmails?.[name] ?? null); } catch { email = null; }
       people[name] = email || known?.map.get(personKey(name)) || null;
     }
     return people;
@@ -1207,7 +1625,18 @@ class ReviewService {
     const fixes = this.store.fixesForPr(repoId, prId);
     const finalPassDone = Boolean(done?.finalPassHead && pr && done.finalPassHead === pr.headSha);
     const migrationClash = pr?.state === 'OPEN' ? clashFor(prId, this.store.migrationClashes(repoId)) : null;
-    const counts = { ...rules.mergeCounts({ pr, review: done, findings: judged.filter((finding) => !finding.askedBy), notes, replies: repliesHolding }), migrationClash: clashSentence(migrationClash) };
+    // Whether it can merge, judged as its board row and Teams judge it (mergeState).
+    const merging = pr?.state === 'OPEN' ? this.mergeState(repo, pr, { clash: migrationClash, reviewed: Boolean(done) }) : null;
+    const mergeHold = merging?.hold ?? null;
+    const forgeMerge = merging?.forgeMerge ?? null;
+    const counts = {
+      ...rules.mergeCounts({ pr, review: done, findings: judged.filter((finding) => !finding.askedBy), notes, replies: repliesHolding }),
+      migrationClash: clashSentence(migrationClash),
+      // What the forge refused it for (still standing) or will hold it on: "Ready to merge" was said beside "Not merged".
+      mergeHeld: merging?.refusal ?? mergeHold ?? null,
+      forgeConflicts: forgeMerge?.disagreement?.blocks ? forgeMerge.disagreement.message : null,
+    };
+    const gate = rules.mergeGate(counts);
     const running = this.engine.activity.list().filter((run) => run.repoId === repoId && run.prId === prId);
     const foreign = rules.foreignRequests({ findings: allFindings, comments, ourName: settings.me });
     return {
@@ -1224,13 +1653,37 @@ class ReviewService {
       publications: this.store.publications(repoId, prId),
       threads,
       foreign,
-      people: this.emailsFor(repo, [pr?.author, ...foreign.map((request) => request.author), ...foreign.flatMap((request) => request.entries.map((entry) => entry.author))]),
+      people: this.emailsFor(repo, [pr?.author, ...foreign.map((request) => request.author), ...foreign.flatMap((request) => request.entries.map((entry) => entry.author))], pr?.authorEmail ? { [pr.author]: pr.authorEmail } : null),
       fixes,
+      // Open findings a full review found again while a fix for the same thing waits in the workshop (or was handed back): Fix would write it twice.
+      fixCovers: Object.fromEntries(findings
+        .filter((finding) => !rules.closed(finding) && !finding.dismissedAt && !fixes.some((fix) => fix.findingId === finding.id))
+        .map((finding) => [finding.id, this.fixer.coveringFix(finding, fixes)])
+        .filter(([, cover]) => cover)),
       workshop: this.fixer.workshopState(repo, prId),
       approvals: this.store.approvals(repoId, prId),
-      readiness: rules.readiness({ pr, review: done, threads, findings: judged, foreign, finalPassDone, finalPassBlockers: finalPassDone ? done.finalPassBlockers ?? 0 : 0 }),
+      readiness: rules.readiness({ pr, review: done, threads, findings: judged, foreign, finalPassDone, finalPassBlockers: finalPassDone ? done.finalPassBlockers ?? 0 : 0, held: counts.mergeHeld }),
       finalPassDone,
-      mergeBlocker: rules.mergeBlocker(counts),
+      mergeBlocker: gate?.message ?? null,
+      // Where the gate stops (review items, conflicts, a held merge…), so the panel says each reason once.
+      mergeGate: gate,
+      mergeRefusal: this.engine.mergeRefusal(repoId, prId),
+      // The "Can't merge" reason and step, as the board's list gives it for this pull request.
+      blocked: merging?.blocked ?? null,
+      // What the forge will hold it on, foreseen: a red build, approvals the branch requires, a token that may not merge.
+      mergeHold,
+      // The forge's own "does it merge" beside ours: a disagreement is said, not hidden under either answer.
+      forgeMerge,
+      // Open pull requests into the same target this one will conflict with once either merges.
+      foreseen: pr?.state === 'OPEN' ? this.foreseenOf(repoId, prId, migrationClash) : [],
+      // A merge the forge will do itself when the build passes (Forgejo), while the pull request is open.
+      autoMerge: pr?.state === 'OPEN' ? pr.autoMerge ?? null : null,
+      // Merged: how its target's build took it (watched, green, red), and the fix or revert prepared for a red one.
+      afterMerge: pr?.state === 'MERGED' ? this.afterMergeView(repo, pr) : null,
+      // Which failed checks of this head "Re-run" can start again from here (GitHub Actions, a known Jenkins), and when it last was.
+      buildRerun: merging?.rerun ?? null,
+      // Whether "Update the branch" is offered: behind its target (as the forge said, or a merge held on it), and how it can be done.
+      branchUpdate: merging?.update ?? null,
       migrationClash,
       migrations: pr?.state === 'OPEN' ? this.migrationsOfPr(repo, pr) : null,
       conflictJob: pr ? this.conflicts.state(repoId, prId) : null,
@@ -1241,7 +1694,7 @@ class ReviewService {
         const job = this.crossfix.state(fix.id, index);
         return { ...item, known: Boolean(target), job: job ? { ...job, dir: undefined } : null };
       })])),
-      nextStep: rules.nextStep({ pr, review: done, findings: judged, notes, threads, running, finalPassDone, finalPassBlockers: done?.finalPassBlockers ?? 0, mergeBlocker: rules.mergeBlocker(counts) }),
+      nextStep: rules.nextStep({ pr, review: done, findings: judged, notes, threads, running, finalPassDone, finalPassBlockers: done?.finalPassBlockers ?? 0, mergeBlocker: gate?.message ?? null, mergeGate: gate }),
       running,
       settings,
       followUpDays: settings.followUpDays,
@@ -1266,7 +1719,8 @@ class ReviewService {
     const repo = this.engine.requireRepo(repoId);
     const pr = this.store.pr(repoId, prId);
     let fetch = null;
-    if (repo.localPath && pr?.sourceBranch && pr?.targetBranch) {
+    // The old copy of a moved repository shares the live one's clone: its branches are not fetched, nor its conflicts asked (engine.leftBehind).
+    if (repo.localPath && pr?.sourceBranch && pr?.targetBranch && !repo.movedTo) {
       const got = await this.ensureRefs(repo, pr, { force: true });
       fetch = { ok: !got.absent.length, absent: got.absent, output: got.absent.length ? String(got.fetchOutput ?? '').slice(-300) : '' };
       this.engine.checkConflicts(repoId, prId, { fetch: false }).catch(() => {});
@@ -1288,40 +1742,52 @@ class ReviewService {
     timer.unref?.();
   }
 
+  /**
+   * The PR's two branches in the clone, under the forge's remote (`remote`),
+   * fetched when missing, behind the PR's head, or `force`. `noRemote`: why
+   * nothing could be read — the clone has no remote on the forge (both absent).
+   */
   async ensureRefs(repo, pr, { force = false } = {}) {
-    const refs = [`origin/${pr.targetBranch}`, `origin/${pr.sourceBranch}`];
+    let remote;
+    try {
+      remote = await this.refRemote(repo);
+    } catch (caught) {
+      const noRemote = String(caught?.message ?? caught);
+      return { absent: [pr.targetBranch, pr.sourceBranch].filter(Boolean), fetchOutput: noRemote, remote: null, noRemote };
+    }
+    const refs = [`${remote}/${pr.targetBranch}`, `${remote}/${pr.sourceBranch}`];
     // A PR brought in by the import can have no branch names at all: there is nothing to fetch.
-    if (!pr.sourceBranch || !pr.targetBranch) return { absent: refs, fetchOutput: '' };
+    if (!pr.sourceBranch || !pr.targetBranch) return { absent: refs, fetchOutput: '', remote };
     const missing = async () => (await Promise.all(refs.map(async (ref) => ((await this.git.hasRef(repo.localPath, ref)) ? null : ref)))).filter(Boolean);
     let absent = await missing();
     let fetchOutput = '';
     // Present but behind: the forge says the PR is at a commit the clone's copy of the branch has not reached.
     const behind = async () => {
       if (!pr.headSha || absent.length) return false;
-      const tip = await this.git.revParse(repo.localPath, `origin/${pr.sourceBranch}`);
+      const tip = await this.git.revParse(repo.localPath, `${remote}/${pr.sourceBranch}`);
       if (!tip) return true;
       // Ahead of the row (someone pulled, or a review fetched since the list was read) is not behind:
       // behind is when the PR's head is not in the clone's branch at all.
       return !tip.startsWith(pr.headSha) && !(await this.git.isAncestor(repo.localPath, pr.headSha, tip));
     };
     if (force || absent.length || (await behind())) {
-      const fetched = await this.git.fetch(repo.localPath, pr.targetBranch, pr.sourceBranch);
+      const fetched = await this.engine.fetchLive(repo, pr.targetBranch, pr.sourceBranch);
       if (!fetched.ok) {
         // A branch deleted on the remote makes the whole fetch fail; fetch what is still there.
         fetchOutput = fetched.output;
-        await this.git.fetch(repo.localPath, pr.targetBranch);
+        await this.engine.fetchLive(repo, pr.targetBranch);
       }
       absent = await missing();
     }
-    return { absent, fetchOutput };
+    return { absent, fetchOutput, remote };
   }
 
-  branchGone(pr, fetchOutput) {
+  branchGone(pr, fetchOutput, remote = 'origin') {
     const closed = pr.state && pr.state !== 'OPEN';
     if (!pr.sourceBranch) return 'This pull request was imported without its branch names, so its code cannot be read from the clone.';
-    if (pr.sourceBranch.includes(':')) return `This pull request comes from a fork (${pr.sourceBranch}): its branch is not on origin, so its code cannot be read from the clone.`;
+    if (pr.sourceBranch.includes(':')) return `This pull request comes from a fork (${pr.sourceBranch}): its branch is not on ${remote}, so its code cannot be read from the clone.`;
     return (
-      `The branch ${pr.sourceBranch} is not on origin any more` +
+      `The branch ${pr.sourceBranch} is not on ${remote} any more` +
       (closed ? `: the pull request is ${String(pr.state).toLowerCase()}, and its branch was deleted.` : ', and it could not be fetched.') +
       (fetchOutput && !closed ? ` git said: ${String(fetchOutput.split('\n').filter(Boolean).pop()).replace(/\.?$/, '.')}` : '')
     );
@@ -1331,10 +1797,11 @@ class ReviewService {
     const repo = this.engine.requireRepo(repoId);
     this.engine.requireClone(repo);
     const pr = this.engine.prOrThrow(repoId, prId);
-    const { absent, fetchOutput } = await this.ensureRefs(repo, pr, { force: fetch });
-    if (absent.includes(`origin/${pr.sourceBranch}`)) throw new Error(this.branchGone(pr, fetchOutput));
-    if (absent.length) throw new Error(`origin/${pr.targetBranch} is not in the clone and could not be fetched.`);
-    const range = `origin/${pr.targetBranch}...origin/${pr.sourceBranch}`;
+    const { absent, fetchOutput, remote, noRemote } = await this.ensureRefs(repo, pr, { force: fetch });
+    if (noRemote) throw new Error(noRemote);
+    if (absent.includes(`${remote}/${pr.sourceBranch}`)) throw new Error(this.branchGone(pr, fetchOutput, remote));
+    if (absent.length) throw new Error(`${remote}/${pr.targetBranch} is not in the clone and could not be fetched.`);
+    const range = `${remote}/${pr.targetBranch}...${remote}/${pr.sourceBranch}`;
     const [files, statuses] = await Promise.all([this.git.numstat(repo.localPath, range), this.git.nameStatus(repo.localPath, range)]);
     return { files: files.map((file) => ({ ...file, status: statuses[file.path]?.status ?? 'M', from: statuses[file.path]?.from ?? null })) };
   }
@@ -1347,7 +1814,7 @@ class ReviewService {
   async prFileText(repoId, prId, file) {
     const repo = this.engine.requireRepo(repoId);
     const pr = this.engine.prOrThrow(repoId, prId);
-    const lines = await this.git.fileAt(repo.localPath, `origin/${pr.sourceBranch}`, file);
+    const lines = await this.git.fileAt(repo.localPath, `${await this.refRemote(repo)}/${pr.sourceBranch}`, file);
     if (!lines) throw new Error(`${file} is not on ${pr.sourceBranch}.`);
     return { lines: lines.slice(0, 20000), total: lines.length, truncated: lines.length > 20000 };
   }
@@ -1355,7 +1822,8 @@ class ReviewService {
   async prDiff(repoId, prId, file) {
     const repo = this.engine.requireRepo(repoId);
     const pr = this.engine.prOrThrow(repoId, prId);
-    const raw = await this.git.diffFile(repo.localPath, `origin/${pr.targetBranch}...origin/${pr.sourceBranch}`, String(file));
+    const remote = await this.refRemote(repo);
+    const raw = await this.git.diffFile(repo.localPath, `${remote}/${pr.targetBranch}...${remote}/${pr.sourceBranch}`, String(file));
     return { lines: rules.parseDiff(raw) };
   }
 
@@ -1364,23 +1832,23 @@ class ReviewService {
     this.engine.requireClone(repo);
     const pr = this.engine.prOrThrow(repoId, prId);
     const done = this.store.latestDone(repoId, prId);
-    const { absent, fetchOutput } = await this.ensureRefs(repo, pr);
+    const { absent, fetchOutput, remote, noRemote } = await this.ensureRefs(repo, pr);
     let commits;
     let local = [];
     let note = null;
     if (absent.length) {
       // Without the branch, the provider still has the pull request's commits: a merged PR keeps its history there.
-      note = this.branchGone(pr, fetchOutput);
+      note = noRemote ?? this.branchGone(pr, fetchOutput, remote);
       try {
         commits = await this.forge.of(repo).commits(prId);
-        note += ' These commits are read from ' + (repo.provider === 'GITHUB' ? 'GitHub' : 'Bitbucket') + '; a commit that is not in the clone cannot show its files.';
+        note += ' These commits are read from ' + forgeName(repo.provider) + '; a commit that is not in the clone cannot show its files.';
       } catch (error) {
         throw new Error(`${note} Reading the commits from the provider failed too: ${rules.readableError(String(error?.message ?? error))}`);
       }
     } else {
-      [commits, local] = await Promise.all([this.git.commits(repo.localPath, pr.targetBranch, pr.sourceBranch), this.git.localAhead(repo.localPath, pr.sourceBranch)]);
+      [commits, local] = await Promise.all([this.git.commits(repo.localPath, pr.targetBranch, pr.sourceBranch, remote), this.git.localAhead(repo.localPath, pr.sourceBranch, remote)]);
     }
-    const reviewed = absent.length ? new Map() : await this.reviewedCommits(repo, pr);
+    const reviewed = absent.length ? new Map() : await this.reviewedCommits(repo, pr, remote);
     commits = commits.map((commit) => ({ ...commit, reviewed: reviewed.get(commit.sha) ?? null }));
     // Bitbucket names a head with twelve characters and git with forty: compared as written, they never matched.
     let sinceReview = null;
@@ -1404,7 +1872,9 @@ class ReviewService {
    * a new hash was still read, and calling it new would send a review back over
    * what it has already seen. `git cherry` is what tells one from the other.
    */
-  async reviewedCommits(repo, pr) {
+  async reviewedCommits(repo, pr, remote = null) {
+    remote ??= await this.engine.remoteName(repo);
+    if (!remote) return new Map();
     const out = new Map();
     const done = this.store.reviewsFor(repo.id, pr.id).filter((review) => review.status === 'DONE' && review.headSha).reverse();
     let latest = null;
@@ -1412,14 +1882,14 @@ class ReviewService {
       const head = await this.git.revParse(repo.localPath, review.headSha);
       if (!head) continue;
       latest = { head, review };
-      const listed = await this.git.run(repo.localPath, ['rev-list', `origin/${pr.targetBranch}..${head}`]);
+      const listed = await this.git.run(repo.localPath, ['rev-list', `${remote}/${pr.targetBranch}..${head}`]);
       if (!listed.ok) continue;
       for (const sha of listed.stdout.split('\n').map((line) => line.trim()).filter(Boolean)) {
         if (!out.has(sha)) out.set(sha, { reviewId: review.id, head: review.headSha, at: review.finishedAt || review.createdAt, how: 'read' });
       }
     }
     if (latest) {
-      const cherry = await this.git.run(repo.localPath, ['cherry', latest.head, `origin/${pr.sourceBranch}`]);
+      const cherry = await this.git.run(repo.localPath, ['cherry', latest.head, `${remote}/${pr.sourceBranch}`]);
       if (cherry.ok) {
         for (const line of cherry.stdout.split('\n')) {
           const [mark, sha] = line.trim().split(/\s+/);
@@ -1435,16 +1905,204 @@ class ReviewService {
   async detectRemote(localPath) {
     const dir = String(localPath ?? '');
     if (!this.git.isRepo(dir)) return { ok: false, error: 'That folder is not a git working copy (it has no .git).' };
-    const url = await this.git.remoteUrl(dir);
-    const parsed = parseRemote(url);
-    return { ok: true, url, ...(parsed ?? {}), name: path.basename(dir), ssh: Boolean(url && !/^https?:/i.test(url)) };
+    const listed = typeof this.git.remotes === 'function' ? await this.git.remotes(dir) : [];
+    if (!listed.length) {
+      const url = await this.git.remoteUrl(dir);
+      const parsed = parseRemote(url) ?? (await this.forgejoRemote(url));
+      return { ok: true, url, remote: url ? 'origin' : null, ...(parsed ?? {}), name: path.basename(dir), ssh: Boolean(url && !/^https?:/i.test(url)), remotes: [] };
+    }
+    const remotes = [];
+    for (const one of [...listed].sort((a, b) => Number(b.name === 'origin') - Number(a.name === 'origin'))) {
+      const parsed = parseRemote(one.url) ?? (one.expanded ? parseRemote(one.expanded) : null) ?? (await this.forgejoRemote(one.url)) ?? (one.expanded ? await this.forgejoRemote(one.expanded) : null);
+      remotes.push({ remote: one.name, url: one.url, ...(parsed ?? {}), newest: await this.newestFetched(dir, one.name) });
+    }
+    const chosen = liveRemoteOfClone(remotes, this.store.repos());
+    const picked = chosen.pick ?? remotes[0];
+    return {
+      ok: true, url: picked.url, remote: picked.remote, provider: picked.provider, owner: picked.owner, slug: picked.slug, baseUrl: picked.baseUrl,
+      name: path.basename(dir), ssh: Boolean(picked.url && !/^https?:/i.test(picked.url)), why: chosen.why ?? null,
+      remotes: remotes.map(({ newest, ...one }) => ({ ...one, archive: chosen.archives.includes(one.remote) })),
+    };
+  }
+
+  /** When the newest commit fetched from a remote was written (unix seconds), or 0: a remote nobody pushes to any more stops there. */
+  async newestFetched(dir, remote) {
+    if (!remote || String(remote).startsWith('-')) return 0;
+    const res = await this.git.run(dir, ['for-each-ref', '--sort=-committerdate', '--count=1', '--format=%(committerdate:unix)', `refs/remotes/${remote}/`]);
+    return res?.ok ? Number(String(res.stdout).trim()) || 0 : 0;
+  }
+
+  /**
+   * Whether a remote is on a Forgejo (or Gitea) server, asked of the server:
+   * its API answers `/api/v1/version`, with the version or — on a server that
+   * lets nobody in without signing in — with exactly that refusal.
+   */
+  async forgejoRemote(url) {
+    // GitHub and Bitbucket are what they are: not asked.
+    if (parseRemote(url)) return null;
+    const parsed = parseHostRemote(url);
+    // An SSH alias (`bitbucket-work`) is not a server on the web, and these are known not to be Forgejo.
+    if (!parsed || !parsed.host.includes('.') || ['github.com', 'bitbucket.org', 'gitlab.com', 'dev.azure.com', 'ssh.dev.azure.com'].includes(parsed.host) || /(^|\.)(github|bitbucket)[.-]/.test(parsed.host) || /^(github|bitbucket)\.com-/.test(parsed.host)) return null;
+    // Over the web the remote says the port and the path the server lives at; over SSH neither is the web's.
+    // Asked over https even when the remote is http: a token is never sent in the clear, and a server worth trusting answers there.
+    const baseUrl = `https://${parsed.host}${parsed.web && parsed.port ? `:${parsed.port}` : ''}${parsed.web ? parsed.prefix : ''}`;
+    const found = { provider: 'FORGEJO', baseUrl, owner: parsed.owner, slug: parsed.slug };
+    const kept = this.forgejoHosts.get(baseUrl);
+    // A server that answered is remembered; one that did not (no VPN, asleep) is asked again in ten minutes.
+    if (kept && (kept.answered || Date.now() - kept.at < 10 * 60 * 1000)) return kept.yes ? found : null;
+    let yes = false;
+    let answered = false;
+    try {
+      const response = await this.fetchRaw(`${baseUrl}/api/v1/version`, { signal: AbortSignal.timeout(8000), redirect: 'manual' });
+      const body = await response.text();
+      yes = (response.ok && /"version"/.test(body)) || /signed in user is allowed/i.test(body);
+      // A Forgejo, or a server that plainly has no such page, is an answer; a proxy's 403, a 502 or a redirect to a sign-in is not.
+      answered = yes || (response.ok) || response.status === 404;
+    } catch {
+      yes = false;
+    }
+    this.forgejoHosts.set(baseUrl, { yes, answered, at: Date.now() });
+    return yes ? found : null;
+  }
+
+  /** Repositories set up on another forge whose clone already fetches from a Forgejo. */
+  async forgejoCandidates() {
+    const out = [];
+    for (const repo of this.store.repos({ withHidden: false })) {
+      if (repo.provider === 'FORGEJO' || !this.git.isRepo(repo.localPath)) continue;
+      // Every remote, origin first: a clone often gets the Forgejo one beside the old origin (`git remote add forgejo …`), not instead of it.
+      const remotes = typeof this.git.remotes === 'function' ? await this.git.remotes(repo.localPath) : [];
+      const urls = remotes.length
+        ? [...remotes].sort((a, b) => Number(b.name === 'origin') - Number(a.name === 'origin')).map((one) => one.url)
+        : [await this.git.remoteUrl(repo.localPath)];
+      for (const url of urls) {
+        const found = await this.forgejoRemote(url);
+        if (!found) continue;
+        out.push({ repoId: repo.id, name: repo.name, from: repo.provider, owner: found.owner, slug: found.slug, baseUrl: found.baseUrl, url });
+        break;
+      }
+    }
+    return { ok: true, candidates: out };
+  }
+
+  /**
+   * Those repositories, moved: each checked against the server with the token
+   * first, then switched, its old pull requests kept apart (see moveRepo).
+   */
+  async moveToForgejo({ repoIds, token }) {
+    const { candidates } = await this.forgejoCandidates();
+    const chosen = candidates.filter((one) => repoIds.includes(one.repoId));
+    if (!chosen.length) throw new Error('None of those repositories fetches from a Forgejo.');
+    const key = token.trim();
+    if (!key) throw new Error('Paste a Forgejo access token: Settings → Applications on the server, with read and write on repositories and issues.');
+    // A token is one server's: it is not shown to another.
+    const servers = [...new Set(chosen.map((one) => one.baseUrl))];
+    if (servers.length > 1) throw new Error(`Those are on ${servers.length} servers (${servers.join(', ')}), and a token belongs to one. Move the ones on each server with that server's token.`);
+    const results = [];
+    let as = null;
+    for (const one of chosen) {
+      const probe = { name: one.name, provider: 'FORGEJO', baseUrl: one.baseUrl, owner: one.owner, slug: one.slug, token: key };
+      /*
+       * Not while something is working on it: a review, a fix, a conflict
+       * resolution or a read that started against the old forge would finish
+       * writing under the new one — a Bitbucket #12 filed as Forgejo #12.
+       */
+      const busy = this.busyWith(one.repoId);
+      if (busy) {
+        results.push({ repoId: one.repoId, name: one.name, ok: false, error: `${busy} is running on it. Wait for it to finish, then move it.` });
+        continue;
+      }
+      const already = this.store.repos().find((repo) => repo.provider === 'FORGEJO' && repo.owner.toLowerCase() === one.owner.toLowerCase() && repo.slug.toLowerCase() === one.slug.toLowerCase());
+      if (already) {
+        results.push({ repoId: one.repoId, name: one.name, ok: false, error: `${one.owner}/${one.slug} is already set up from Forgejo, as ${already.name}${already.hidden ? ' (hidden)' : ''}. Remove one of the two first.` });
+        continue;
+      }
+      try {
+        const forge = this.forge.of(probe);
+        as ??= (await forge.me()).login;
+        await forge.info();
+        // Asked again now, after the server was: a review or a fix that started while it answered would finish under the new forge.
+        const startedMeanwhile = this.busyWith(one.repoId);
+        if (startedMeanwhile) {
+          results.push({ repoId: one.repoId, name: one.name, ok: false, error: `${startedMeanwhile} started on it meanwhile. Wait for it to finish, then move it.` });
+          continue;
+        }
+        this.store.moveRepo(one.repoId, { provider: 'FORGEJO', baseUrl: one.baseUrl, owner: one.owner, slug: one.slug, token: key });
+        // The remote picked for the old forge is not the new one's (the key would tell, but nothing is left to chance).
+        forgetForgeRemote(one.repoId);
+        results.push({ repoId: one.repoId, name: one.name, ok: true });
+        // Whatever is open on it is about the old forge now.
+        this.engine.changed(one.repoId, null);
+        try { this.onRepoMoved?.(one.repoId, { from: one.from, to: 'FORGEJO' }); } catch { /* Teams is not part of the move. */ }
+        void this.engine.refreshPrs(one.repoId).catch(() => {});
+      } catch (error) {
+        results.push({ repoId: one.repoId, name: one.name, ok: false, error: rules.readableError(String(error?.message ?? error)) });
+      }
+    }
+    this.emitRaw({ type: 'repos' });
+    return { ok: true, as, results };
+  }
+
+  /**
+   * The Timelogbook task a pull request is for, named in its branch or its
+   * title — `feature/KS-830-access`, `KS-830: role grants`. Kept for five
+   * minutes: the board does not move that fast, and the reviewer asks often.
+   */
+  async taskFor(repoId, prId, { fresh = false } = {}) {
+    const pr = this.engine.prOrThrow(repoId, prId);
+    const named = rules.taskKey(pr.sourceBranch, pr.title, { withStrength: true });
+    if (!named) return { ok: true, key: null };
+    const { key, strong } = named;
+    const kept = this.tasks.get(key);
+    if (!fresh && kept && Date.now() - kept.at < 5 * 60 * 1000) return kept.answer;
+    let answer;
+    try {
+      const got = await this.taskInfo(key);
+      answer = got.ok ? { ok: true, key, task: shapeTask(got.task, got.site) } : { ok: true, key, task: null, why: got.why, detail: got.detail ?? null };
+    } catch (error) {
+      answer = { ok: true, key, task: null, why: 'failed', detail: String(error?.message ?? error).slice(0, 300) };
+    }
+    // `node-18` in a branch is a version, not a task: a key written in lower case that Timelogbook does not know is not shown.
+    if (!strong && !answer.task) answer = { ok: true, key: null };
+    // A failure, or Timelogbook not connected yet, is asked again next time; an answer is kept.
+    if (answer.task || answer.why === 'not-found' || answer.key === null) this.tasks.set(key, { at: Date.now(), answer });
+    if (answer.task?.url) this.openable.add(answer.task.url);
+    return answer;
+  }
+
+  /** What is working on a repository right now, said as a person would, or null. */
+  busyWith(repoId) {
+    if ([...this.engine.inFlight].some((claim) => claim.startsWith(`${repoId}:`))) return 'A review';
+    const run = this.engine.activity.list().find((one) => one.repoId === repoId);
+    if (!run) return null;
+    const said = { review: 'A review', verify: 'A verification', fix: 'A fix', crossfix: 'A fix across branches', aftermerge: 'A fix after a merge', conflicts: 'A conflict resolution', recheck: 'A recheck', final: 'A final review', reply: 'A reply' };
+    return said[run.kind] ?? 'Work';
+  }
+
+  /**
+   * How Teams is asked for somebody on a pull request: by the name the forge
+   * shows — one person, one row in Teams' People, which a match by hand
+   * fixes once — and, for its author, with the address the forge gave
+   * (Forgejo does) as the guess Teams may use for that row when matching by
+   * address is on. A hand match outranks the guess; with the switch off it
+   * is not used at all.
+   */
+  authorTo(repo, pr, who = pr?.author) {
+    const handle = this.authorHandle(repo, pr, who);
+    const email = who === pr?.author && pr?.authorEmail ? pr.authorEmail : null;
+    return email ? { handle, email, display: who } : { handle, display: who };
+  }
+
+  authorHandle(repo, pr, who = pr?.author) {
+    return `${String(repo?.provider ?? 'forge').toLowerCase()}:${who}`;
   }
 
   validateRepo(input) {
     for (const field of ['name', 'provider', 'owner', 'slug', 'localPath']) {
       if (!String(input[field] ?? '').trim()) throw new Error(`${field} is required.`);
     }
-    if (!['GITHUB', 'BITBUCKET'].includes(input.provider)) throw new Error('The provider must be GitHub or Bitbucket.');
+    if (!['GITHUB', 'BITBUCKET', 'FORGEJO'].includes(input.provider)) throw new Error('The provider must be GitHub, Bitbucket or Forgejo.');
+    if (input.provider === 'FORGEJO' && !String(input.baseUrl ?? '').trim()) throw new Error('A Forgejo repository needs the server\'s address, like https://git.example.com.');
     if (!this.git.isRepo(input.localPath)) throw new Error(`"${input.localPath}" is not a git working copy (it has no .git).`);
     for (const [field, allowed] of [
       ['replyMode', ['OFF', 'DRAFT', 'AUTO']],
@@ -1460,10 +2118,20 @@ class ReviewService {
   saveRepo(input) {
     this.validateRepo(input);
     const existing = input.id ? this.store.repo(input.id) : null;
+    if (!existing) {
+      // The same repository kept from before a move, hidden: said, instead of the database's own words.
+      const same = this.store.repos().find((one) => one.provider === input.provider && one.owner.toLowerCase() === String(input.owner).trim().toLowerCase() && one.slug.toLowerCase() === String(input.slug).trim().toLowerCase());
+      if (same) throw new Error(`${input.owner}/${input.slug} is already here, as ${same.name}${same.hidden ? ' (hidden — show hidden repositories to see it)' : ''}.`);
+    }
     // Provider, owner and slug are fixed once created: the history belongs to that repository.
-    const merged = existing ? { ...input, provider: existing.provider, owner: existing.owner, slug: existing.slug } : input;
+    const merged = existing ? { ...input, provider: existing.provider, owner: existing.owner, slug: existing.slug, baseUrl: existing.provider === 'FORGEJO' ? input.baseUrl || existing.baseUrl : existing.baseUrl } : input;
+    // The saved token is the old server's: pointed at another one, it is typed again, not carried there.
+    if (existing?.provider === 'FORGEJO' && cleanBaseUrl(merged.baseUrl) !== existing.baseUrl && !String(input.token ?? '').trim()) {
+      throw new Error('The server changed: paste the token for the new one too. The saved one is not sent to another address.');
+    }
     try {
       const saved = this.store.saveRepo(merged);
+      forgetForgeRemote(saved.id);
       this.emitRaw({ type: 'repos' });
       // A folder just named is read now, not at the next look two minutes away; one just cleared stops being said.
       void this.migrations.check(saved.id).catch(() => {});
@@ -1477,9 +2145,27 @@ class ReviewService {
   /** Lists PRs with what the form holds, before saving: the token may be new, the stored one otherwise. */
   async testRepo(input) {
     const stored = input.id ? this.store.repo(input.id) : null;
-    const repo = { name: input.name || 'test', provider: stored?.provider ?? input.provider, owner: stored?.owner ?? input.owner, slug: stored?.slug ?? input.slug, token: String(input.token ?? '').trim() || stored?.token || null };
-    const result = await this.forge.of(repo).listOpen();
-    return { ok: true, count: result.prs.length, sample: result.prs.slice(0, 5).map((pr) => `#${pr.id} ${pr.title}`) };
+    const provider = stored?.provider ?? input.provider;
+    const typed = String(input.token ?? '').trim();
+    const baseUrl = provider === 'FORGEJO' ? cleanBaseUrl(input.baseUrl) || stored?.baseUrl || null : null;
+    // The saved token goes only to the server it was saved for.
+    if (provider === 'FORGEJO' && !typed && stored?.token && baseUrl !== stored.baseUrl) throw new Error('The server changed: paste the token for the new one. The saved one is not sent to another address.');
+    const repo = { name: input.name || 'test', provider, owner: stored?.owner ?? input.owner, slug: stored?.slug ?? input.slug, token: typed || stored?.token || null, baseUrl };
+    const forge = this.forge.of(repo);
+    // On Forgejo an empty list proves nothing — a token that sees no repository gets one too — so it says who it is first.
+    const as = repo.provider === 'FORGEJO' ? (await forge.me()).login : null;
+    let result;
+    try {
+      result = await forge.listOpen();
+    } catch (error) {
+      // A forge answers 404 both for a repository that is not there and for one the token may not see (Forgejo adds a link to its API docs, which reads as the cause): say which repository and as whom.
+      if (Number(error?.status) !== 404) throw error;
+      const where = provider === 'FORGEJO' ? baseUrl : provider === 'GITHUB' ? 'GitHub' : 'Bitbucket';
+      const reason = typeof forge.notFoundReason === 'function' ? await forge.notFoundReason().catch(() => null) : null;
+      if (reason) throw new Error(`${repo.owner}/${repo.slug} on ${where}${as ? `, as ${as}` : ''}: ${reason}`);
+      throw new Error(`${repo.owner}/${repo.slug} was not found on ${where}${as ? `, or ${as} cannot see it` : ', or the token cannot see it'}. Check the ${provider === 'BITBUCKET' ? 'workspace' : 'owner'} and slug against the repository's address (…/${repo.owner}/${repo.slug}), and that ${as || 'the token\'s user'} has access to it.`);
+    }
+    return { ok: true, as, count: result.prs.length, sample: result.prs.slice(0, 5).map((pr) => `#${pr.id} ${pr.title}`) };
   }
 
   /**
@@ -1609,8 +2295,12 @@ class ReviewService {
       pickFolder: async () => ({ ok: true, path: await s.pickFolder() }),
       saveRepo: (args) => ({ ok: true, repo: s.saveRepo(args.repo ?? {}) }),
       testRepo: (args) => s.testRepo(args.repo ?? {}),
+      forgejoCandidates: () => s.forgejoCandidates(),
+      task: (args) => s.taskFor(str(args.repoId, 'A repository'), num(args.prId), { fresh: Boolean(args.fresh) }),
+      moveToForgejo: (args) => s.moveToForgejo({ repoIds: Array.isArray(args.repoIds) ? args.repoIds.map(String) : [], token: String(args.token ?? '') }),
       deleteRepo: (args) => {
         s.store.deleteRepo(str(args.repoId, 'A repository'));
+        forgetForgeRemote(String(args.repoId));
         s.emitRaw({ type: 'repos' });
         return { ok: true };
       },
@@ -1621,12 +2311,14 @@ class ReviewService {
       },
       saveSettings: (args) => {
         const input = args.settings ?? {};
-        const map = { language: 'review.language', me: 'me.author', profileId: 'claude.profileId', notify: 'notify.enabled', autoEnabled: 'auto.enabled', autoInterval: 'auto.interval.minutes', autoMax: 'auto.max.per.cycle', followUpDays: 'followup.days', asideWidth: 'ui.asideWidth', wrapLines: 'ui.wrapLines', diffLayout: 'ui.diffLayout', diffFont: 'ui.diffFont', uiFont: 'ui.font', announceChannel: 'announce.channel', announceEnabled: 'announce.enabled', announcePublished: 'announce.published', escalateChannel: 'escalate.channel', watchEnabled: 'auto.watch', watchSeconds: 'auto.watch.seconds' };
+        const map = { language: 'review.language', me: 'me.author', profileId: 'claude.profileId', notify: 'notify.enabled', autoEnabled: 'auto.enabled', autoInterval: 'auto.interval.minutes', autoMax: 'auto.max.per.cycle', autoFixBudget: 'fix.auto.budget.usd', autoFixMax: 'fix.auto.max.per.review', followUpDays: 'followup.days', asideWidth: 'ui.asideWidth', wrapLines: 'ui.wrapLines', diffLayout: 'ui.diffLayout', diffFont: 'ui.diffFont', uiFont: 'ui.font', announceChannel: 'announce.channel', announceEnabled: 'announce.enabled', announcePublished: 'announce.published', escalateChannel: 'escalate.channel', watchEnabled: 'auto.watch', watchSeconds: 'auto.watch.seconds' };
         for (const [field, key] of Object.entries(map)) {
           if (!(field in input)) continue;
           const value = input[field];
           if (typeof value === 'boolean') s.store.setPref(key, value ? 'true' : 'false');
           else if (field === 'autoInterval' || field === 'autoMax' || field === 'followUpDays') s.store.setPref(key, String(Math.max(1, Number.parseInt(value, 10) || 1)));
+          else if (field === 'autoFixBudget') s.store.setPref(key, String(Math.max(0, Math.round((Number.parseFloat(value) || 0) * 100) / 100)));
+          else if (field === 'autoFixMax') s.store.setPref(key, String(Math.min(100, Math.max(1, Number.parseInt(value, 10) || 1))));
           else if (field === 'asideWidth') s.store.setPref(key, String(Math.min(900, Math.max(160, Number.parseInt(value, 10) || 290))));
           else if (field === 'diffFont') s.store.setPref(key, String(Math.min(16, Math.max(10, Number.parseInt(value, 10) || 12))));
           else if (field === 'diffLayout') s.store.setPref(key, value === 'split' ? 'split' : 'unified');
@@ -1672,7 +2364,8 @@ class ReviewService {
       },
       openUrl: (args) => {
         const url = String(args.url ?? '');
-        if (!/^https:\/\/(github\.com|bitbucket\.org)\//.test(url)) throw new Error('Only GitHub and Bitbucket links open from here.');
+        const forgejo = s.store.repos().filter((repo) => repo.provider === 'FORGEJO' && repo.baseUrl).map((repo) => `${repo.baseUrl}/`);
+        if (!/^https:\/\/(github\.com|bitbucket\.org)\//.test(url) && !forgejo.some((base) => url.startsWith(base)) && !s.openable.has(url)) throw new Error('Only links to the forges of your repositories open from here.');
         s.openExternal(url);
         return { ok: true };
       },
@@ -1908,8 +2601,20 @@ class ReviewService {
       /** Your own words, to the thread, the room, the author, or any of the three. */
       /** The change a fix needs in another repository: made in a copy of it, then pushed as a pull request there. */
       crossfixPrepare: async (args) => ({ ok: true, job: await s.crossfix.prepare(str(args.fixId, 'A fix'), Number(args.index ?? 0), { note: String(args.note ?? '').slice(0, 4000), depth: args.depth ? String(args.depth) : null }) }),
+      /** After a merge that turned its target red: read its build again now, fix it on a new branch, or revert the merge — each a new pull request, never a push to the target. */
+      afterMergeCheck: async (args) => ({ ok: true, afterMerge: await e.readAfterMerge(str(args.repoId, 'A repository'), num(args.prId), { force: true }) }),
+      afterMergePrepare: async (args) => ({ ok: true, job: await s.afterMerge.prepare(str(args.repoId, 'A repository'), num(args.prId), { kind: String(args.kind ?? ''), note: String(args.note ?? '').slice(0, 4000) }) }),
+      afterMergePublish: async (args) => s.afterMerge.publish(str(args.repoId, 'A repository'), num(args.prId)),
+      afterMergeDiscard: (args) => s.afterMerge.discard(str(args.repoId, 'A repository'), num(args.prId)),
+      afterMergeDismiss: (args) => s.dismissAfterMerge(str(args.repoId, 'A repository'), num(args.prId)),
       crossfixPublish: async (args) => s.crossfix.publish(str(args.fixId, 'A fix'), Number(args.index ?? 0)),
       crossfixDiscard: (args) => s.crossfix.discard(str(args.fixId, 'A fix'), Number(args.index ?? 0)),
+      crossfixTrack: async (args) => ({ ok: true, job: await s.crossfix.track(str(args.fixId, 'A fix'), Number(args.index ?? 0)) }),
+      // This side, once the other half is opened (or merged): even when the partial fix here already closed the finding.
+      crossfixFront: async (args) => {
+        const { findingId, note, depth } = s.crossfix.front(str(args.fixId, 'A fix'), Number(args.index ?? 0));
+        return { ok: true, fix: await s.fixer.fixAgain(findingId, { note, depth }) };
+      },
       /** The pull request's author's Teams address, given by hand when a message to them had nowhere to go. */
       matchAuthor: (args) => {
         const repo = e.requireRepo(str(args.repoId, 'A repository'));
@@ -1929,7 +2634,7 @@ class ReviewService {
         reason: ['review', 'merge', 'comments', 'other'].includes(args.reason) ? args.reason : null,
       }),
       /** The author, by direct message: their branch does not merge, and what is in the way. */
-      tellConflicts: (args) => s.tellConflicts(str(args.repoId, 'A repository'), num(args.prId), { note: args.note }),
+      tellConflicts: (args) => s.tellConflicts(str(args.repoId, 'A repository'), num(args.prId), { note: args.note, anyway: args.anyway === true }),
       speak: (args) => s.speak(str(args.repoId, 'A repository'), num(args.prId), {
         text: args.text,
         to: {
@@ -1968,6 +2673,9 @@ class ReviewService {
         return { ok: true };
       },
       setFixPresets: (args) => ({ ok: true, presets: f.setPresets(Array.isArray(args.presets) ? args.presets : null) }),
+      fixBuild: (args) => s.fixBuild(str(args.repoId, 'A repository'), num(args.prId)),
+      rerunBuild: (args) => s.rerunBuild(str(args.repoId, 'A repository'), num(args.prId)),
+      updateBranch: (args) => s.updateBranch(str(args.repoId, 'A repository'), num(args.prId), { style: args.style === 'rebase' ? 'rebase' : 'merge' }),
       addWorkshopTask: (args) => ({ ok: true, finding: f.addTask(str(args.repoId, 'A repository'), num(args.prId), { text: String(args.text ?? '').slice(0, 8000), title: String(args.title ?? '').slice(0, 120), filePath: String(args.filePath ?? '').slice(0, 500), lineNo: args.lineNo ? Number(args.lineNo) : null }) }),
       /** What one fix changed, or everything waiting to be handed back, as the panel's diff wants it. */
       fixDiff: async (args) => {
@@ -1991,7 +2699,8 @@ class ReviewService {
         const pr = s.engine.prOrThrow(repoId, prId);
         const dir = f.dirFor(repo, prId);
         if (!s.git.isRepo(dir)) throw new Error(`There is no workshop for PR #${prId}.`);
-        const theirs = (await s.git.branchHead(repo.localPath, pr.sourceBranch)) ?? (await s.git.revParse(repo.localPath, `origin/${pr.sourceBranch}`));
+        const remote = await s.engine.remoteName(repo);
+        const theirs = (await s.git.branchHead(repo.localPath, pr.sourceBranch)) ?? (remote ? await s.git.revParse(repo.localPath, `${remote}/${pr.sourceBranch}`) : null);
         const ours = await s.git.branchHead(dir, pr.sourceBranch);
         if (!theirs || !ours) throw new Error('The branch could not be read on both sides.');
         if (theirs === ours) return { ok: true, files: [], from: theirs, to: ours };
@@ -2003,16 +2712,38 @@ class ReviewService {
         const prId = num(args.prId);
         const review = s.store.latestDone(repoId, prId);
         if (!review) throw new Error('There is no finished review.');
-        const open = s.store.findingsForReview(review.id).filter((finding) => !rules.closed(finding) && !finding.dismissedAt);
-        return { ok: true, ...(await f.fixAll(open.map((finding) => finding.id))) };
+        let open = s.store.findingsForReview(review.id).filter((finding) => !rules.closed(finding) && !finding.dismissedAt);
+        // Some of them by id — those automatic mode left — and only while they are still open on this pull request.
+        if (Array.isArray(args.findingIds)) {
+          const asked = new Set(args.findingIds.map(String));
+          open = s.store.findingsForPr(repoId, prId).filter((finding) => asked.has(finding.id) && !rules.closed(finding) && !finding.dismissedAt);
+        }
+        const out = await f.fixAll(open.map((finding) => finding.id));
+        return { ok: true, committed: out.committed, errors: out.errors, stopped: out.stopped ? { reason: out.stopped.reason, left: out.stopped.left.length } : null };
+      },
+      clearAutoFixNote: (args) => {
+        f.clearAutoReport(str(args.repoId, 'A repository'), num(args.prId));
+        s.engine.changed(str(args.repoId, 'A repository'), num(args.prId));
+        return { ok: true };
       },
       retryFixReply: (args) => f.retryReply(str(args.fixId, 'A fix')),
       giveBack: async (args) => {
-        const result = await f.giveBack(str(args.repoId, 'A repository'), num(args.prId), { upToFixId: args.upToFixId ? String(args.upToFixId) : null, push: args.push === true });
-        if (result?.pushed?.ok) s.afterPush(str(args.repoId, 'A repository'), num(args.prId));
+        // `toBranch`: onto a new branch, for when the PR was merged or declined while the fixes waited.
+        const result = await f.giveBack(str(args.repoId, 'A repository'), num(args.prId), { upToFixId: args.upToFixId ? String(args.upToFixId) : null, push: args.push === true, toBranch: args.toBranch ? String(args.toBranch).slice(0, 200) : null });
+        if (result?.pushed?.ok && !result.newBranch) s.afterPush(str(args.repoId, 'A repository'), num(args.prId));
         return result;
       },
-      discardWorkshop: (args) => f.discard(str(args.repoId, 'A repository'), num(args.prId)),
+      // `force` discards the fixes still waiting with it: they are taken out, and their findings come back.
+      discardWorkshop: (args) => f.discard(str(args.repoId, 'A repository'), num(args.prId), { force: args.force === true }),
+      /** The workshop's uncommitted changes into its git stash, so fixes can start again. */
+      setAsideWorkshop: (args) => f.setAside(str(args.repoId, 'A repository'), num(args.prId)),
+      /** The fixes waiting put on the PR's newest tip after the author pushed or force-pushed under them: nothing is pushed. */
+      replayWorkshop: (args) => f.replay(str(args.repoId, 'A repository'), num(args.prId)),
+      /** A fix that failed the repository's check, taken out and written again with what the check said. */
+      refixAfterCheck: async (args) => ({ ok: true, fix: await f.refixAfterCheck(str(args.fixId, 'A fix')) }),
+      refixLost: async (args) => ({ ok: true, fix: await f.refixLost(str(args.fixId, 'A fix')) }),
+      /** The repository's check run again on a fix — the workshop's newest — after a cancel, a timeout or a flaky failure. */
+      recheckFix: (args) => f.recheck(str(args.fixId, 'A fix')),
       push: async (args) => {
         const result = await f.push(str(args.repoId, 'A repository'), num(args.prId));
         s.afterPush(str(args.repoId, 'A repository'), num(args.prId));
@@ -2049,15 +2780,33 @@ class ReviewService {
       conflictsAnalyze: async (args) => ({ ok: true, job: await s.conflicts.analyze(str(args.repoId, 'A repository'), num(args.prId)) }),
       /** Carry the read proposal out in that copy, and commit the merge there. */
       conflictsResolve: async (args) => ({ ok: true, job: await s.conflicts.resolve(str(args.repoId, 'A repository'), num(args.prId), { note: String(args.note ?? '').slice(0, 2000) }) }),
+      /** One file of that resolution back to Claude with a note; the other files stay as they are. */
+      conflictsRedoFile: async (args) => ({ ok: true, job: await s.conflicts.redoFile(str(args.repoId, 'A repository'), num(args.prId), { path: str(args.path, 'A file'), note: String(args.note ?? '').slice(0, 2000) }) }),
+      /** This pull request's clashing migration numbers moved to free ones in that copy (on top of a resolution not pushed yet), checked, ready to push. */
+      conflictsRenumber: async (args) => ({ ok: true, job: await s.conflicts.renumber(str(args.repoId, 'A repository'), num(args.prId), migrationChoices(args)) }),
+      /** The repository's check again on that resolution, as it is (after a cancel or a timeout). */
+      conflictsRecheck: async (args) => ({ ok: true, job: await s.conflicts.recheck(str(args.repoId, 'A repository'), num(args.prId)) }),
       /** The merge commit to the pull request's branch, never forced. */
       conflictsPush: async (args) => {
-        const result = await s.conflicts.push(str(args.repoId, 'A repository'), num(args.prId));
+        // The commit the card showed, so a resolution changed since is not pushed unread.
+        const result = await s.conflicts.push(str(args.repoId, 'A repository'), num(args.prId), { sha: typeof args.sha === 'string' && /^[0-9a-f]{4,64}$/i.test(args.sha) ? args.sha : null });
         s.afterPush(str(args.repoId, 'A repository'), num(args.prId));
         return { ok: true, ...result };
       },
       conflictsDiscard: (args) => s.conflicts.discard(str(args.repoId, 'A repository'), num(args.prId)),
       conflictsCancel: (args) => (s.engine.activity.cancel(s.conflicts.key(str(args.repoId, 'A repository'), num(args.prId))) ? { ok: true } : { ok: false, error: 'Nothing is running for these conflicts.' }),
-      merge: (args) => e.merge(str(args.repoId, 'A repository'), num(args.prId), { message: args.message, closeSourceBranch: args.closeSourceBranch !== false, strategy: ['MERGE_COMMIT', 'SQUASH', 'FAST_FORWARD'].includes(args.strategy) ? args.strategy : 'MERGE_COMMIT' }),
+      /** `headSha`: the head the merge card showed — only that one is merged (engine.merge). */
+      merge: (args) => e.merge(str(args.repoId, 'A repository'), num(args.prId), { message: args.message, closeSourceBranch: args.closeSourceBranch !== false, strategy: ['MERGE_COMMIT', 'SQUASH', 'FAST_FORWARD'].includes(args.strategy) ? args.strategy : 'MERGE_COMMIT', ignoreChecks: args.ignoreChecks === true, whenChecksPass: args.whenChecksPass === true, headSha: typeof args.headSha === 'string' ? args.headSha : null }),
+      /** Takes back a merge Forgejo was asked to do when the build passes. */
+      cancelAutoMerge: (args) => e.cancelAutoMerge(str(args.repoId, 'A repository'), num(args.prId)),
+      /** The author, by direct message: the merge was refused, why, and what it needs from them. */
+      tellMergeRefusal: (args) => s.tellMergeRefusal(str(args.repoId, 'A repository'), num(args.prId), { note: args.note }),
+      /** Whether it can merge, as its board row says; `fresh` reads the pull request, its build and its target's rules again first (at most once a minute). */
+      mergeStatus: async (args) => {
+        const repoId = str(args.repoId, 'A repository');
+        if (args.fresh === true && s.store.pr(repoId, num(args.prId))) await e.readMergeFacts(repoId, num(args.prId)).catch(() => null);
+        return { ok: true, status: s.mergeStatus(repoId, num(args.prId)) };
+      },
 
       // what the app's doors need to know, never the doors themselves
       brief: (args) => ({ ok: true, text: s.brief(args) }),
@@ -2075,7 +2824,8 @@ class ReviewService {
     try {
       return await handler(args ?? {});
     } catch (error) {
-      return { ok: false, error: String(error?.message ?? error) };
+      // A refused merge carries its reason, so the panel can offer the step that gets past it.
+      return { ok: false, error: String(error?.message ?? error), ...(error?.refusal ? { refusal: error.refusal } : {}) };
     }
   }
 
@@ -2092,7 +2842,7 @@ class ReviewService {
       `I am looking at pull request #${pr.id} of ${repo.owner}/${repo.slug} in Smart Terminal's Code Reviewer.`,
       `Title: ${pr.title}`,
       `Branch: ${pr.sourceBranch} -> ${pr.targetBranch} (head ${pr.headSha.slice(0, 12)})`,
-      `The local clone is at ${repo.localPath}. The diff is \`git diff origin/${pr.targetBranch}...origin/${pr.sourceBranch}\`.`,
+      ...((remote) => [`The local clone is at ${repo.localPath}. The diff is \`git diff ${remote}/${pr.targetBranch}...${remote}/${pr.sourceBranch}\`${remote === 'origin' ? '' : ` (\`${remote}\` is the clone's remote on ${forgeWhere(repo)}; \`origin\` may be an old copy)`}.`])(knownForgeRemote(repo)?.name ?? 'origin'),
     ];
     if (args.failure) {
       /*
@@ -2104,7 +2854,7 @@ class ReviewService {
       const waiting = this.store.pendingReturn(repo.id, pr.id);
       lines.push(
         '',
-        `The fixes for this PR are written in a separate workshop clone at ${dir}, on the branch ${pr.sourceBranch}. Its \`origin\` is my local clone; the clone's \`origin\` is the forge.`,
+        `The fixes for this PR are written in a separate workshop clone at ${dir}, on the branch ${pr.sourceBranch}. Its \`origin\` is my local clone. The pull request lives on ${forgeWhere(repo)}: in the clone, push to the remote that points there (\`git -C ${repo.localPath} remote -v\`) — it may not be \`origin\`, and a remote on another forge (an old Bitbucket one) is an archive, never pushed to.`,
         waiting.length
           ? `Waiting in the workshop to reach the PR (oldest first):\n${waiting.map((fix) => `- ${String(fix.sha ?? '').slice(0, 7)} ${String(fix.summary ?? '').split('\n')[0].slice(0, 120)}`).join('\n')}`
           : 'Nothing is waiting in the workshop.',
@@ -2114,7 +2864,7 @@ class ReviewService {
         String(args.failure.error ?? '').slice(0, 4000),
         '```',
         '',
-        `Find out why, and fix it so those commits end up on origin/${pr.sourceBranch}. Work in the workshop. Never force-push and never rewrite what is already on origin. Show me what you are about to push and wait for my yes before pushing.`,
+        `Find out why, and fix it so those commits end up on ${pr.sourceBranch} of that remote. Work in the workshop. Never force-push and never rewrite what is already on the forge. Show me what you are about to push and wait for my yes before pushing.`,
       );
     } else if (args.findingId) {
       const finding = this.store.finding(String(args.findingId));
@@ -2192,6 +2942,45 @@ function migrationChoices(args) {
   }
   const keys = Array.isArray(args.keys) ? args.keys.map((one) => String(one).slice(0, 300)).slice(0, 100) : null;
   return { keep, overrides, keys: keys && keys.length ? keys : null };
+}
+
+/** A field Timelogbook says as `{code, label}` or as text. */
+function label(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'object') return value.label ?? value.code ?? null;
+  return String(value);
+}
+
+/** What the reviewer shows of a task, out of what Timelogbook said, and the way to its page. */
+function shapeTask(task, site) {
+  const id = task?.id;
+  const space = task?.spaceId;
+  const url = site && id && space ? `${String(site).replace(/\/+$/, '')}/tasks/${encodeURIComponent(space)}?task=${encodeURIComponent(id)}` : null;
+  return {
+    key: String(task?.key ?? ''),
+    title: String(task?.title ?? ''),
+    status: task?.status?.label ?? null,
+    statusCategory: task?.status?.category ?? null,
+    closed: Boolean(task?.closed),
+    assignee: task?.assignee?.name || null,
+    sprint: task?.sprint?.name ?? null,
+    priority: label(task?.priority),
+    type: label(task?.type),
+    dueDate: task?.dueDate ?? null,
+    description: task?.description ? String(task.description).slice(0, 4000) : null,
+    url: url && /^https:\/\//.test(url) ? url : null,
+  };
+}
+
+/** How a forge is called in a sentence. */
+function forgeName(provider) {
+  return { GITHUB: 'GitHub', BITBUCKET: 'Bitbucket', FORGEJO: 'Forgejo' }[provider] ?? 'the forge';
+}
+
+/** Where a repository lives, said so a session can tell its remote from an old one: forge, server, owner/slug. */
+function forgeWhere(repo) {
+  const server = repo.provider === 'FORGEJO' && repo.baseUrl ? ` at ${String(repo.baseUrl).replace(/\/+$/, '')}` : '';
+  return `${forgeName(repo.provider)}${server} as ${repo.owner}/${repo.slug}`;
 }
 
 /**

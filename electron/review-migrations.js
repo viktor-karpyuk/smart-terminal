@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { liveForgeRemote } = require('./review-git');
 
 /**
  * Code Reviewer: one migration number, taken twice.
@@ -296,7 +297,7 @@ const plain = (number) => (/^\d+$/.test(String(number ?? '')) ? Number(number) :
  * tie-break; `targets` the same map; `reserved` the highest number the bus has
  * handed out.
  */
-function renumberPlan({ clashes = [], prs = [], targets = new Map(), reserved = 0, keep = {}, overrides = {}, folder = null }) {
+function renumberPlan({ clashes = [], prs = [], targets = new Map(), reserved = 0, slots = [], keep = {}, overrides = {}, folder = null }) {
   const byId = new Map(prs.map((pr) => [pr.prId, pr]));
   // Every number the folder uses anywhere: a number typed by hand has to be free of all of them.
   const taken = new Set();
@@ -349,6 +350,14 @@ function renumberPlan({ clashes = [], prs = [], targets = new Map(), reserved = 
   for (const prId of [...losesFrom.keys()].sort((a, b) => a - b)) {
     const pr = byId.get(prId);
     if (!pr) continue;
+    /*
+     * A number the bus handed to somebody (a session about to write that
+     * migration, another renumbering not pushed yet) is not in any branch yet,
+     * so `taken` does not have it, and a number typed below the reserved floor
+     * went through — then INSERT OR IGNORE kept the other's reservation and
+     * both ended up with it. This pull request's own renumbering is its own.
+     */
+    const heldByOther = (n) => slots.find((slot) => Number(slot.number) === n && !(slot.token === 'renumber' && Number(slot.prId) === prId)) ?? null;
     const from = losesFrom.get(prId);
     const files = (pr.added ?? [])
       .map((file) => ({ file, number: plain(migrationNumber(file)) }))
@@ -364,6 +373,7 @@ function renumberPlan({ clashes = [], prs = [], targets = new Map(), reserved = 
         const n = /^\d+$/.test(String(wanted).trim()) ? Number(String(wanted).trim()) : NaN;
         if (!Number.isSafeInteger(n) || n < 1) problems.push(`${path.posix.basename(one.file)}: "${String(wanted).slice(0, 20)}" is not a number it can be given.`);
         else if (taken.has(n) || given.has(n)) problems.push(`${path.posix.basename(one.file)}: ${n} is already used${folder ? ` in ${folder}` : ''}; the next free number is used instead.`);
+        else if (heldByOther(n)) problems.push(`${path.posix.basename(one.file)}: ${n} is reserved (${heldByOther(n).label || 'by the bus'}) for a migration nobody has pushed yet; the next free number is used instead.`);
         else { number = n; manual = true; }
       }
       if (number === null) number = nextFree();
@@ -390,11 +400,32 @@ function renumberMessage(step) {
 function renumberComment(step, sha) {
   const list = step.renames.map((one) => `\`${path.posix.basename(one.from)}\` → \`${path.posix.basename(one.to)}\``).join(', ');
   return `Renumbered ${list} so the migration numbers do not clash (${step.why.join('; ')}). ` +
-    `Commit ${String(sha ?? '').slice(0, 7)} is on \`${step.branch}\` — pull before pushing again. ` +
-    'If any environment already ran the old number, it will see the renamed file as new.';
+    `Commit ${String(sha ?? '').slice(0, 7)} is on \`${step.branch}\` — pull before pushing again.\n\n${appliedNote(step.renames)}`;
 }
 
-/** A fork's branch is `owner:branch` and origin does not have it. */
+/**
+ * What a database that already ran the old name makes of the new one — a
+ * shared dev or staging database deployed from this branch. Nothing here can
+ * see such a database, so it is said wherever a renumbering is shown and in
+ * the thread, in the terms of the tool the names belong to.
+ */
+function appliedNote(renames = []) {
+  const one = renames.find((rename) => /^[Vv]\d+__/.test(path.posix.basename(rename.from))) ?? renames[0];
+  if (!one) return '';
+  const from = path.posix.basename(one.from);
+  const to = path.posix.basename(one.to);
+  if (/^[Vv]\d+__/.test(from)) {
+    return `If a shared database (dev, staging) already ran \`${from}\` from this branch, its \`flyway_schema_history\` has version ${one.fromNumber} for it: ` +
+      `there \`flyway validate\` fails (that version is now somebody else's migration, or missing) and \`${to}\` would run the same SQL again. ` +
+      `Before deploying there, move the row: \`UPDATE flyway_schema_history SET version = '${one.toNumber}', script = '${to}' WHERE version = '${one.fromNumber}' AND script = '${from}'\`` +
+      `${renames.length > 1 ? ' (one per renamed file)' : ''}, then \`flyway repair\` if the file's text changed. ` +
+      `The other migration with ${one.fromNumber} is then older than what that database has and needs \`outOfOrder\` there. A database that never ran it needs nothing.`;
+  }
+  return `If a shared database (dev, staging) already ran \`${from}\` from this branch, it records it by file name (Liquibase: DATABASECHANGELOG.FILENAME) ` +
+    `and would run \`${to}\` as a new migration. Update that record before deploying there. A database that never ran it needs nothing.`;
+}
+
+/** A fork's branch is `owner:branch` and the forge's remote does not have it. */
 const readable = (pr) => pr.sourceBranch && pr.targetBranch && !/^[-+]|:/.test(pr.sourceBranch) && !/^[-+]|:/.test(pr.targetBranch);
 
 class MigrationWatch {
@@ -405,9 +436,11 @@ class MigrationWatch {
    * @param {(message: object) => Promise<{ok: boolean, why?: string}>} deps.deliver
    * @param {(repo: object) => string} deps.channelFor the room a repository's alerts go to, '' for none
    */
-  constructor({ store, git, deliver, channelFor, notify = () => {}, emit = () => {}, forge = null, scratch = null }) {
+  constructor({ store, git, deliver, channelFor, notify = () => {}, emit = () => {}, forge = null, scratch = null, activity = null }) {
     this.store = store;
     this.git = git;
+    /** The engine's runs: a repository-wide renumbering is one, so its checks can be followed and cancelled. */
+    this.activity = activity;
     /** Posting the note on a renumbered pull request. */
     this.forge = forge;
     /** Where a renumbering is written: a fresh copy each time, thrown away after. */
@@ -512,6 +545,13 @@ class MigrationWatch {
     return Number(this.store.get('SELECT MAX(number) AS n FROM cr_migration_slot WHERE scope = ?', `r:${repo.id}`)?.n ?? 0);
   }
 
+  /** Each number the bus has reserved in this repository, and for whom: a number typed by hand is checked against them. */
+  reservedSlots(repo) {
+    if (typeof this.store.all !== 'function') return [];
+    return this.store.all('SELECT number, token, pr_id, label FROM cr_migration_slot WHERE scope = ?', `r:${repo.id}`)
+      .map((row) => ({ number: Number(row.number), token: row.token, prId: row.pr_id, label: row.label }));
+  }
+
   /**
    * The plan for every clash in a repository, as it stands now.
    *
@@ -526,7 +566,7 @@ class MigrationWatch {
     if (!folders.length) throw new Error('This repository does not name a migrations folder.');
     if (fetch) {
       const branches = [...new Set(this.store.prs(repoId, { states: ['OPEN'] }).filter(readable).flatMap((pr) => [pr.targetBranch, pr.sourceBranch]))];
-      if (branches.length) await this.git.fetch(repo.localPath, ...branches);
+      if (branches.length) await this.fetchBranches(repo, ...branches);
     }
     const keyed = folders.length > 1;
     const out = { clashes: [], decisions: [], steps: [], problems: [], folders };
@@ -538,7 +578,7 @@ class MigrationWatch {
       const clashes = keys ? all.filter((clash) => keys.includes(clash.key)) : all;
       out.clashes.push(...clashes);
       // The bus hands out numbers for the first folder only; another folder's sequence is its own.
-      const made = renumberPlan({ clashes, prs, targets, reserved: index === 0 ? this.reservedFloor(repo) : 0, keep, overrides, folder });
+      const made = renumberPlan({ clashes, prs, targets, reserved: index === 0 ? this.reservedFloor(repo) : 0, slots: index === 0 ? this.reservedSlots(repo) : [], keep, overrides, folder });
       out.decisions.push(...made.decisions);
       out.problems.push(...made.problems);
       // One commit per pull request, whatever folders it renumbers in.
@@ -571,38 +611,77 @@ class MigrationWatch {
     if (!this.scratch) throw new Error('There is nowhere to write a renumbering.');
     const plan = await this.plan(repoId, { keep, overrides, keys });
     const steps = only ? plan.steps.filter((step) => only.includes(step.prId)) : plan.steps;
-    const remote = await this.git.remoteUrl(repo.localPath);
-    if (!remote) throw new Error('The clone has no origin to push to.');
+    // Asked before any copy is made: a clone with only the archive is told which remote to add, and nothing is pushed.
+    const forge = await this.forgeRemote(repo);
+    const remote = forge.url;
+    if (!remote) throw new Error(`The clone has no ${forge.name} to push to.`);
+    /*
+     * A run of its own, like the conflict copy's: each branch's check can take
+     * up to fifteen minutes, one after another, and there was no way to stop
+     * them short of quitting the app. Cancel stops the check that is running
+     * (that branch is not pushed) and every branch not started yet.
+     */
+    const activity = this.activity;
+    const key = renumberKey(repo.id);
+    if (activity?.has(key)) throw new Error(`The migrations of ${repo.name} are already being renumbered.`);
+    activity?.start(key, { kind: 'renumber', repoId: repo.id, prId: null, repoName: repo.name, title: `Renumbering the migrations of ${repo.name}` });
     const done = [];
-    for (const step of steps) {
-      const dir = path.join(this.scratch, `renumber-${repo.id.slice(0, 8)}-pr${step.prId}-${Date.now()}`);
-      try {
-        await this.git.prepareWorkshop({ origin: repo.localPath, dir, branch: step.branch, hasPendingReturn: async () => false });
-        for (const one of step.renames) {
-          const moved = await this.git.run(dir, ['mv', '--', one.from, one.to]);
-          if (!moved.ok) throw new Error(`git mv ${one.from}: ${moved.output.slice(0, 200)}`);
-          await this.rewriteReferences(dir, path.posix.basename(one.from), path.posix.basename(one.to));
+    try {
+      for (const step of steps) {
+        if (activity?.cancelled(key)) {
+          done.push({ prId: step.prId, ok: false, cancelled: true, error: `Cancelled before it started; nothing was done to ${step.branch}.`, renames: step.renames });
+          continue;
         }
-        const sha = await this.git.commitAll(dir, renumberMessage(step));
-        // The branch, by name, to the real remote — what the clone itself pushes to. Not forced.
-        const pushed = await this.git.run(dir, ['push', remote, `refs/heads/${step.branch}:refs/heads/${step.branch}`]);
-        if (!pushed.ok) throw new Error(/rejected|non-fast-forward|fetch first/i.test(pushed.output)
-          ? `${step.branch} moved since it was read; nothing was pushed. Try again.`
-          : pushed.output.slice(-300));
-        this.reserve(repo, step);
-        let commented = null;
-        if (comment && this.forge) {
-          commented = await this.forge.of(repo).comment(step.prId, renumberComment(step, sha)).then(() => true, (error) => String(error?.message ?? error));
+        activity?.line(key, `#${step.prId} (${step.branch}): ${step.renames.map((one) => `${path.posix.basename(one.from)} → ${path.posix.basename(one.to)}`).join(', ')}`);
+        const dir = path.join(this.scratch, `renumber-${repo.id.slice(0, 8)}-pr${step.prId}-${Date.now()}`);
+        try {
+          await this.git.prepareWorkshop({ origin: repo.localPath, dir, branch: step.branch, hasPendingReturn: async () => false, remote: forge.name });
+          const own = step.renames.flatMap((one) => [one.from, one.to]);
+          const kept = [];
+          for (const one of step.renames) {
+            const moved = await this.git.run(dir, ['mv', '--', one.from, one.to]);
+            if (!moved.ok) throw new Error(`git mv ${one.from}: ${moved.output.slice(0, 200)}`);
+            await this.rewriteReferences(dir, path.posix.basename(one.from), path.posix.basename(one.to), { own, folders: foldersOf(repo), kept });
+          }
+          const sha = await this.git.commitAll(dir, renumberMessage(step));
+          /*
+           * The repository's check before anything leaves: a renumbering that
+           * breaks the build (a class named after its file, a test that loads
+           * the old name) went straight to the author's branch.
+           */
+          const command = String(repo.checkCommand ?? '').trim();
+          if (command) {
+            activity?.line(key, `Checking #${step.prId}: ${command}`);
+            const register = activity ? (handle) => activity.patch(key, { handle }) : null;
+            const checked = await this.git.shell(dir, command, register ? { register } : undefined).catch((error) => ({ ok: false, output: String(error?.message ?? error) }));
+            if (checked.cancelled || activity?.cancelled(key)) throw Object.assign(new Error(`Cancelled during the check; nothing was pushed to ${step.branch}.`), { cancelled: true });
+            if (!checked.ok) {
+              throw new Error(`The check failed on the renumbered branch (\`${command}\`${checked.timedOut ? ', timed out' : ''}); nothing was pushed to ${step.branch}. It ended with: ${String(checked.output ?? '').trim().slice(-600)}`);
+            }
+          }
+          // The branch, by name, to the real remote — what the clone itself pushes to. Not forced.
+          const pushed = await this.git.run(dir, ['push', remote, `refs/heads/${step.branch}:refs/heads/${step.branch}`]);
+          if (!pushed.ok) throw new Error(/rejected|non-fast-forward|fetch first/i.test(pushed.output)
+            ? `${step.branch} moved since it was read; nothing was pushed. Try again.`
+            : pushed.output.slice(-300));
+          this.reserve(repo, step);
+          let commented = null;
+          if (comment && this.forge) {
+            commented = await this.forge.of(repo).comment(step.prId, renumberComment(step, sha)).then(() => true, (error) => String(error?.message ?? error));
+          }
+          done.push({ prId: step.prId, ok: true, sha, renames: step.renames, commented, ...(kept.length ? { kept } : {}) });
+          activity?.line(key, `#${step.prId} pushed (${String(sha).slice(0, 7)}).`);
+        } catch (error) {
+          done.push({ prId: step.prId, ok: false, error: String(error?.message ?? error), renames: step.renames, ...(error?.cancelled ? { cancelled: true } : {}) });
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
         }
-        done.push({ prId: step.prId, ok: true, sha, renames: step.renames, commented });
-      } catch (error) {
-        done.push({ prId: step.prId, ok: false, error: String(error?.message ?? error), renames: step.renames });
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
       }
+    } finally {
+      activity?.end(key);
     }
     // What the branches look like now, so the board stops saying it.
-    await this.git.fetch(repo.localPath, ...new Set(steps.map((step) => step.branch))).catch(() => null);
+    await this.fetchBranches(repo, ...new Set(steps.map((step) => step.branch))).catch(() => null);
     await this.check(repoId).catch(() => null);
     return { done, problems: plan.problems };
   }
@@ -611,19 +690,42 @@ class MigrationWatch {
    * Anything in the branch that names the old file by name now names the new
    * one: a Liquibase changelog that includes it, a test that loads it. Only
    * whole file names are replaced, so `V3__a.sql` never touches `V31__a.sql`.
+   *
+   * A Flyway name is also replaced without its extension: a Java migration's
+   * class is called what its file is (`class V3__a` in `V3__a.java`), and a
+   * renamed file around an unrenamed class does not compile.
+   *
+   * Never inside another migration (`own` lists the paths this renumbering
+   * moves, old and new, which may be edited): Flyway checksums a migration's
+   * whole text, comments too, so a changed word in one that already ran fails
+   * `flyway validate` on every database that ran it. Those are left as they
+   * are and pushed to `kept`, to be said. Binary files are not read.
+   * Returns the files changed.
    */
-  async rewriteReferences(dir, from, to) {
-    const found = await this.git.run(dir, ['grep', '-l', '-F', '-z', '--', from]);
+  async rewriteReferences(dir, from, to, { own = [], folders = [], kept = null } = {}) {
+    const stem = (name) => name.replace(/\.[^.]+$/, '');
+    const flyway = /^[Vv]\d+__./.test(from) && stem(from) !== from;
+    const sought = flyway ? stem(from) : from;
+    const found = await this.git.run(dir, ['grep', '-I', '-l', '-F', '-z', '--', sought]);
     if (!found.ok) return [];
-    const files = found.stdout.split('\0').filter(Boolean);
-    const pattern = new RegExp(`(^|[^A-Za-z0-9_.-])${from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_.-])`, 'g');
-    for (const file of files) {
+    const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const whole = new RegExp(`(^|[^A-Za-z0-9_.-])${escape(from)}(?![A-Za-z0-9_.-])`, 'g');
+    const bare = flyway ? new RegExp(`(^|[^A-Za-z0-9_$])${escape(stem(from))}(?![A-Za-z0-9_$])`, 'g') : null;
+    const changed = [];
+    for (const file of found.stdout.split('\0').filter(Boolean)) {
       const full = path.join(dir, file);
       const text = fs.readFileSync(full, 'utf8');
-      const next = text.replace(pattern, (_all, before) => `${before}${to}`);
-      if (next !== text) fs.writeFileSync(full, next);
+      let next = text.replace(whole, (_all, before) => `${before}${to}`);
+      if (bare) next = next.replace(bare, (_all, before) => `${before}${stem(to)}`);
+      if (next === text) continue;
+      if (!own.includes(file) && migrationNumber(file) !== null && folders.some((folder) => inFolder(file, folder))) {
+        if (kept && !kept.includes(file)) kept.push(file);
+        continue;
+      }
+      fs.writeFileSync(full, next);
+      changed.push(file);
     }
-    return files;
+    return changed;
   }
 
   /** The numbers a renumbering took, reserved like the bus reserves its own. */
@@ -639,6 +741,46 @@ class MigrationWatch {
     }
   }
 
+  /**
+   * A renumbering's numbers given back: one that was never pushed, and is
+   * discarded or made again. Kept, every "Renumber again" climbed one number
+   * past its own last try.
+   */
+  release(repo, prId, renames = []) {
+    for (const one of renames) {
+      this.store.run('DELETE FROM cr_migration_slot WHERE scope = ? AND number = ? AND token = ? AND pr_id = ?', `r:${repo.id}`, Number(one.toNumber), 'renumber', prId);
+    }
+  }
+
+  /**
+   * The clone's remote for the repository's forge (review-git pickRemote):
+   * the branches are read from it and the renumbering pushed to it. A clone
+   * moved to Forgejo often keeps the archived Bitbucket remote as origin —
+   * read there, the numbers were the ones of the day of the move, and the
+   * renumbered branch went to the archive. Throws, naming the remote to add,
+   * when there is none; a git with no `remotes` (a stub) is origin.
+   */
+  async forgeRemote(repo) {
+    if (typeof this.git.remotes !== 'function') return { name: 'origin', url: await this.git.remoteUrl?.(repo.localPath) };
+    return liveForgeRemote(this.git, repo);
+  }
+
+  /** forgeRemote's name, or null: then nothing read here is the pull request's, and git "cannot say". */
+  async remoteName(repo) {
+    return (await this.forgeRemote(repo).catch(() => null))?.name ?? null;
+  }
+
+  /** The named branches fetched from the forge's remote; `{ ok: false }` with why when the clone has none. */
+  async fetchBranches(repo, ...branches) {
+    let remote;
+    try {
+      remote = (await this.forgeRemote(repo)).name;
+    } catch (caught) {
+      return { ok: false, output: String(caught?.message ?? caught) };
+    }
+    return remote === 'origin' || typeof this.git.fetchFrom !== 'function' ? this.git.fetch(repo.localPath, ...branches) : this.git.fetchFrom(repo.localPath, remote, ...branches);
+  }
+
   /** The migrations a pull request's branch adds in a folder, with the head it was read at, or `null` when git cannot say. */
   async addedBy(repo, pr, folder = foldersOf(repo)[0]) {
     /*
@@ -646,12 +788,14 @@ class MigrationWatch {
      * request row remembers: the row can be a list-read behind a fetch, and
      * an answer cached under a stale head is an answer about old code.
      */
-    const tip = await this.git.revParse(repo.localPath, `origin/${pr.targetBranch}`);
-    const head = await this.git.revParse(repo.localPath, `origin/${pr.sourceBranch}`);
+    const remote = await this.remoteName(repo);
+    if (!remote) return null;
+    const tip = await this.git.revParse(repo.localPath, `${remote}/${pr.targetBranch}`);
+    const head = await this.git.revParse(repo.localPath, `${remote}/${pr.sourceBranch}`);
     if (!tip || !head || !folder) return null;
     const key = `${repo.id}#${pr.id}@${head}:${tip}:${folder}`;
     if (this.added.has(key)) return { files: this.added.get(key), head };
-    const result = await this.git.run(repo.localPath, ['diff', '--name-only', '--diff-filter=A', `origin/${pr.targetBranch}...origin/${pr.sourceBranch}`, '--', folder]);
+    const result = await this.git.run(repo.localPath, ['diff', '--name-only', '--diff-filter=A', `${tip}...${head}`, '--', folder]);
     if (!result.ok) return null;
     const files = result.stdout.split('\n').map((line) => line.trim()).filter((file) => inFolder(file, folder));
     this.added.set(key, files);
@@ -660,11 +804,12 @@ class MigrationWatch {
 
   /** The migrations a branch already has in a folder, or `null` when git cannot say. */
   async onTarget(repo, branch, folder = foldersOf(repo)[0]) {
-    const tip = await this.git.revParse(repo.localPath, `origin/${branch}`);
+    const remote = await this.remoteName(repo);
+    const tip = remote ? await this.git.revParse(repo.localPath, `${remote}/${branch}`) : null;
     if (!tip || !folder) return null;
     const key = `${repo.id}@${branch}:${tip}:${folder}`;
     if (this.listed.has(key)) return this.listed.get(key);
-    const result = await this.git.run(repo.localPath, ['ls-tree', '-r', '--name-only', `origin/${branch}`, '--', folder]);
+    const result = await this.git.run(repo.localPath, ['ls-tree', '-r', '--name-only', tip, '--', folder]);
     if (!result.ok) return null;
     const files = result.stdout.split('\n').map((line) => line.trim()).filter((file) => inFolder(file, folder));
     this.listed.set(key, files);
@@ -701,7 +846,7 @@ class MigrationWatch {
   async blockMerge(repo, pr) {
     const folders = foldersOf(repo);
     if (!folders.length || !repo.localPath || !readable(pr)) return null;
-    await this.git.fetch(repo.localPath, pr.targetBranch, pr.sourceBranch);
+    await this.fetchBranches(repo, pr.targetBranch, pr.sourceBranch);
     for (const folder of folders) {
       const read = await this.addedBy(repo, pr, folder);
       const have = await this.onTarget(repo, pr.targetBranch, folder);
@@ -714,4 +859,9 @@ class MigrationWatch {
   }
 }
 
-module.exports = { migrationNumber, foldersOf, clashKey, inventoryOf, findClashes, clashFor, clashSentence, clashMessage, inFolder, renamedTo, renumberPlan, renumberMessage, renumberComment, MigrationWatch };
+/** The run key of a repository-wide renumbering (Activity): what Cancel names. */
+function renumberKey(repoId) {
+  return `renumber:${repoId}`;
+}
+
+module.exports = { renumberKey, migrationNumber, foldersOf, clashKey, inventoryOf, findClashes, clashFor, clashSentence, clashMessage, inFolder, renamedTo, renumberPlan, renumberMessage, renumberComment, appliedNote, MigrationWatch };

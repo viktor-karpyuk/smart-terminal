@@ -289,6 +289,12 @@ contextBridge.exposeInMainWorld('api', {
       ipcRenderer.on('review:event', handler);
       return () => ipcRenderer.removeListener('review:event', handler);
     },
+    // A notification about a pull request was clicked: where it was about.
+    onOpen: (fn) => {
+      const handler = (_e, place) => fn(place);
+      ipcRenderer.on('review:open', handler);
+      return () => ipcRenderer.removeListener('review:open', handler);
+    },
   },
 
   teams: {

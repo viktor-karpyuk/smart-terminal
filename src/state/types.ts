@@ -683,6 +683,20 @@ export interface SessionAnalysis {
 }
 
 /**
+ * Where in the Code Reviewer the sidebar can send somebody. Here rather than
+ * in the store so global.d.ts can name it without pulling the store (and the
+ * terminal registry) into every compile of src/lib.
+ */
+export interface ReviewerPlace {
+  view: 'dashboard' | 'repos' | 'prs' | 'pr' | 'migrations' | 'bus' | 'usage' | 'settings';
+  repoId?: string | null;
+  /** With `pr`: which pull request, opened in a tab of its own. */
+  prId?: number | null;
+  /** With `pr`: what on it to bring into sight — its conflict card, for a "Conflicts now" notification. */
+  focus?: 'conflicts';
+}
+
+/**
  * Where in Jenkins the sidebar can send somebody. A page of the panel, on one
  * of the servers: the panel switches server if it has to and shows the page.
  */

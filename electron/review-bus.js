@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const rules = require('./review-rules');
+const { liveForgeRemote } = require('./review-git');
 
 /**
  * Code Reviewer: the bus — so the things writing in a repository can see each other.
@@ -164,7 +165,9 @@ class ReviewBus {
       const name = path.relative(this.workshopRoot, folder).split(path.sep)[0];
       const match = /^(.*)-pr(\d+)$/.exec(name);
       if (match) {
-        const repo = this.store.repos().find((candidate) => rules.slug(candidate.name) === match[1]);
+        // Named as the fix engine names them: a moved repository's folders say `-forgejo`, and the old ones belong to what it left behind.
+        const named = this.store.repos().filter((candidate) => rules.workshopName(candidate) === match[1]);
+        const repo = named.find((candidate) => !candidate.hidden) ?? named[0];
         if (repo) return { repoId: repo.id, prId: Number(match[2]) };
       }
     }
@@ -174,7 +177,8 @@ class ReviewBus {
     let best = null;
     for (const repo of this.store.repos()) {
       const root = path.resolve(repo.localPath);
-      if (inside(root) && (!best || root.length > best.root.length)) best = { root, repoId: repo.id };
+      // A repository kept for what it had on another forge shares the clone; the live one is who works there.
+      if (inside(root) && (!best || root.length > best.root.length || (root.length === best.root.length && best.hidden && !repo.hidden))) best = { root, repoId: repo.id, hidden: repo.hidden };
     }
     return best ? { repoId: best.repoId, prId: null } : { repoId: null, prId: null };
   }
@@ -318,7 +322,10 @@ class ReviewBus {
   async filesOfPr(repo, pr) {
     const key = `${repo.id}#${pr.id}@${pr.headSha}`;
     if (this.branchFiles.has(key)) return this.branchFiles.get(key);
-    const result = await this.git.run(repo.localPath, ['diff', '--name-only', `origin/${pr.targetBranch}...origin/${pr.sourceBranch}`]);
+    // The forge's remote, not origin: a clone moved to Forgejo may keep the archived one as origin, whose branches stopped moving.
+    const remote = typeof this.git.remotes === 'function' ? (await liveForgeRemote(this.git, repo).catch(() => null))?.name : 'origin';
+    if (!remote) return null;
+    const result = await this.git.run(repo.localPath, ['diff', '--name-only', `${remote}/${pr.targetBranch}...${remote}/${pr.sourceBranch}`]);
     const files = result.ok ? result.stdout.split('\n').map((line) => line.trim()).filter(Boolean) : null;
     if (files) this.branchFiles.set(key, files);
     return files;

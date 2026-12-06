@@ -24,7 +24,7 @@ function readMessage(input = {}) {
       mention: [].concat(to.mention ?? [])
         .filter((one) => one && typeof one === 'object' && text(one.handle, 200))
         .slice(0, 20)
-        .map((one) => ({ handle: text(one.handle, 200), display: text(one.display, 120) })),
+        .map((one) => ({ handle: text(one.handle, 200), display: text(one.display, 120), email: text(one.email, 320) || null })),
     },
     title: text(input.title, 300),
     body: text(input.body, 4000),

@@ -1,6 +1,6 @@
 ---
 name: bitbucket
-description: Pull requests on Bitbucket (and GitHub) from a Smart Terminal session. Use when the user asks whether a branch or worktree already has a pull request, whether its PRs were merged, what a PR says or who approved it, or asks you to open a pull request for the work in a branch — including when Housekeeping handed you a worktree to finish.
+description: Pull requests on Bitbucket, GitHub and Forgejo from a Smart Terminal session. Use when the user asks whether a branch or worktree already has a pull request, whether its PRs were merged, what a PR says or who approved it, or asks you to open a pull request for the work in a branch — including when Housekeeping handed you a worktree to finish.
 allowed-tools:
   - mcp__bitbucket__repositories
   - mcp__bitbucket__repo_for_cwd
@@ -11,10 +11,14 @@ allowed-tools:
 
 # Pull requests from a Smart Terminal session
 
-Smart Terminal's Code Reviewer knows the user's repositories on Bitbucket and
-GitHub, with the tokens they gave it. Through the tools above you read their
-pull requests and open new ones. You never see a token and do not need one: the
-app makes the calls. `curl` against the Bitbucket API, or a token found in a
+Smart Terminal's Code Reviewer knows the user's repositories on Bitbucket,
+GitHub and Forgejo (a team's own server — `repo_for_cwd` says which), with the
+tokens they gave it. The tools are called `bitbucket` for history; they speak to
+whichever forge the repository is on. Through them you read its pull requests
+and open new ones; when the Code Reviewer follows a pull request,
+`pull_request` also says whether it can merge, what holds it and the step that
+moves it. You never see a token and do not need one: the app makes the
+calls. `curl` against any forge's API, `tea`, or a token found in a
 file or in the environment, is never the way — if the tools are missing, the
 repository is not connected; say so and point at Review › Repositories.
 
@@ -33,7 +37,9 @@ guess between two.
    create — report it, or push to the same branch if the user asked for more
    work on it. A merged one means the work already landed.
 3. The branch has to be pushed. `git push -u origin <branch>` if it has no
-   upstream or is ahead of it. Never force-push a branch someone else may have.
+   upstream or is ahead of it — on a clone moved to Forgejo, `origin` may
+   still be the old forge: push to the remote `git remote -v` shows on the
+   Forgejo server. Never force-push a branch someone else may have.
 4. The destination is the branch the work was cut from: usually `develop`;
    `main` or `master` only when the user says so or the repository has no
    `develop`.

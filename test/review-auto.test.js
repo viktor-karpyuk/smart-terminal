@@ -284,3 +284,65 @@ test('a review cycle does not take the watch down with it', () => {
   auto.stopAll();
   assert.equal(auto.watchTimer, null, 'stopping everything does stop it');
 });
+
+/*
+ * Reviews resumed after a restart are paid runs like any other: the cycle's
+ * cap counts them, and jobs that are only dropped (a moved repository, three
+ * attempts) do not use up the room the others had.
+ */
+test('resumed reviews count against the cycle\'s cap; dropped jobs do not use it up', async () => {
+  const jobs = [
+    { id: 'gone', repo_id: 'moved', pr_id: 1, attempts: 0 },
+    { id: 'tired', repo_id: 'r', pr_id: 2, attempts: 3 },
+    { id: 'a', repo_id: 'r', pr_id: 3, attempts: 0 },
+    { id: 'b', repo_id: 'r', pr_id: 4, attempts: 0 },
+    { id: 'c', repo_id: 'r', pr_id: 5, attempts: 0 },
+  ];
+  const dropped = [];
+  const reviewed = [];
+  const repo = { id: 'r', name: 'R', autoReview: true, replyMode: 'OFF' };
+  const fake = {
+    pref: (key, fallback) => ({ 'auto.max.per.cycle': '2', 'auto.watch': 'false' }[key] ?? fallback),
+    pendingJobs: () => jobs.filter((job) => !dropped.includes(job.id)),
+    repo: (id) => (id === 'moved' ? { id, movedTo: 'r2' } : id === 'r' ? repo : null),
+    repos: () => [repo],
+    dropPendingJob: (id) => dropped.push(id),
+    bumpPendingJob: () => {},
+    pr: (repoId, id) => ({ id, state: 'OPEN', headSha: `h${id}` }),
+    doneForHead: () => false,
+    boardFacts: () => new Map(),
+    prs: () => [],
+  };
+  const auto = new AutoReviewer({
+    store: fake,
+    engine: {
+      refreshPrs: async () => ({ prs: [{ id: 9, headSha: 'new' }], fresh: [] }),
+      review: async (repoId, prId) => { reviewed.push(prId); return { ok: true }; },
+      isReviewing: () => false,
+    },
+    fixer: {},
+    setTimer: () => 1,
+    clearTimer: () => {},
+  });
+  const spent = await auto.runOnce();
+  assert.deepEqual(reviewed, [3, 4], 'two resumed — the cap — past the two only dropped');
+  assert.equal(spent, 2, 'and counted: no new review on top of them this cycle');
+  assert.deepEqual(dropped.slice(0, 2), ['gone', 'tired']);
+  assert.ok(!dropped.includes('c'), 'the third waits for the next cycle');
+});
+
+test('the start takes up automatic fixing the app closed under, after the resumed reviews', async () => {
+  const time = clock();
+  const order = [];
+  const auto = new AutoReviewer({
+    store: store({ 'auto.enabled': 'false' }),
+    engine,
+    fixer: { resumeAutomatic: async () => { order.push('fixes'); return 1; } },
+    setTimer: time.setTimer,
+    clearTimer: time.clearTimer,
+  });
+  auto.resumePending = async () => { order.push('reviews'); return 0; };
+  auto.start();
+  await time.fire();
+  assert.deepEqual(order.slice(0, 2), ['reviews', 'fixes']);
+});

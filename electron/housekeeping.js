@@ -24,6 +24,7 @@
  */
 
 const fs = require('node:fs');
+const { forgeName } = require('./review-forge');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
@@ -88,9 +89,14 @@ class Housekeeping {
 
   /**
    * The Code Reviewer's adapter for the repository at a root, matched by its remote:
-   * the way to ask Bitbucket, with the token the person gave that repository there.
+   * the way to ask its forge, with the token the person gave that repository there.
    */
   async #forgeFor(root, preferRemote = null) {
+    return (await this.#forgeAndRemote(root, preferRemote))?.forge ?? null;
+  }
+
+  /** The adapter, and the name of the remote whose address matched it: that is where the branch goes. */
+  async #forgeAndRemote(root, preferRemote = null) {
     if (!this.review?.forgeByRemote) return null;
     const remotes = await new Promise((resolve) => {
       execFile('git', ['remote', '-v'], { cwd: root, timeout: 10_000 }, (error, stdout) => resolve(error ? '' : String(stdout)));
@@ -100,10 +106,12 @@ class Housekeeping {
     const pairs = remotes.split('\n').map((line) => line.split(/\s+/)).filter((parts) => parts[1]);
     const rank = (name) => (name === preferRemote ? 0 : name === 'origin' ? 1 : 2);
     pairs.sort((a, b) => rank(a[0]) - rank(b[0]));
-    const urls = [...new Set(pairs.map((parts) => parts[1]))];
-    for (const url of urls) {
+    const seen = new Set();
+    for (const [name, url] of pairs) {
+      if (seen.has(url)) continue;
+      seen.add(url);
       const found = this.review.forgeByRemote(url);
-      if (found) return found;
+      if (found) return { forge: found, remote: name };
     }
     return null;
   }
@@ -945,16 +953,25 @@ class Housekeeping {
     const base = bases[0] ?? null;
     const log = base ? (await this.#git(row.path, ['log', '--format=%s', '-30', `${base.name}..HEAD`])).out.split('\n').filter(Boolean) : [];
     const subject = log.length === 1 ? log[0] : row.branch.split('/').pop().replace(/[-_]+/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
-    const remote = row.upstream ? row.upstream.split('/')[0] : (await this.#git(row.root, ['remote'])).out.split('\n').filter(Boolean)[0] ?? null;
-    const forge = await this.#forgeFor(row.root, remote);
+    const names = (await this.#git(row.root, ['remote'])).out.split('\n').filter(Boolean);
+    const upstreamRemote = row.upstream ? row.upstream.split('/')[0] : null;
+    // Git lists remotes by name, so a leftover `bitbucket` comes before `origin`: origin first, when there is no upstream.
+    let remote = upstreamRemote ?? (names.includes('origin') ? 'origin' : names[0] ?? null);
+    const matched = await this.#forgeAndRemote(row.root, remote);
+    const forge = matched?.forge ?? null;
+    // The branch goes where the pull request is opened: an upstream on another remote (the forge it left) does not count.
+    if (matched && matched.remote !== remote) remote = matched.remote;
+    const pushedThere = Boolean(upstreamRemote) && upstreamRemote === remote;
     const url = remote ? (await this.#git(row.root, ['remote', 'get-url', remote])).out : '';
-    const via = forge ? (/bitbucket/.test(url) ? 'Bitbucket' : 'GitHub') : /github\.com/.test(url) ? 'gh' : null;
+    const via = forge ? forgeName(forge.repo?.provider) : /github\.com/.test(url) ? 'gh' : null;
     return {
       path: row.path,
       branch: row.branch,
-      upstream: row.upstream,
+      upstream: pushedThere ? row.upstream : null,
+      // Tracking the forge it left: pushed again where the pull request is opened, and tracking that from then on.
+      trackedElsewhere: !pushedThere && row.upstream ? row.upstream : null,
       ahead: row.ahead,
-      mustPush: !row.upstream || row.ahead > 0,
+      mustPush: !pushedThere || row.ahead > 0,
       remote,
       dirtyCount: row.dirtyCount,
       bases,
@@ -1063,7 +1080,7 @@ class Housekeeping {
     lines.push(
       'These worktrees were picked together because they may be the same work, or parts of one. First work out how they relate: the same files, the same ticket, one continuing another, or nothing in common. ' +
         'Then resolve them as a set: keep the worktree that holds the most complete version of each piece of work, bring over what matters from the others (cherry-pick, or apply their diffs), and drop what is duplicated or superseded. ' +
-        'Commit what is worth keeping, push, and open one pull request per distinct piece of work against the nearest base — through the `bitbucket` tools (pull_requests first, create_pull_request after; the user confirms in a dialog) when they are listed, with `gh` otherwise. ' +
+        'Commit what is worth keeping, push, and open one pull request per distinct piece of work against the nearest base — through the `bitbucket` tools (they speak to Bitbucket, GitHub or Forgejo, whichever the repository is on) (pull_requests first, create_pull_request after; the user confirms in a dialog) when they are listed, with `gh` otherwise. ' +
         'Finish with a short table, one line per worktree: kept (and its PR), folded into which other one, or dropped and why — Housekeeping closes the ones that are done from that. Do not remove, reset or force-push any worktree yourself.',
     );
     return lines.join('\n');
@@ -1124,7 +1141,7 @@ class Housekeeping {
     lines.push(
       row.finished
         ? 'This worktree\'s work is already merged. Check nothing uncommitted here still matters; if it does not, say so plainly and I will remove the worktree from Housekeeping. Do not remove it yourself.'
-        : 'Finish this worktree\'s work. Read the commits and the uncommitted changes, run the tests if they are cheap, then either: commit what is worth committing, push the branch (set its upstream if it has none) and open a pull request against the nearest base with a clear description — through the `bitbucket` tools (pull_requests to see whether one exists, create_pull_request to open it; the user confirms in a dialog) when they are listed, with `gh` otherwise; or, if this work should be dropped, say so and why. Do not remove or force-reset the worktree; Housekeeping does that once you report.',
+        : 'Finish this worktree\'s work. Read the commits and the uncommitted changes, run the tests if they are cheap, then either: commit what is worth committing, push the branch (set its upstream if it has none) and open a pull request against the nearest base with a clear description — through the `bitbucket` tools (they speak to Bitbucket, GitHub or Forgejo, whichever the repository is on) (pull_requests to see whether one exists, create_pull_request to open it; the user confirms in a dialog) when they are listed, with `gh` otherwise; or, if this work should be dropped, say so and why. Do not remove or force-reset the worktree; Housekeeping does that once you report.',
     );
     return lines.join('\n');
   }

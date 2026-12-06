@@ -188,6 +188,43 @@ class TeamsService {
     this.store.setSetting(`check.${what}.error`, error ? String(error?.message ?? error) : null);
   }
 
+  /**
+   * After a repository moved forge, the people matched under the old forge's
+   * names are the same people under the new one's: `bitbucket:Ana Gómez`
+   * becomes `forgejo:Ana Gómez` too, with the address and how it was found.
+   * A row the new forge already has is left as it is.
+   */
+  carryPeople(fromProvider, toProvider) {
+    const from = `${String(fromProvider).toLowerCase()}:`;
+    const to = `${String(toProvider).toLowerCase()}:`;
+    let carried = 0;
+    for (const person of this.store.people()) {
+      if (!person.handle?.startsWith(from) || !person.address) continue;
+      const handle = `${to}${person.handle.slice(from.length)}`;
+      if (this.store.person(handle)?.address) continue;
+      if (person.matchedBy === 'HAND') this.store.matchPerson(handle, person.address);
+      else this.store.rememberPerson({ handle, display: person.display, address: person.address, matchedBy: person.matchedBy ?? 'EMAIL' });
+      carried++;
+    }
+    return carried;
+  }
+
+  /**
+   * Where a handle reaches somebody, as a send to it would work it out: the
+   * address matched to it, or — when Teams may guess by address — the one it
+   * is made of, or the one it came with.
+   */
+  addressOf(handle, hint = null) {
+    if (!handle) return null;
+    const read = rules.readHandle(handle);
+    if (!read) return null;
+    const byEmail = this.settings().matchByEmail;
+    const stored = this.store.person(read.handle);
+    // A hand match wins; otherwise the address this send came with, as the send itself would use it.
+    if (stored?.matchedBy === 'HAND' && stored.address) return stored.address;
+    return (byEmail && hint ? hint : null) ?? stored?.address ?? rules.addressFrom(read.handle, { matchByEmail: byEmail });
+  }
+
   settings() {
     /*
      * A setting nobody has written is the fallback, not zero.
@@ -354,7 +391,9 @@ class TeamsService {
     let person = null;
     if (handle) {
       const read = rules.readHandle(handle);
-      const address = rules.addressFrom(read.handle, { matchByEmail: settings.matchByEmail });
+      // A handle that came with an address (the forge's, for its author) may use it as its guess — when guessing by address is allowed.
+      const hint = message.to.handle && message.to.email && settings.matchByEmail ? message.to.email : null;
+      const address = rules.addressFrom(read.handle, { matchByEmail: settings.matchByEmail }) ?? hint;
       person = this.store.rememberPerson({
         handle: read.handle,
         display,
@@ -495,7 +534,8 @@ class TeamsService {
     return message.to.mention.map((mention) => {
       const read = rules.readHandle(mention.handle);
       if (!read) return { mention, tag: null };
-      const address = rules.addressFrom(read.handle, { matchByEmail: this.settings().matchByEmail });
+      const byEmail = this.settings().matchByEmail;
+      const address = rules.addressFrom(read.handle, { matchByEmail: byEmail }) ?? (byEmail && mention.email ? mention.email : null);
       const person = this.store.rememberPerson({ handle: read.handle, display: mention.display, address, matchedBy: address ? 'EMAIL' : null });
       return { mention, tag: person?.address ? { address: person.address, name: mention.display || read.name } : null };
     });

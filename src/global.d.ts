@@ -10,6 +10,7 @@ import type {
   SessionGroup,
   Settings,
   JenkinsPlace,
+  ReviewerPlace,
 } from './state/types';
 
 export interface PtyCreateOptions {
@@ -204,7 +205,7 @@ export interface GitConflictPlan {
   cause: string;
   summary: string;
   risks: string;
-  files: Array<{ path: string; approach: 'OURS' | 'THEIRS' | 'COMBINE' | 'MANUAL'; what: string; proposal: string }>;
+  files: Array<{ path: string; approach: 'OURS' | 'THEIRS' | 'COMBINE' | 'MANUAL'; what: string; proposal: string; loses?: string }>;
 }
 
 export interface GitConflictJob {
@@ -218,6 +219,37 @@ export interface GitConflictJob {
   /** Other files Claude changed to make the resolution work, staged with it. */
   touched?: string[];
   incoming?: string;
+  /** Each resolved file beside both sides, for the review before concluding. */
+  files?: GitConflictFileReview[];
+  /** The file being sent back to Claude right now. */
+  redoing?: string | null;
+  /** Files Claude changed during a redo that could not be put back. */
+  strays?: string[];
+  /** New files Claude created during a redo: the person removes them or keeps them. */
+  created?: string[];
+}
+
+export interface GitConflictFileReview {
+  path: string;
+  kind: string;
+  /** The tool (by the proposal's side) or Claude. */
+  by: 'tool' | 'model';
+  side: 'OURS' | 'THEIRS' | null;
+  did: string | null;
+  /** The note it was last sent back with. */
+  redone: string | null;
+  /** Exactly one side as it was. */
+  sameAs: 'ours' | 'theirs' | null;
+  vsOurs: string | null;
+  vsTheirs: string | null;
+  truncated: boolean;
+  lines: { ours: { added: number; removed: number } | null; theirs: { added: number; removed: number } | null };
+  /** Changed since the resolution was reviewed (by hand): the diffs are what is on disk now. */
+  edited?: boolean;
+  /** That edit is not staged yet; Conclude stages it. */
+  unstaged?: boolean;
+  /** That edit has conflict markers in it again. */
+  markers?: boolean;
 }
 
 export interface GitFile {
@@ -237,6 +269,12 @@ export interface GitFile {
   removed?: number | null;
   /** Still has conflict markers in it, while a merge is going on. */
   markers?: boolean;
+  /** In conflict with no markers to edit: a binary git could not merge, or a submodule both sides moved. */
+  undecided?: 'binary' | 'submodule';
+  /** Unmerged entries only: git's two-letter code (UU, AA, UD, DU, AU, UA, DD), whether it is a submodule, and our side's blob. */
+  unmerged?: string;
+  submodule?: boolean;
+  oursBlob?: string;
 }
 
 export interface GitRef {
@@ -1148,6 +1186,8 @@ declare global {
       review: {
         call(name: string, args?: unknown): Promise<{ ok: boolean; error?: string; [key: string]: unknown }>;
         onEvent(handler: (payload: { type: string; repoId?: string; prId?: number | null; [key: string]: unknown }) => void): () => void;
+        /** A notification about a pull request was clicked. */
+        onOpen(handler: (place: ReviewerPlace) => void): () => void;
       };
       /** Maven and Gradle projects, read — never run — by the main process. */
       build: {
@@ -1305,6 +1345,7 @@ declare global {
     path: string;
     branch: string;
     upstream: string | null;
+    trackedElsewhere?: string | null;
     ahead: number;
     mustPush: boolean;
     remote: string | null;
@@ -1314,7 +1355,7 @@ declare global {
     title: string;
     body: string;
     /** Who takes the request: the reviewer's forge (Bitbucket or GitHub), gh, or nobody. */
-    via: 'Bitbucket' | 'GitHub' | 'gh' | null;
+    via: 'Bitbucket' | 'GitHub' | 'Forgejo' | 'gh' | null;
     reason: string | null;
   }
 

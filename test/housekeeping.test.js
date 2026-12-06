@@ -326,3 +326,28 @@ test('roots must be folders, and checkouts are the root and its direct children 
     sizes.stop();
   }
 });
+
+test('a pull request is opened where the forge is: origin, not a leftover remote that sorts first', { skip }, async () => {
+  const { hk, checkout } = world();
+  const git = (...args) => execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { cwd: checkout, encoding: 'utf8' });
+  git('add', '-A');
+  git('commit', '-q', '-m', 'first');
+  git('branch', '-M', 'develop');
+  git('checkout', '-q', '-b', 'feature/KS-1');
+  fs.writeFileSync(path.join(checkout, 'a.txt'), 'a');
+  git('add', 'a.txt');
+  git('commit', '-q', '-m', 'the work');
+  git('remote', 'add', 'bitbucket', 'git@bitbucket.org:team/app.git');
+  git('remote', 'add', 'origin', 'https://git.example.com/team/app.git');
+  hk.review = { forgeByRemote: (url) => (url.includes('git.example.com') ? { repo: { provider: 'FORGEJO' }, forBranch: async () => [] } : null) };
+  const draft = await hk.prDraft(checkout);
+  assert.equal(draft.via, 'Forgejo');
+  assert.equal(draft.remote, 'origin');
+  assert.equal(draft.mustPush, true);
+
+  // Pushed to the forge it left (its upstream is bitbucket/…): the branch still has to go where the pull request is.
+  git('update-ref', 'refs/remotes/bitbucket/feature/KS-1', 'HEAD');
+  git('branch', '--set-upstream-to=bitbucket/feature/KS-1');
+  const again = await hk.prDraft(checkout);
+  assert.deepEqual([again.remote, again.mustPush, again.upstream], ['origin', true, null]);
+});

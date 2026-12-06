@@ -19,7 +19,7 @@
 
 const brain = require('./teams-bot-brain');
 const { card, tagged } = require('./teams-send');
-const { closed } = require('./review-rules');
+const { closed, authorAsk, authorCanFix } = require('./review-rules');
 
 const LOGIN = 'https://login.microsoftonline.com';
 const QUIET_AFTER_MS = 10 * 60 * 1000;
@@ -253,6 +253,33 @@ class TeamsBot {
     return Boolean(until && until > this.now());
   }
 
+  /**
+   * A repository moved to another forge: its numbers mean other pull requests
+   * now. What was snoozed by number, what a chat or a person was last talking
+   * about, and the buttons on cards sent before — none of it is about the new
+   * pull request with that number.
+   */
+  forgetRepo(repoId) {
+    const snoozes = this.snoozes();
+    for (const key of Object.keys(snoozes)) if (key.startsWith(`${repoId}#`)) delete snoozes[key];
+    this.store.setSetting('bot.snoozes', JSON.stringify(snoozes));
+    for (const [setting, all] of [['bot.people', this.people()], ['bot.rooms', this.rooms()]]) {
+      for (const one of Object.values(all)) if (one?.about?.repoId === repoId) delete one.about;
+      this.store.setSetting(setting, JSON.stringify(all));
+    }
+    const moved = this.movedAt();
+    moved[repoId] = this.now();
+    this.store.setSetting('bot.moved', JSON.stringify(moved));
+  }
+
+  movedAt() {
+    try {
+      return JSON.parse(this.store.setting('bot.moved', '{}')) ?? {};
+    } catch {
+      return {};
+    }
+  }
+
   snooze(repoId, prId, days) {
     const all = this.snoozes();
     for (const [key, until] of Object.entries(all)) if (until <= this.now()) delete all[key];
@@ -318,12 +345,13 @@ class TeamsBot {
     const base = card(message);
     const about = message.about;
     if (!about?.repoId || !about?.prId) return base;
-    const submit = (title, data) => ({ type: 'Action.Submit', title, data: { ...data, repoId: about.repoId, prId: about.prId } });
+    const submit = (title, data) => ({ type: 'Action.Submit', title, data: { ...data, repoId: about.repoId, prId: about.prId, issuedAt: this.now() } });
     return {
       ...base,
       actions: [
         ...base.actions,
         submit('Ver hallazgos', { action: 'findings' }),
+        submit('¿Se puede mergear?', { action: 'mergestatus' }),
         submit('Volver a revisar', { action: 'rereview' }),
         submit('Posponer 1 día', { action: 'snooze', days: 1 }),
       ],
@@ -450,6 +478,11 @@ class TeamsBot {
     if (!command.repoId || !command.prId) {
       return reply('¿Sobre qué PR? Usá los botones de uno de mis mensajes, o respondé a uno de ellos.');
     }
+    // A button on a card from before the repository moved names a pull request of the forge it left.
+    const movedAt = this.movedAt()[command.repoId];
+    if (movedAt && command.from === 'button' && (!command.issuedAt || command.issuedAt < movedAt)) {
+      return reply('Ese mensaje es de antes de que el repositorio se mudara a otro servidor: ese número ya es otro PR. Usá los botones de un mensaje nuevo.');
+    }
 
     const view = await this.review.call('pr', { repoId: command.repoId, prId: command.prId });
     if (!view || view.ok === false || !view.pr) return reply('Ese PR ya no está entre los que sigo.');
@@ -462,10 +495,12 @@ class TeamsBot {
     if (!author) return reply(`Eso lo puede pedir sólo el autor del PR #${view.pr.id}.`);
 
     const key = { conversation: ref.conversationId, pr: `${command.repoId}#${command.prId}`, action: command.action };
-    if (command.action !== 'findings') {
+    // Looking costs nothing and changes nothing: only what acts is counted.
+    if (command.action !== 'findings' && command.action !== 'mergestatus') {
       const refused = brain.withinCaps(this.counts, key, this.now());
       if (refused) return reply(refused);
-      brain.countIn(this.counts, key, this.now());
+      // Updating the branch and re-running are counted when they start: one the reviewer does not offer did nothing.
+      if (command.action !== 'update' && command.action !== 'rerun') brain.countIn(this.counts, key, this.now());
     }
     if (aad) this.remember(aad, { about: { repoId: command.repoId, prId: command.prId } });
     return this.act(command, view, ref);
@@ -485,8 +520,41 @@ class TeamsBot {
         if (!open.length) return this.say(ref, `No hay hallazgos abiertos en ${label}.`);
         return this.post(ref, {
           type: 'message',
-          attachments: [{ contentType: 'application/vnd.microsoft.card.adaptive', content: findingsCard(view, open) }],
+          attachments: [{ contentType: 'application/vnd.microsoft.card.adaptive', content: findingsCard(view, open, this.now()) }],
         });
+      }
+      case 'mergestatus': {
+        const status = await this.mergeStatusOf(command);
+        if (!status) return this.say(ref, `No sé cómo está ${label}: abrilo en el Code Reviewer.`);
+        return this.post(ref, {
+          type: 'message',
+          attachments: [{ contentType: 'application/vnd.microsoft.card.adaptive', content: mergeStatusCard(view, status, this.now(), open.length) }],
+        });
+      }
+      case 'update': {
+        // Only when the Code Reviewer offers it for this head: held on being behind (or behind), and a way to do it from here.
+        const status = await this.mergeStatusOf(command);
+        if (!status?.open) return this.say(ref, `${label} ya no está abierto.`);
+        if (!status.update) return this.say(ref, `No veo que \`${pr.sourceBranch}\` esté atrás de \`${pr.targetBranch}\`: no hay nada que actualizar.`);
+        if (!status.update.how) return this.say(ref, `La rama está atrás de \`${pr.targetBranch}\`, pero desde acá no se puede actualizar (es de un fork, o no hay copia del repositorio). ${authorAsk('behind', pr.targetBranch)}`);
+        return this.slow(ref, `update:${command.repoId}#${command.prId}`, `Traigo \`${pr.targetBranch}\` a \`${pr.sourceBranch}\` (merge, nunca forzado). Te aviso.`, async () => {
+          const out = await this.review.call('updateBranch', { repoId: command.repoId, prId: command.prId, style: 'merge' });
+          if (out?.ok === false) {
+            return out.refusal?.reason === 'conflicts'
+              ? `No se pudo: hay conflictos con \`${pr.targetBranch}\`, así que no subí nada. ${authorAsk('conflicts', pr.targetBranch)}\n\n${out.error}`
+              : `No pude actualizar la rama: ${out.error}`;
+          }
+          return `Listo: ${out?.message ?? 'la rama está al día.'}`;
+        }, () => this.countStep(ref, command));
+      }
+      case 'rerun': {
+        const status = await this.mergeStatusOf(command);
+        if (!status?.open) return this.say(ref, `${label} ya no está abierto.`);
+        if (!status.rerun) return this.say(ref, 'No hay un build fallado que pueda volver a correr desde acá (o el servidor de CI no lo permite). Mirá el link del build en el PR.');
+        return this.slow(ref, `rerun:${command.repoId}#${command.prId}`, `Vuelvo a correr ${status.rerun.names.join(', ')}. Te aviso.`, async () => {
+          const out = await this.review.call('rerunBuild', { repoId: command.repoId, prId: command.prId });
+          return out?.ok === false ? `No pude volver a correrlo: ${out.error}` : `Listo: ${out?.message ?? 'lo volví a correr.'}`;
+        }, () => this.countStep(ref, command));
       }
       case 'snooze': {
         const until = this.snooze(command.repoId, command.prId, command.days);
@@ -522,10 +590,26 @@ class TeamsBot {
     }
   }
 
-  /** Answer now, do it without holding the queue, and answer again with how it went. */
-  async slow(ref, key, starting, work) {
+  countStep(ref, command) {
+    brain.countIn(this.counts, { conversation: ref.conversationId, pr: `${command.repoId}#${command.prId}`, action: command.action }, this.now());
+  }
+
+  /**
+   * The Code Reviewer's own judgement of whether it merges (service.mergeStatus,
+   * the same as its board row), or null when it would not say. Read fresh —
+   * the pull request, its build, its target's rules (at most once a minute
+   * per pull request) — so a build that went green since is not reported red.
+   */
+  async mergeStatusOf(command) {
+    const out = await Promise.resolve().then(() => this.review.call('mergeStatus', { repoId: command.repoId, prId: command.prId, fresh: true })).catch(() => null);
+    return out && out.ok !== false ? out.status ?? null : null;
+  }
+
+  /** Answer now, do it without holding the queue, and answer again with how it went. `started` runs only when it does start (a second press does not count). */
+  async slow(ref, key, starting, work, started = null) {
     if (this.inFlight.has(key)) return this.say(ref, 'Eso ya está en marcha.');
     this.inFlight.add(key);
+    started?.();
     await this.say(ref, starting);
     void work()
       .then((text) => this.say(ref, text))
@@ -536,14 +620,83 @@ class TeamsBot {
   }
 }
 
+/** The heading of each reason a merge is held on, in the bot's words. */
+const HELD = {
+  conflicts: 'Tiene conflictos', 'checks-failed': 'El build falló', 'checks-pending': 'El build no terminó', checks: 'Falta un check requerido',
+  behind: 'La rama está atrás', draft: 'Es un borrador', approvals: 'Faltan aprobaciones', 'changes-requested': 'Hay cambios pedidos',
+  blocked: 'Lo bloquea la protección de la rama', migrations: 'Choca un número de migración', rights: 'No tengo permiso para mergearlo',
+  // The refusals of the last merge tried from here.
+  busy: 'El servidor estaba ocupado', network: 'El servidor no respondió', strategy: 'Esa forma de mergear no está permitida',
+  'head-moved': 'Llegaron commits nuevos', 'branch-gone': 'La rama no está en el servidor', gone: 'El PR ya no está en el servidor', unknown: 'El último merge fue rechazado',
+};
+
+/**
+ * Whether it merges, as the Code Reviewer judges it (the board's "Can't
+ * merge" reason, in its words), what the author can do, and the step the
+ * bot can take for them: update the branch, run the build again.
+ */
+function mergeStatusCard(view, status, now = Date.now(), openFindings = 0) {
+  const pr = view.pr;
+  const data = (action) => ({ action, repoId: view.repo?.id ?? pr.repoId, prId: pr.id, issuedAt: now });
+  const body = [{ type: 'TextBlock', text: `#${pr.id} ${pr.title}`, weight: 'Bolder', size: 'Medium', wrap: true }];
+  const actions = [];
+  const blocked = status.open ? status.blocked : null;
+  if (!status.open) {
+    body.push({ type: 'TextBlock', text: status.state === 'MERGED' ? 'Ya está mergeado.' : 'Ya no está abierto.', wrap: true });
+    // After the merge: the target's build of the merge commit, as the Code Reviewer watched it.
+    const after = status.state === 'MERGED' ? status.afterMerge : null;
+    const target = `\`${after?.targetBranch || pr.targetBranch || 'el destino'}\``;
+    const sha = after?.mergeCommit ? ` (${String(after.mergeCommit).slice(0, 7)})` : '';
+    if (after?.state === 'RED' && after.alreadyRed) {
+      body.push({ type: 'TextBlock', text: `${target} está en rojo, pero ya lo estaba antes de este merge: no lo rompió esto.`, wrap: true, isSubtle: true });
+    } else if (after?.state === 'RED') {
+      const names = (after.failed ?? []).map((one) => one.name).slice(0, 5).join(', ');
+      body.push({ type: 'TextBlock', text: `Pero el build de ${target} quedó en rojo después del merge${sha}${names ? `: ${names}` : ''}.`, weight: 'Bolder', color: 'Attention', wrap: true });
+      const opened = after.opened;
+      body.push({
+        type: 'TextBlock',
+        text: opened
+          ? `Ya hay un PR abierto para ${opened.kind === 'revert' ? 'revertirlo' : 'arreglarlo'}: #${opened.prId} (rama \`${opened.branch}\`).`
+          : 'Desde el Code Reviewer se puede arreglar en una rama nueva o revertir el merge, siempre como un PR nuevo.',
+        wrap: true,
+        isSubtle: true,
+      });
+      if (opened?.url) actions.push({ type: 'Action.OpenUrl', title: `Ver #${opened.prId}`, url: opened.url });
+      actions.push(...(after.failed ?? []).filter((one) => one?.url).slice(0, 5).map((one) => ({ type: 'Action.OpenUrl', title: `Build: ${String(one.name).slice(0, 40)}`, url: one.url })));
+    } else if (after?.state === 'GREEN') {
+      body.push({ type: 'TextBlock', text: `Y el build de ${target} pasó después del merge${sha}.`, wrap: true, isSubtle: true });
+    } else if (after?.state === 'WATCHING') {
+      body.push({ type: 'TextBlock', text: `Estoy mirando el build de ${target} después del merge${sha}.`, wrap: true, isSubtle: true });
+    } else if (after?.state === 'UNKNOWN') {
+      body.push({ type: 'TextBlock', text: `No sé cómo quedó el build de ${target} después del merge${sha}: no informó nada mientras lo miraba.`, wrap: true, isSubtle: true });
+    }
+  } else if (!blocked) {
+    body.push({ type: 'TextBlock', text: 'Por lo último que sé, nada lo frena en el servidor: ni conflictos, ni el build, ni la rama, ni las aprobaciones.', wrap: true });
+    if (openFindings) body.push({ type: 'TextBlock', text: `Quedan ${openFindings} hallazgo${openFindings === 1 ? '' : 's'} abierto${openFindings === 1 ? '' : 's'} de la revisión.`, isSubtle: true, wrap: true });
+  } else {
+    body.push({ type: 'TextBlock', text: (blocked.title === 'Review requested' ? 'Hay una revisión pedida sin responder' : HELD[blocked.reason]) ?? 'No se puede mergear todavía', weight: 'Bolder', color: 'Attention', wrap: true });
+    // The reason in the author's language, built from the facts (the forge's own words after it); the English sentence only when there is none.
+    body.push({ type: 'TextBlock', text: blocked.es || blocked.message, wrap: true, isSubtle: true, spacing: 'None' });
+    const failed = (status.hold?.checks ?? status.refusal?.checks ?? []).filter((one) => one?.url).slice(0, 5);
+    if (blocked.reason === 'checks-failed' && failed.length) actions.push(...failed.map((one) => ({ type: 'Action.OpenUrl', title: `Build: ${String(one.name).slice(0, 40)}`, url: one.url })));
+    // What is only ours to get past (our token's rights, a busy server, a strategy) is not sent to the author to chase.
+    body.push({ type: 'TextBlock', text: authorCanFix(blocked) ? authorAsk(blocked.reason, pr.targetBranch) : 'Esto no depende de vos: lo vemos desde el Code Reviewer.', wrap: true });
+    if (blocked.step === 'update-branch') actions.unshift({ type: 'Action.Submit', title: 'Actualizar la rama', data: data('update') });
+    // Only for the red build it is about: offered beside conflicts it would only spend a run.
+    if (status.rerun && blocked.reason === 'checks-failed') actions.unshift({ type: 'Action.Submit', title: 'Volver a correr el build', data: data('rerun') });
+  }
+  if (pr.url) actions.push({ type: 'Action.OpenUrl', title: 'Abrir el PR', url: pr.url });
+  return { type: 'AdaptiveCard', $schema: 'http://adaptivecards.io/schemas/adaptive-card.json', version: '1.4', body, actions };
+}
+
 /** Every open finding with its two buttons. */
-function findingsCard(view, open) {
+function findingsCard(view, open, now = Date.now()) {
   const pr = view.pr;
   const shown = open.slice(0, 8);
   const button = (title, action, finding) => ({
     type: 'Action.Submit',
     title,
-    data: { action, repoId: view.repo?.id ?? pr.repoId, prId: pr.id, findingId: finding.id },
+    data: { action, repoId: view.repo?.id ?? pr.repoId, prId: pr.id, findingId: finding.id, issuedAt: now },
   });
   return {
     type: 'AdaptiveCard',
@@ -567,4 +720,4 @@ function findingsCard(view, open) {
   };
 }
 
-module.exports = { TeamsBot, NoRoute, parseQueue, decode, findingsCard };
+module.exports = { TeamsBot, NoRoute, parseQueue, decode, findingsCard, mergeStatusCard };
