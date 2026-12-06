@@ -875,7 +875,7 @@ function PullChips({ item }: { item: HousekeepingItem }) {
     return <small className="housekeeping-prs is-unknown">PRs: not asked yet</small>;
   }
   if (!prs.prs.length) {
-    const why = prs.error ? (/known GitHub host/.test(prs.error) ? 'not on GitHub · add the repository in Code Reviewer to ask Bitbucket' : /no git remotes/.test(prs.error) ? 'no remote' : prs.error) : null;
+    const why = prs.error ? (/known GitHub host/.test(prs.error) ? 'not on GitHub · add the repository in Code Reviewer to ask its forge' : /no git remotes/.test(prs.error) ? 'no remote' : prs.error) : null;
     return <small className="housekeeping-prs is-none">no PR{why ? ` · ${why}` : ''}</small>;
   }
   const shown = prs.prs.slice(0, 4);
@@ -996,7 +996,7 @@ function InBaseModal({ item, onClose, onDone }: { item: HousekeepingItem; onClos
 /**
  * The pull request, asked for in place: the title the commits suggest, the base
  * nearest to the branch, a description, and the push the branch needs first.
- * One request, through the reviewer's Bitbucket or GitHub token, or gh.
+ * One request, through the reviewer's Bitbucket, GitHub or Forgejo token, or gh.
  */
 function PrModal({ item, onClose, onDone }: { item: HousekeepingItem; onClose: () => void; onDone: (message: string) => void }) {
   const [draft, setDraft] = useState<HousekeepingPrDraft | null>(null);
@@ -1055,7 +1055,7 @@ function PrModal({ item, onClose, onDone }: { item: HousekeepingItem; onClose: (
           <>
             <p className="usage-note">
               <code>{draft.branch}</code>
-              {draft.upstream ? ` tracks ${draft.upstream}` : ' has never been pushed'}
+              {draft.upstream ? ` tracks ${draft.upstream}` : draft.trackedElsewhere ? ` tracks ${draft.trackedElsewhere}, not where the pull request goes` : ' has never been pushed'}
               {draft.mustPush ? ` · pushed to ${draft.remote ?? 'the remote'} first` : ''}
               {draft.dirtyCount ? ` · ${draft.dirtyCount} uncommitted file${draft.dirtyCount === 1 ? '' : 's'} stay behind` : ''}
               {draft.via ? ` · opened through ${draft.via === 'gh' ? 'GitHub (gh)' : draft.via}` : ''}

@@ -16,7 +16,7 @@ test('buttons are read exactly; words only when they are one of the few it knows
   const about = { repoId: 'r1', prId: 43 };
   assert.deepEqual(
     brain.readCommand({ value: { action: 'fix', repoId: 'r1', prId: '43', findingId: 'f1' } }),
-    { action: 'fix', repoId: 'r1', prId: 43, findingId: 'f1', days: 1, from: 'button' },
+    { action: 'fix', repoId: 'r1', prId: 43, findingId: 'f1', days: 1, issuedAt: null, from: 'button' },
   );
   assert.equal(brain.readCommand({ text: '<at>Code Reviewer</at> volvé a revisar' }, about).action, 'rereview');
   assert.equal(brain.readCommand({ text: 'posponelo 30 dias' }, about).days, 7, 'at most a week');
@@ -45,7 +45,7 @@ test('there is a ceiling on fixes and reviews per pull request per day', () => {
 });
 
 // ── the bot, against fakes that say no when the real thing would ────────────
-function world({ pr = { id: 43, title: 'Add totals', author: 'Mateo Perano', sourceBranch: 'feature/totals' } } = {}) {
+function world({ pr = { id: 43, title: 'Add totals', author: 'Mateo Perano', sourceBranch: 'feature/totals', targetBranch: 'main' } } = {}) {
   const settings = new Map();
   const secrets = new Map();
   const store = {
@@ -123,13 +123,141 @@ test('a reminder from the bot carries buttons about its pull request, and words 
   await w.bot.tick();
   await w.bot.sendTo(MATEO.email, { title: 'Waiting on you', body: '', facts: [], links: [], about: { repoId: 'r1', prId: 43 } });
   const card = w.sent.at(-1).body.attachments[0].content;
-  assert.deepEqual(card.actions.filter((a) => a.type === 'Action.Submit').map((a) => a.data.action), ['findings', 'rereview', 'snooze']);
+  assert.deepEqual(card.actions.filter((a) => a.type === 'Action.Submit').map((a) => a.data.action), ['findings', 'mergestatus', 'rereview', 'snooze']);
   assert.ok(card.actions.every((a) => a.type !== 'Action.Submit' || (a.data.repoId === 'r1' && a.data.prId === 43)));
 
   w.queue.push(w.from(MATEO, { text: 'posponer 2' }));
   await w.bot.tick();
   assert.equal(w.bot.snoozed('r1', 43), true);
   assert.match(w.texts().at(-1), /no te recuerdo nada de #43/);
+});
+
+/*
+ * "Why does it not merge?" is answered with the Code Reviewer's own judgement
+ * (service.mergeStatus — the board's "Can't merge" reason), not a reason of
+ * the bot's own; the steps it offers are the ones the reviewer offers, and
+ * each is checked again when pressed.
+ */
+test('asked why it does not merge, the bot says the reviewer\'s reason, and updates the branch or re-runs the build only when offered', async () => {
+  const w = world();
+  let status = { open: true, headSha: 'h1', blocked: { reason: 'behind', title: 'Behind main', message: 'The branch is behind main, and main requires it to be up to date.', step: 'update-branch', order: 0 }, update: { behind: true, required: true, how: 'forge' }, rerun: null };
+  const asked = [];
+  const real = w.bot.review;
+  w.bot.review = {
+    async call(name, args) {
+      if (name === 'mergeStatus') { asked.push(name); return { ok: true, status }; }
+      if (name === 'updateBranch') { asked.push([name, args]); return { ok: true, message: 'main was merged into feature/totals.' }; }
+      if (name === 'rerunBuild') { asked.push([name, args]); return { ok: true, message: 'Re-running ci/test.' }; }
+      return real.call(name, args);
+    },
+  };
+  assert.equal(brain.readCommand({ text: '¿por qué no se mergea?' }, { repoId: 'r1', prId: 43 }).action, 'mergestatus');
+  assert.equal(brain.readCommand({ text: 'actualizá la rama' }, { repoId: 'r1', prId: 43 }).action, 'update');
+  w.queue.push(w.from(MATEO, { text: '', value: { action: 'mergestatus', repoId: 'r1', prId: 43 } }));
+  await w.bot.tick();
+  const card = w.sent.at(-1).body.attachments[0].content;
+  const words = JSON.stringify(card.body);
+  assert.match(words, /La rama está atrás/);
+  assert.match(words, /main requires it to be up to date/, 'the reviewer\'s own sentence');
+  assert.deepEqual(card.actions.filter((a) => a.type === 'Action.Submit').map((a) => [a.data.action, a.data.prId]), [['update', 43]]);
+
+  // Pressed: checked again, then done through the reviewer's verb, as a merge (never forced).
+  w.queue.push(w.from(MATEO, { text: '', value: { action: 'update', repoId: 'r1', prId: 43 } }));
+  await w.bot.tick();
+  await w.settle();
+  assert.deepEqual(asked.filter((one) => Array.isArray(one)), [['updateBranch', { repoId: 'r1', prId: 43, style: 'merge' }]]);
+  assert.match(w.texts().at(-1), /Listo: main was merged/);
+
+  // Not offered any more (somebody pushed, it is up to date): nothing is done.
+  status = { open: true, headSha: 'h2', blocked: null, update: null, rerun: null };
+  w.queue.push(w.from(MATEO, { text: 'actualizá la rama' }));
+  await w.bot.tick();
+  assert.match(w.texts().at(-1), /no hay nada que actualizar/);
+  w.queue.push(w.from(MATEO, { text: 'volvé a correr' }));
+  await w.bot.tick();
+  assert.match(w.texts().at(-1), /No hay un build fallado/);
+  assert.equal(asked.filter((one) => Array.isArray(one)).length, 1, 'nothing more asked of the forge');
+
+  // Nothing known holds it: said so, with what the review left open.
+  w.queue.push(w.from(MATEO, { text: 'se puede mergear' }));
+  await w.bot.tick();
+  assert.match(JSON.stringify(w.sent.at(-1).body.attachments[0].content.body), /nada lo frena[\s\S]*Quedan 1 hallazgo abierto/);
+
+  // A red build that can run again: the button, and the failed checks linked.
+  status = { open: true, headSha: 'h2', blocked: { reason: 'checks-failed', title: 'Build failed', message: 'The build failed on h2: ci/test.', step: 'rerun-build', order: 1 }, hold: { reason: 'checks-failed', checks: [{ name: 'ci/test', url: 'https://ci/1' }] }, update: null, rerun: { names: ['ci/test'], at: null } };
+  w.queue.push(w.from(MATEO, { text: 'estado' }));
+  await w.bot.tick();
+  const red = w.sent.at(-1).body.attachments[0].content;
+  assert.deepEqual(red.actions.map((a) => a.data?.action ?? a.url), ['rerun', 'https://ci/1']);
+  w.queue.push(w.from(MATEO, { text: '', value: { action: 'rerun', repoId: 'r1', prId: 43 } }));
+  await w.bot.tick();
+  await w.settle();
+  assert.match(w.texts().at(-1), /Listo: Re-running ci\/test/);
+
+  // Somebody else asking is refused like every other action.
+  w.queue.push(w.from(SANTI, { text: '', value: { action: 'update', repoId: 'r1', prId: 43 } }));
+  await w.bot.tick();
+  assert.match(w.texts().at(-1), /sólo el autor/);
+});
+
+test('the merge status is read fresh, says what is not the author\'s as such, offers Re-run only for the red build, and a second press is not counted', async () => {
+  const w = world();
+  const real = w.bot.review;
+  const statusArgs = [];
+  let status = { open: true, headSha: 'h1', blocked: { reason: 'busy', title: 'Merge refused', message: 'GitHub was busy.', step: 'open', order: 3 }, update: null, rerun: null };
+  let release;
+  const updating = new Promise((resolve) => { release = resolve; });
+  let updates = 0;
+  w.bot.review = {
+    async call(name, args) {
+      if (name === 'mergeStatus') { statusArgs.push(args); return { ok: true, status }; }
+      if (name === 'updateBranch') { updates += 1; await updating; return { ok: true, message: 'done' }; }
+      return real.call(name, args);
+    },
+  };
+  w.queue.push(w.from(MATEO, { text: '', value: { action: 'mergestatus', repoId: 'r1', prId: 43 } }));
+  await w.bot.tick();
+  assert.equal(statusArgs[0].fresh, true, 'the pull request is read again before answering');
+  let words = JSON.stringify(w.sent.at(-1).body.attachments[0].content.body);
+  assert.match(words, /El servidor estaba ocupado/);
+  assert.match(words, /Esto no depende de vos/);
+  assert.ok(!/Fijate qué falta/.test(words), 'the author is not sent looking for a busy server');
+  // A red build that could run again, but the branch conflicts first: no Re-run button.
+  status = { open: true, headSha: 'h1', blocked: { reason: 'conflicts', title: 'Conflicts', message: '2 files.', step: 'resolve', order: 2 }, update: null, rerun: { names: ['ci'], at: null } };
+  w.queue.push(w.from(MATEO, { text: 'estado' }));
+  await w.bot.tick();
+  const card = w.sent.at(-1).body.attachments[0].content;
+  assert.ok(!card.actions.some((a) => a.data?.action === 'rerun'));
+  words = JSON.stringify(card.body);
+  assert.match(words, /resolvé los conflictos/);
+  // Update pressed twice while the first runs: one update, one count.
+  status = { open: true, headSha: 'h1', blocked: { reason: 'behind', title: 'b', message: 'm', step: 'update-branch', order: 0 }, update: { behind: true, required: true, how: 'forge' }, rerun: null };
+  w.queue.push(w.from(MATEO, { text: '', value: { action: 'update', repoId: 'r1', prId: 43 } }));
+  await w.bot.tick();
+  w.queue.push(w.from(MATEO, { text: '', value: { action: 'update', repoId: 'r1', prId: 43 } }));
+  await w.bot.tick();
+  assert.match(w.texts().at(-1), /ya está en marcha/);
+  release();
+  await w.settle();
+  assert.equal(updates, 1);
+  const today = Math.floor(NOW / (24 * 3600 * 1000));
+  assert.deepEqual(w.bot.counts['branch:r1#43'], { day: today, n: 1 }, 'the refused second press is not counted');
+});
+
+test('updating the branch from Teams stops at a conflict and says so, without pushing', async () => {
+  const w = world();
+  const real = w.bot.review;
+  w.bot.review = {
+    async call(name, args) {
+      if (name === 'mergeStatus') return { ok: true, status: { open: true, blocked: { reason: 'behind', step: 'update-branch', title: 'b', message: 'm' }, update: { behind: true, required: true, how: 'clone' }, rerun: null } };
+      if (name === 'updateBranch') return { ok: false, error: '2 files conflict with main.', refusal: { reason: 'conflicts' } };
+      return real.call(name, args);
+    },
+  };
+  w.queue.push(w.from(MATEO, { text: '', value: { action: 'update', repoId: 'r1', prId: 43 } }));
+  await w.bot.tick();
+  await w.settle();
+  assert.match(w.texts().at(-1), /hay conflictos con `main`[\s\S]*resolvé los conflictos[\s\S]*2 files conflict/);
 });
 
 test('somebody who is not the author is told so, and nothing happens', async () => {
@@ -302,4 +430,41 @@ test('in a chat, words mean the pull request it last posted about, and only its 
   await w.bot.tick();
   await w.settle();
   assert.ok(w.verbs.some(([name, args]) => name === 'review' && args.prId === 43), 'the author is obeyed');
+});
+
+test('a button on a card from before its repository moved forge names another pull request, and is refused', () => {
+  const at = brain.readCommand({ value: { action: 'rereview', repoId: 'r1', prId: '12', issuedAt: 1000 } });
+  assert.equal(at.issuedAt, 1000);
+  assert.equal(brain.readCommand({ value: { action: 'rereview', repoId: 'r1', prId: '12' } }).issuedAt, null, 'an old card says no time');
+});
+
+test('the "can it merge" card gives the reason in Spanish, and an open review request is not "faltan aprobaciones"', () => {
+  const { mergeStatusCard: card } = require('../electron/teams-bot');
+  const view = { repo: { id: 'r' }, pr: { id: 7, title: 'Totals', url: 'https://x/7', targetBranch: 'main' } };
+  const texts = (status) => card(view, status).body.map((one) => one.text);
+  const es = texts({ open: true, blocked: { reason: 'approvals', title: 'Approvals missing', message: 'main requires 2 approvals; it has 1.', es: '`main` pide 2 aprobaciones; tiene 1.', step: 'open', order: 4 } });
+  assert.ok(es.includes('`main` pide 2 aprobaciones; tiene 1.'));
+  assert.ok(!es.some((one) => /requires/.test(one)), 'not the panel\'s English');
+  assert.ok(texts({ open: true, blocked: { reason: 'approvals', title: 'Review requested', message: 'm', es: 'x', step: 'open', order: 4 } }).includes('Hay una revisión pedida sin responder'));
+  assert.ok(texts({ open: true, blocked: { reason: 'unknown', title: 'Merge refused', message: 'GitHub refused the merge.', step: 'open', order: 3 } }).includes('GitHub refused the merge.'), 'no Spanish sentence: the English one rather than nothing');
+});
+
+test('the "can it merge" card of a merged PR says when its target went red after it, with the build links', () => {
+  const { mergeStatusCard: card } = require('../electron/teams-bot');
+  const view = { repo: { id: 'r' }, pr: { id: 7, title: 'Totals', url: 'https://x/7', targetBranch: 'main' } };
+  const red = card(view, { open: false, state: 'MERGED', afterMerge: { state: 'RED', targetBranch: 'main', mergeCommit: 'abc1234ff', failed: [{ name: 'ci', url: 'https://ci/1' }] } });
+  const texts = red.body.map((one) => one.text);
+  assert.ok(texts.includes('Ya está mergeado.'));
+  assert.ok(texts.includes('Pero el build de `main` quedó en rojo después del merge (abc1234): ci.'));
+  assert.ok(texts.some((one) => /arreglar en una rama nueva o revertir el merge/.test(one)));
+  assert.deepEqual(red.actions.map((one) => one.title), ['Build: ci', 'Abrir el PR']);
+  const was = card(view, { open: false, state: 'MERGED', afterMerge: { state: 'RED', alreadyRed: { sha: 'b' }, failed: [] } }).body.map((one) => one.text);
+  assert.ok(was.some((one) => /ya lo estaba antes de este merge/.test(one)));
+  assert.equal(card(view, { open: false, state: 'MERGED', afterMerge: null }).body.length, 2);
+  // A revert already opened for it: said, linked, and no second one suggested.
+  const opened = card(view, { open: false, state: 'MERGED', afterMerge: { state: 'RED', targetBranch: 'main', failed: [{ name: 'ci', url: 'https://ci/1' }], opened: { kind: 'revert', prId: 900, url: 'https://x/900', branch: 'revert-pr-7' } } });
+  assert.ok(opened.body.some((one) => one.text === 'Ya hay un PR abierto para revertirlo: #900 (rama `revert-pr-7`).'));
+  assert.ok(!opened.body.some((one) => /se puede arreglar/.test(one.text)));
+  assert.ok(opened.actions.some((one) => one.title === 'Ver #900' && one.url === 'https://x/900'));
+  assert.ok(card(view, { open: false, state: 'MERGED', afterMerge: { state: 'UNKNOWN', targetBranch: 'main' } }).body.some((one) => /No sé cómo quedó el build de `main`/.test(one.text)));
 });

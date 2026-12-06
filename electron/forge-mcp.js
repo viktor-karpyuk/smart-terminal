@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * What a Claude session may do to Bitbucket (or GitHub) through the app: read
+ * What a Claude session may do to Bitbucket, GitHub or Forgejo through the app: read
  * the repositories the Code Reviewer knows and their pull requests, and open
  * one — after a person said yes in a dialog. The token stays in the app.
  *
@@ -25,11 +25,18 @@ function parseRemote(url) {
   return { provider: match[1].toLowerCase() === 'github' ? 'GITHUB' : 'BITBUCKET', owner: match[2], slug: match[3] };
 }
 
+const { remoteIsRepo } = require('./review-forge');
+
+const forgeName = (provider) => ({ GITHUB: 'GitHub', BITBUCKET: 'Bitbucket', FORGEJO: 'Forgejo' }[provider] ?? provider);
+
 function remotesOf(cwd) {
   return new Promise((resolve) => {
     execFile('git', ['remote', '-v'], { cwd, timeout: 10_000 }, (error, stdout) => {
       if (error) return resolve([]);
-      resolve([...new Set(String(stdout).split('\n').map((line) => line.split(/\s+/)[1]).filter(Boolean))]);
+      // origin first: git lists remotes by name, and a leftover `bitbucket` remote would otherwise speak for the clone.
+      const pairs = String(stdout).split('\n').map((line) => line.split(/\s+/)).filter((parts) => parts[1]);
+      pairs.sort((a, b) => Number(b[0] === 'origin') - Number(a[0] === 'origin'));
+      resolve([...new Set(pairs.map((parts) => parts[1]))]);
     });
   });
 }
@@ -90,9 +97,7 @@ class ForgeMcp {
 
   async byRemotes(cwd, repos) {
     for (const url of await this.remotes(cwd)) {
-      const parsed = parseRemote(url);
-      if (!parsed) continue;
-      const found = repos.find((repo) => repo.provider === parsed.provider && repo.owner.toLowerCase() === parsed.owner.toLowerCase() && repo.slug.toLowerCase() === parsed.slug.toLowerCase());
+      const found = repos.find((repo) => remoteIsRepo(repo, url));
       if (found) return found;
     }
     return null;
@@ -109,6 +114,66 @@ class ForgeMcp {
     const state = pr.state === 'DECLINED' ? 'declined' : pr.state.toLowerCase();
     const stances = [pr.approvedBy?.length ? `approved by ${pr.approvedBy.join(', ')}` : null, pr.changesRequestedBy?.length ? `changes requested by ${pr.changesRequestedBy.join(', ')}` : null].filter(Boolean).join('; ');
     return `#${pr.id} [${state}${pr.isDraft ? ', draft' : ''}] ${pr.title} — ${pr.sourceBranch} → ${pr.targetBranch} · by ${pr.author} · updated ${pr.updatedOn}${stances ? ` · ${stances}` : ''}${pr.url ? ` · ${pr.url}` : ''}`;
+  }
+
+  /**
+   * Whether an open pull request can merge, as the Code Reviewer judges it —
+   * the same reason and next step its board's "Can't merge" list shows
+   * (review-service `mergeStatus`), so a session does not guess from the
+   * forge's raw fields or retry a merge that is held. Only for the head the
+   * reviewer last read: one pushed since is said to be unchecked.
+   */
+  mergeLines(target, pr) {
+    const service = this.review();
+    const stored = service?.store?.pr?.(target.id, pr.id);
+    if (pr.state === 'MERGED') {
+      // The service's view of it carries a fix or revert already opened for it.
+      const status = stored && typeof service.mergeStatus === 'function' ? service.mergeStatus(target.id, pr.id) : null;
+      return afterMergeLines(stored && { ...stored, afterMerge: status?.afterMerge ?? stored.afterMerge });
+    }
+    if (pr.state !== 'OPEN') return [];
+    if (!stored || typeof service.mergeStatus !== 'function') return [];
+    if (stored.headSha && pr.headSha && stored.headSha !== pr.headSha) {
+      return ['## Can it merge', `Not known for ${String(pr.headSha).slice(0, 7)}: the Code Reviewer last checked ${String(stored.headSha).slice(0, 7)}. Opening it there checks it again.`, ''];
+    }
+    let status;
+    try {
+      status = service.mergeStatus(target.id, pr.id);
+    } catch {
+      return [];
+    }
+    if (!status?.open) return [];
+    if (!status.blocked) return ['## Can it merge', 'Nothing known holds it on the forge (conflicts, build, branch, approvals), as of the last check.', ''];
+    const steps = {
+      'update-branch': `The target can be merged into the branch from the Code Reviewer ("Update the branch").`,
+      'rerun-build': 'The failed checks can be run again from the Code Reviewer ("Re-run").',
+      'fix-build': 'The Code Reviewer can fix the build in its workshop ("Fix the build").',
+      resolve: 'The Code Reviewer can resolve the conflicts in a separate copy ("Resolve the conflicts").',
+      tell: 'It is for the author to fix.',
+      wait: 'Waiting for the build to finish.',
+      forge: 'This token cannot merge it: somebody allowed to merges it on the forge.',
+    };
+    /*
+     * "Open it" said nothing a session could act on: by reason, what to do —
+     * and that retrying the merge is pointless where it is.
+     */
+    const opens = {
+      conflicts: `The forge says it conflicts with ${status.targetBranch ?? 'its target'}: merge the target into the branch and resolve them, or have the Code Reviewer check and resolve them ("Resolve the conflicts").`,
+      migrations: 'A migration number is taken twice: renumber it (the Code Reviewer\'s "Resolve…" on the clash) before merging.',
+      busy: 'The forge was still busy with it: try again in a minute.',
+      network: 'The forge could not be reached: try again when it answers.',
+      'head-moved': 'New commits arrived after it was checked: look at them before merging.',
+      strategy: 'The forge does not allow that merge strategy here: merge with another one.',
+      'branch-gone': 'Its branch is gone from the forge: there is nothing to merge until it is pushed again.',
+      gone: 'The pull request is gone from the forge.',
+      unknown: 'The forge refused it without a reason this app knows: read its words above, or merge it on the forge.',
+      approvals: 'It needs the approvals its target asks for (or a requested review answered): ask the reviewers, then merge.',
+      'changes-requested': 'Somebody asked for changes: those are answered (and their review updated) before it merges.',
+      blocked: "The target's protection holds it: a required approval or check is missing on the forge.",
+      checks: 'A check the target requires has not reported on this head: run it, then merge.',
+    };
+    const step = status.blocked.step === 'open' ? opens[status.blocked.reason] : steps[status.blocked.step];
+    return ['## Can it merge', `No — ${status.blocked.title}: ${status.blocked.message}`, step ?? 'Open it in the Code Reviewer for the way on.', ''];
   }
 
   async handle(request) {
@@ -146,14 +211,14 @@ class ForgeMcp {
   async tool_repositories() {
     const repos = this.repos();
     if (!repos.length) return 'The Code Reviewer knows no repository yet. Add one in Review › Repositories, with its token.';
-    return repos.map((repo) => `${repo.name} — ${repo.provider === 'BITBUCKET' ? 'Bitbucket' : 'GitHub'} ${repo.owner}/${repo.slug}${repo.localPath ? ` · checked out at ${repo.localPath}` : ''}${repo.hasToken || repo.token ? '' : ' · no token'}`).join('\n');
+    return repos.map((repo) => `${repo.name} — ${forgeName(repo.provider)} ${repo.owner}/${repo.slug}${repo.localPath ? ` · checked out at ${repo.localPath}` : ''}${repo.hasToken || repo.token ? '' : ' · no token'}`).join('\n');
   }
 
   async tool_repo_for_cwd({ cwd }, session) {
     const folder = cwd || session.cwd;
     if (!folder) return 'No folder was given and the session has no known working directory.';
     const found = await this.byRemotes(folder, this.repos());
-    return found ? `${folder} belongs to ${found.name} (${found.provider === 'BITBUCKET' ? 'Bitbucket' : 'GitHub'} ${found.owner}/${found.slug}).` : `${folder} matches none of the repositories the Code Reviewer knows (by its git remotes).`;
+    return found ? `${folder} belongs to ${found.name} (${forgeName(found.provider)} ${found.owner}/${found.slug}).` : `${folder} matches none of the repositories the Code Reviewer knows (by its git remotes).`;
   }
 
   async tool_pull_requests({ repo, branch }, session) {
@@ -170,7 +235,7 @@ class ForgeMcp {
     const pr = await forge.get(id);
     if (!pr) return `No pull request #${id} in ${target.name}.`;
     const comments = await forge.comments(id).catch(() => []);
-    const lines = [DATA_NOTE, this.prLine(pr), ''];
+    const lines = [DATA_NOTE, this.prLine(pr), '', ...this.mergeLines(target, pr)];
     if (pr.description) lines.push('## Description', pr.description.slice(0, 6000), '');
     if (comments.length) {
       lines.push(`## Comments (${comments.length})`);
@@ -205,6 +270,29 @@ class ForgeMcp {
     }
     return `Pull request #${created.id} opened in ${target.name}: ${source} → ${destination}${created.url ? ` · ${created.url}` : ''}`;
   }
+}
+
+/**
+ * A merged pull request, after its merge: how the target's build took it, as
+ * the Code Reviewer watched it — so a session asked about a merge that went
+ * through does not take "merged" for "done" while the target is red.
+ */
+function afterMergeLines(stored) {
+  const after = stored?.afterMerge;
+  if (!after || after.dismissedAt) return [];
+  const target = after.targetBranch ?? stored.targetBranch ?? 'the target';
+  const sha = after.mergeCommit ? ` (${String(after.mergeCommit).slice(0, 7)})` : '';
+  const names = (after.failed ?? []).map((one) => `${one.name}${one.url ? ` <${one.url}>` : ''}`).slice(0, 5).join(', ');
+  const line = {
+    WATCHING: `Being watched: the build of ${target} on the merge commit${sha} has not finished or reported yet.`,
+    GREEN: `The build of ${target} passed on the merge commit${sha}.`,
+    UNKNOWN: `Not known: no build of ${target} reported on the merge commit${sha} while it was watched.`,
+    RED: after.alreadyRed
+      ? `${target} is red${names ? ` (${names})` : ''}, and was the same way before this merge: it did not break it.`
+      : `${target} went red after this merge${sha}${names ? `: ${names}` : ''}. Fix it on a new branch from ${target}, or revert the merge as a new pull request (the Code Reviewer does either from this pull request) — never by pushing to ${target} directly.`,
+  }[after.state];
+  const opened = after.state === 'RED' && after.opened ? `A ${after.opened.kind === 'revert' ? 'revert' : 'fix'} is open already: #${after.opened.prId}${after.opened.url ? ` <${after.opened.url}>` : ''} (branch ${after.opened.branch}) — review that one rather than starting another.` : null;
+  return line ? ['## After the merge', line, ...(opened ? [opened] : []), ''] : [];
 }
 
 module.exports = { ForgeMcp, parseRemote, DATA_NOTE };

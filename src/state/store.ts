@@ -27,7 +27,7 @@ import type {
   PendingClose,
   SessionGroup,
 } from './types';
-import type { DropSide, JenkinsPlace, LayoutNode, Profile, Session, SessionKind, Settings } from './types';
+import type { DropSide, JenkinsPlace, LayoutNode, Profile, ReviewerPlace, Session, SessionKind, Settings } from './types';
 import type {
   AuthStatus,
   DirEntry,
@@ -908,13 +908,7 @@ function schedulePersist(get: () => State) {
 
 const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path;
 
-/** Where in the Code Reviewer the sidebar can send somebody. */
-export interface ReviewerPlace {
-  view: 'dashboard' | 'repos' | 'prs' | 'pr' | 'migrations' | 'bus' | 'usage' | 'settings';
-  repoId?: string | null;
-  /** With `pr`: which pull request, opened in a tab of its own. */
-  prId?: number | null;
-}
+export type { ReviewerPlace } from './types';
 
 /** The Code Reviewer's panel, by its contributed id. */
 export const REVIEWER_VIEW = 'code-review';

@@ -319,8 +319,12 @@ electron/
                   read and written (sql), the three engines (drivers), saved connections (store),
                   and the verbs a panel may ask for (service)
   spring.js       Spring Boot applications: found, run, debugged, read
-  review-*.js     Code Reviewer: GitHub/Bitbucket PRs reviewed with your own Claude Code
-                  (rules, prompts, forge, CLI runner, git, store, engine, fixes, sweep, import)
+  review-*.js     Code Reviewer: GitHub/Bitbucket/Forgejo PRs reviewed with your own Claude Code
+                  (rules, prompts, forge, CLI runner, git, store, engine, fixes, sweep, import;
+                  conflicts resolves a PR's merge conflicts in a scratch copy, crossfix fixes in another
+                  repository, aftermerge watches the target's build after a merge and prepares a fix or revert)
+  conflict-merge.js  what both conflict resolvers share; git-conflicts.js is the one for your own
+                  checkout, behind the Git panel
 src/
   state/layout.ts    the split tree: split, drop, prune, resize, collapse
   state/store.ts     zustand store: sessions, layout, settings, pty plumbing

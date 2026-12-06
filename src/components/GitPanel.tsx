@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { startDrag } from '../lib/resize';
 import { asFilePanel, useStore } from '../state/store';
-import type { GitBranch, GitCommit, GitConflictJob, GitFile } from '../global';
+import type { GitBranch, GitCommit, GitConflictFileReview, GitConflictJob, GitFile } from '../global';
 import { Popover } from './Popover';
 import { sections } from '../lib/gitTree';
 import type { Node, Section } from '../lib/gitTree';
@@ -965,6 +965,22 @@ const APPROACH: Record<string, [string, string]> = {
 };
 
 /**
+ * What kind of conflict a file is, when it is not markers to edit: those are
+ * a choice of side, and the list used to show them like any other file.
+ * `null` for an ordinary conflict.
+ */
+function conflictKind(file: GitFile | undefined): [string, string] | null {
+  if (!file) return null;
+  if (file.undecided === 'binary') return ['binary', 'Git cannot merge its contents: one side stays as it is. Say which in the note, or replace the file by hand.'];
+  if (file.undecided === 'submodule') return ['submodule', 'Each side points the submodule at another commit: one of them stays. Say which in the note.'];
+  const code = file.unmerged ?? '';
+  if (code === 'DD') return ['gone on both sides', 'Both sides removed this name — most often each renamed the file to something else. Keep one of the new names.'];
+  if (code === 'AU' || code === 'UA') return ['only on one side', 'Only one side has a file under this name — often one side\'s new name for a file both renamed. It stays or goes as you decide.'];
+  if (code.includes('D')) return ['deleted on one side', 'One side deleted it and the other changed it: it stays or goes as you decide.'];
+  return null;
+}
+
+/**
  * A merge that stopped on conflicts, and the way out of it.
  *
  * Three steps, each one a button somebody presses: what happened and what
@@ -974,6 +990,7 @@ const APPROACH: Record<string, [string, string]> = {
  */
 function MergeConflicts({ root, compact }: { root: string; compact: boolean }) {
   const merge = useStore((s) => s.repos[root]?.merge ?? null);
+  const files = useStore((s) => s.repos[root]?.files);
   const gitDo = useStore((s) => s.gitDo);
   const [job, setJob] = useState<GitConflictJob | null>(null);
   const [note, setNote] = useState('');
@@ -983,8 +1000,13 @@ function MergeConflicts({ root, compact }: { root: string; compact: boolean }) {
    * before the main process has registered the run, and it would have put the
    * buttons back up under a run that had just started.
    */
-  const [pending, setPending] = useState<'analyze' | 'resolve' | null>(null);
+  const [pending, setPending] = useState<'analyze' | 'resolve' | 'redo' | null>(null);
   const working = Boolean(pending || job?.busy);
+  // The resolved files as git sees them now: an edit by hand changes it, and the review is read again.
+  const seen = (job?.resolved ?? []).map((path) => {
+    const one = files?.find((file) => file.path === path);
+    return `${path}:${one ? `${one.index}${one.worktree}${one.added ?? ''}/${one.removed ?? ''}` : '-'}`;
+  }).join('|');
 
   // What is already known about this merge, and its progress while Claude works.
   useEffect(() => {
@@ -1001,26 +1023,55 @@ function MergeConflicts({ root, compact }: { root: string; compact: boolean }) {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [root, working]);
+  }, [root, working, seen]);
+
+  /*
+   * A refusal belongs to the state it was refused in. It stayed up until the
+   * next button press, over a merge that had moved on (a file staged by
+   * hand, a run finished, the merge concluded elsewhere). The state is
+   * stamped when the error lands, after the run's refresh; a later change
+   * clears it.
+   */
+  const stamp = conflictStamp(job, merge?.conflicted, seen);
+  const [errorAt, setErrorAt] = useState<string | null>(null);
+  useEffect(() => {
+    if (!error) return;
+    if (errorAt === null) setErrorAt(stamp);
+    else if (errorAt !== stamp) {
+      setError(null);
+      setErrorAt(null);
+    }
+  }, [error, errorAt, stamp]);
 
   if (!merge) return null;
   const conflicted = merge.conflicted;
   const run = async (name: string, args?: unknown) => {
     setError(null);
-    setPending(name === 'conflictsResolve' ? 'resolve' : 'analyze');
+    setErrorAt(null);
+    let failed: string | null = null;
+    // Only Claude's runs show the busy card: tidying the files it created is a moment's work.
+    setPending(name === 'conflictsResolve' ? 'resolve' : name === 'conflictsRedoFile' ? 'redo' : name === 'conflictsAnalyze' ? 'analyze' : null);
+    let ok = false;
     try {
       const result = await window.api.git.call(name, root, args);
-      if (!result.ok) setError(result.error ?? 'It did not work.');
+      ok = result.ok;
+      if (!result.ok) failed = result.error ?? 'It did not work.';
       const now = await window.api.git.call('conflictsJob', root);
       setJob(now.ok ? (now.job ?? null) : null);
     } finally {
       setPending(null);
     }
     await useStore.getState().refreshRepo(root, 'status');
+    // Set after the refresh, so what the run itself changed is the state the error is about.
+    if (failed) setError(failed);
+    return ok;
   };
 
   const plan = job?.plan;
   const manual = plan?.files.filter((file) => file.approach === 'MANUAL').length ?? 0;
+  // The proposal names every file with its own card: the plain list above it would say them twice.
+  const proposing = !working && job?.step === 'PROPOSED' && Boolean(plan) && conflicted.length > 0;
+  const refusal = job?.step === 'RESOLVED' ? concludeRefusal(job.files) : null;
 
   return (
     <div className={`git-merge${compact ? ' is-compact' : ''}`}>
@@ -1031,11 +1082,21 @@ function MergeConflicts({ root, compact }: { root: string; compact: boolean }) {
         </span>
       </div>
 
-      {conflicted.length > 0 && (
+      {conflicted.length > 0 && !proposing && (
         <ul className="git-merge-files">
-          {conflicted.map((file) => (
-            <li key={file}>{file}</li>
-          ))}
+          {conflicted.map((file) => {
+            const kind = conflictKind(files?.find((one) => one.path === file));
+            return (
+              <li key={file}>
+                {file}
+                {kind && (
+                  <span className="git-merge-chip is-accent" title={kind[1]}>
+                    {kind[0]}
+                  </span>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
 
@@ -1043,13 +1104,19 @@ function MergeConflicts({ root, compact }: { root: string; compact: boolean }) {
 
       {working ? (
         <div className="git-merge-busy">
-          <span>{(pending ?? (job?.step === 'RESOLVING' ? 'resolve' : 'analyze')) === 'resolve' ? 'Resolving as proposed…' : 'Reading both sides and their history…'}</span>
+          <span>
+            {(pending ?? (job?.redoing ? 'redo' : job?.step === 'RESOLVING' ? 'resolve' : 'analyze')) === 'redo'
+              ? `Redoing ${job?.redoing ?? 'the file'} as you asked; the other files stay as they are…`
+              : (pending ?? (job?.step === 'RESOLVING' ? 'resolve' : 'analyze')) === 'resolve'
+                ? 'Resolving as proposed…'
+                : 'Reading both sides and their history…'}
+          </span>
           {job?.busy && job.lines.length > 0 && <span className="git-merge-line">{job.lines[job.lines.length - 1]}</span>}
           <button className="ghost-btn" onClick={() => void window.api.git.call('conflictsCancel', root)}>
             Cancel
           </button>
         </div>
-      ) : job?.step === 'PROPOSED' && plan && conflicted.length > 0 ? (
+      ) : proposing && plan ? (
         <div className="git-merge-plan">
           <h4>What happened</h4>
           <p>{plan.cause}</p>
@@ -1061,14 +1128,22 @@ function MergeConflicts({ root, compact }: { root: string; compact: boolean }) {
           )}
           {plan.files.map((file) => {
             const [label, tone] = APPROACH[file.approach] ?? APPROACH.MANUAL;
+            const kind = conflictKind(files?.find((one) => one.path === file.path));
             return (
               <div className="git-merge-file" key={file.path}>
                 <div className="git-merge-file-head">
                   <span className="git-merge-path">{file.path}</span>
+                  {kind && (
+                    <span className="git-merge-chip is-accent" title={kind[1]}>
+                      {kind[0]}
+                    </span>
+                  )}
                   <span className={`git-merge-chip ${tone}`}>{label}</span>
                 </div>
                 {file.what && <p className="git-merge-what">{file.what}</p>}
                 <p>{file.proposal}</p>
+                {/* What one side loses, said by the analysis: the thing to read twice before resolving. */}
+                {file.loses && <p className="git-merge-loses">Lost from one side: {file.loses}</p>}
               </div>
             );
           })}
@@ -1115,14 +1190,26 @@ function MergeConflicts({ root, compact }: { root: string; compact: boolean }) {
           {job?.step === 'RESOLVED' && (
             <p className="git-merge-hint">
               Resolved and staged: {(job.resolved ?? []).join(', ')}
-              {job.touched?.length ? `, and to make it work: ${job.touched.join(', ')}` : ''}. {job.summary} Look at the changes below, then conclude.
+              {job.touched?.length ? `, and to make it work: ${job.touched.join(', ')}` : ''}. {job.summary} Look at each file below, then conclude.
             </p>
           )}
+          {job?.step === 'RESOLVED' && job.strays?.length ? (
+            <div className="git-merge-risks">Claude also changed {job.strays.join(', ')} while redoing a file, and it could not be put back. Look at {job.strays.length === 1 ? 'it' : 'them'} before concluding.</div>
+          ) : null}
+          {job?.step === 'RESOLVED' && job.created?.length ? <CreatedFiles created={job.created} run={run} /> : null}
+          {job?.step === 'RESOLVED' && job.files?.length ? (
+            <div className="git-merge-plan">
+              <h4>File by file</h4>
+              {job.files.map((file) => (
+                <ResolvedFile key={file.path} file={file} incoming={job.incoming ?? 'what is merged in'} onRedo={(note) => run('conflictsRedoFile', { path: file.path, note })} />
+              ))}
+            </div>
+          ) : null}
           <div className="git-merge-actions">
-            <button className="go-btn" onClick={() => void gitDo(root, 'concludeMerge', {}, 'Concluding the merge')}>
+            <button className="go-btn" disabled={Boolean(refusal)} title={refusal ?? undefined} onClick={() => void gitDo(root, 'concludeMerge', {}, 'Concluding the merge')}>
               Conclude merge
             </button>
-            <span className="git-merge-hint">Commits the merge with git's own message.</span>
+            <span className="git-merge-hint">{refusal ?? "Commits the merge with git's own message."}</span>
             <span className="git-merge-spacer" />
             <button className="ghost-btn is-danger" onClick={() => void gitDo(root, 'abortMerge', {}, 'Aborting the merge')}>
               Abort merge
@@ -1130,6 +1217,117 @@ function MergeConflicts({ root, compact }: { root: string; compact: boolean }) {
           </div>
         </>
       )}
+    </div>
+  );
+}
+
+/**
+ * What a refusal shown in the merge card is about: the step, the file being
+ * redone, the resolved and still-conflicted files and how git sees them. Not
+ * the run's progress lines, which change every second while nothing else does.
+ */
+export function conflictStamp(job: GitConflictJob | null, conflicted: string[] | undefined, seen: string): string {
+  return JSON.stringify([job?.step ?? null, job?.redoing ?? null, job?.resolved ?? [], conflicted ?? [], seen]);
+}
+
+/**
+ * Why Conclude would be refused now, as the review read the files: markers
+ * typed back into a resolved file. Null when it can go. The button used to
+ * stay up and only the refusal said so.
+ */
+export function concludeRefusal(files: GitConflictFileReview[] | undefined): string | null {
+  const marked = (files ?? []).filter((file) => file.markers).map((file) => file.path);
+  return marked.length ? `Conflict markers are in ${marked.join(', ')} again: fix ${marked.length === 1 ? 'it' : 'them'} first.` : null;
+}
+
+/**
+ * One resolved file, judged before the merge is concluded: what it changed
+ * against this branch and against what is merged in, whether it is just one
+ * side as it was, who decided (the tool by the proposal's side, or Claude, in
+ * its own words) — and a way to send it alone back to Claude with a note.
+ */
+export function ResolvedFile({ file, incoming, onRedo }: { file: GitConflictFileReview; incoming: string; onRedo: (note: string) => Promise<boolean> }) {
+  const [open, setOpen] = useState<'ours' | 'theirs' | null>(null);
+  const [redo, setRedo] = useState(false);
+  const [note, setNote] = useState('');
+  const side = file.side === 'OURS' ? 'this branch' : file.side === 'THEIRS' ? incoming : null;
+  const who = file.by === 'tool' ? `Kept ${side ?? 'one side'} as the proposal said` : side ? `Claude kept ${side}` : 'Claude merged it';
+  const count = (lines: { added: number; removed: number } | null) => (lines ? `+${lines.added} −${lines.removed}` : '');
+  const diff = open === 'ours' ? file.vsOurs : open === 'theirs' ? file.vsTheirs : null;
+  return (
+    <div className="git-merge-file">
+      <div className="git-merge-file-head">
+        <span className="git-merge-path">{file.path}</span>
+        <span className="git-merge-chip is-accent">{who}</span>
+        {file.sameAs && (
+          <span className="git-merge-chip is-bad" title="Nothing of the other side is left in it. Fine if that was the decision; worth a look if both were meant to stay.">
+            same as {file.sameAs === 'ours' ? 'this branch' : incoming}
+          </span>
+        )}
+        {file.redone && <span className="git-merge-chip is-ok" title={file.redone}>redone</span>}
+        {file.edited && (
+          <span className={`git-merge-chip ${file.markers ? 'is-bad' : 'is-ok'}`} title={file.unstaged ? 'Changed since the resolution and not staged yet: Conclude stages it with the merge.' : 'Changed since the resolution: what is shown is the file as it is now.'}>
+            {file.markers ? 'edited — markers in it' : file.unstaged ? 'edited by hand, not staged' : 'edited by hand'}
+          </span>
+        )}
+      </div>
+      {file.did && <p className="git-merge-what">{file.did}</p>}
+      <div className="git-merge-actions">
+        <button className="ghost-btn" onClick={() => setOpen(open === 'ours' ? null : 'ours')}>
+          {open === 'ours' ? 'Hide' : `Against this branch ${count(file.lines.ours)}`}
+        </button>
+        <button className="ghost-btn" onClick={() => setOpen(open === 'theirs' ? null : 'theirs')}>
+          {open === 'theirs' ? 'Hide' : `Against ${incoming} ${count(file.lines.theirs)}`}
+        </button>
+        <span className="git-merge-spacer" />
+        <button className="ghost-btn" onClick={() => setRedo(!redo)}>
+          {redo ? 'Never mind' : 'Send back to Claude…'}
+        </button>
+      </div>
+      {open && (diff == null ? <p className="git-merge-hint">Git could not show it.</p> : diff.trim() === '' ? <p className="git-merge-hint">No difference: it is that side exactly.</p> : <Patch text={diff} />)}
+      {open && file.truncated && <p className="git-merge-hint">Shortened: the whole diff is in the changes list.</p>}
+      {redo && (
+        <>
+          <textarea className="git-merge-note" rows={2} placeholder="What is wrong with this file, and what it should be" value={note} onChange={(event) => setNote(event.target.value)} />
+          <div className="git-merge-actions">
+            <button
+              className="primary-btn"
+              disabled={!note.trim()}
+              onClick={() =>
+                void onRedo(note).then((ok) => {
+                  if (!ok) return;
+                  setNote('');
+                  setRedo(false);
+                })
+              }
+            >
+              Redo this file
+            </button>
+            <span className="git-merge-hint">Only this file changes; it is staged again. If it goes wrong, it stays as it is.</span>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * New files Claude wrote while redoing one file: not part of the merge, not
+ * the person's. Removed with one button (or one by one), or kept — never
+ * removed or kept without asking.
+ */
+export function CreatedFiles({ created, run }: { created: string[]; run: (name: string, args?: unknown) => Promise<boolean> }) {
+  return (
+    <div className="git-merge-risks">
+      Claude created {created.length === 1 ? 'a new file' : `${created.length} new files`} while redoing a file: {created.join(', ')}. {created.length === 1 ? 'It is' : 'They are'} not staged and not part of the merge.
+      <div className="git-merge-actions">
+        <button className="ghost-btn is-danger" onClick={() => void run('conflictsRemoveCreated', {})}>
+          {created.length === 1 ? 'Remove it' : 'Remove them'}
+        </button>
+        <button className="ghost-btn" onClick={() => void run('conflictsKeepCreated')}>
+          Keep {created.length === 1 ? 'it' : 'them'}
+        </button>
+      </div>
     </div>
   );
 }

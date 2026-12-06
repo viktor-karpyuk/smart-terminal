@@ -260,6 +260,21 @@ const FIX_DENIED = [
   'Bash(git -C *)',
   'Bash(git --git-dir*)',
   'Bash(git --work-tree*)',
+  /*
+   * The same three that lose or publish work, however they are wrapped: a
+   * pattern is matched against each command of a `&&`/`;` chain from its
+   * start, so `sh -c "git push"`, `FOO=1 git push`, `/usr/bin/git push`,
+   * `git -c k=v push` and `git --no-pager reset` walked past the ones above.
+   * `-c` is denied outright too (config set for one command). Still a list:
+   * a push cannot get anywhere anyway (review-claude noPushEnv).
+   */
+  'Bash(git -c *)',
+  'Bash(*git push*)',
+  'Bash(*git * push*)',
+  'Bash(*git commit*)',
+  'Bash(*git * commit*)',
+  'Bash(*git reset*)',
+  'Bash(*git * reset*)',
   'WebFetch',
   'WebSearch',
 ];
@@ -567,7 +582,7 @@ function finalPassText(parsed) {
 
 function parseFix(raw) {
   const object = parseJsonLoose(raw);
-  if (!object) return { fixed: false, summary: '', reason: '', elsewhere: [], options: [], alternatives: '', alsoResolves: [] };
+  if (!object) return { fixed: false, declined: false, summary: '', reason: '', files: [], elsewhere: [], options: [], alternatives: '', alsoResolves: [] };
   // What has to change in another repository: named, and described well enough to be done there.
   const elsewhere = (Array.isArray(object.elsewhere) ? object.elsewhere : [])
     .filter((item) => item && String(item.repo ?? '').trim() && String(item.change ?? '').trim())
@@ -581,8 +596,12 @@ function parseFix(raw) {
   const alsoResolves = (Array.isArray(object.alsoResolves) ? object.alsoResolves : []).map((item) => String(item ?? '').trim()).filter(Boolean).slice(0, 10);
   return {
     fixed: object.fixed === true,
+    // Said in so many words, as opposed to an answer that could not be read: only this one is believed over a changed tree.
+    declined: object.fixed === false,
     summary: String(object.summary ?? ''),
     reason: String(object.reason ?? ''),
+    // What it says it changed on purpose: anything else a test run or build left is kept out of the commit.
+    files: (Array.isArray(object.files) ? object.files : []).map((item) => String(item ?? '').trim()).filter(Boolean).slice(0, 500),
     elsewhere,
     options,
     alternatives: String(object.alternatives ?? '').slice(0, 3000),
@@ -657,6 +676,52 @@ function fixReply(finding, summary, sha, language) {
 /** The same notice with no thread to hang from: it has to stand on its own. */
 function fixReplyStandalone(finding, summary, sha, language) {
   return `**${finding.title}**\n\n${fixReply(finding, summary, sha, language)}`;
+}
+
+/**
+ * The thread was told "fixed in abc1234" and a force-push of the author's took
+ * that commit off the branch: said under the same thread, so whoever read the
+ * first answer is not left believing it.
+ */
+function fixLostReply(finding, sha, branch, language) {
+  const short = String(sha ?? '').slice(0, 7);
+  return isSpanish(language)
+    ? `⚠️ **Ya no está arreglado**\n\nEl commit \`${short}\` que lo arreglaba salió de \`${branch}\` con un force-push, así que esta observación vuelve a estar abierta. Si el cambio de la rama ya lo resuelve de otra forma, decilo acá.`
+    : `⚠️ **No longer fixed**\n\nCommit \`${short}\`, which fixed this, was taken off \`${branch}\` by a force-push, so this is open again. If the branch now settles it another way, say so here.`;
+}
+
+/**
+ * The thread was told "fixed, not on the branch yet"; now it is. One line,
+ * once, under the same thread: whoever read the first answer knows they can
+ * pull it. `tip` is the branch's head where it was seen (the commit may sit
+ * there under another id, when it went in rebased or cherry-picked).
+ */
+function fixLandedReply(sha, branch, tip, language) {
+  const short = String(sha ?? '').slice(0, 7);
+  const at = tip && !String(tip).startsWith(short) ? ` (${String(tip).slice(0, 7)})` : '';
+  return isSpanish(language)
+    ? `⬆️ **Ya está en la rama**: el arreglo \`${short}\` está en \`${branch}\`${at}.`
+    : `⬆️ **Now on the branch**: fix \`${short}\` is on \`${branch}\`${at}.`;
+}
+
+/**
+ * Whether two findings — from different reviews of one pull request — are
+ * about the same thing. A full review reads the PR's branch, which does not
+ * have the fixes still waiting in the workshop, and finds their findings
+ * again under new ids and slightly other words. Same file, and either the
+ * same title, or a nearby line with a title that shares most of its words.
+ */
+function sameConcern(a, b) {
+  if (!a || !b || !a.filePath || a.filePath !== b.filePath) return false;
+  const words = (text) => new Set(String(text ?? '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').split(/[^a-z0-9_]+/).filter((word) => word.length > 2));
+  const x = words(a.title);
+  const y = words(b.title);
+  if (!x.size || !y.size) return false;
+  if ([...x].join(' ') === [...y].join(' ')) return true;
+  const shared = [...x].filter((word) => y.has(word)).length;
+  const overlap = shared / Math.min(x.size, y.size);
+  const near = a.lineNo != null && b.lineNo != null && Math.abs(Number(a.lineNo) - Number(b.lineNo)) <= 5;
+  return overlap >= 0.8 || (near && overlap >= 0.5);
 }
 
 function fixCommitMessage(finding, summary) {
@@ -741,24 +806,551 @@ function openForCarry(finding) {
  * a merge would drift, and the one that relaxes cannot be undone.
  */
 function mergeBlocker(counts) {
-  if (!counts.prHeadSha) return 'The pull request is not loaded.';
+  return mergeGate(counts)?.message ?? null;
+}
+
+/**
+ * The same gate, saying where it stops: `{ source, message, title, held }`.
+ * `source` is 'loading', 'migrations', 'conflicts', 'forge-conflicts',
+ * 'hold' (the forge will hold it, or refused it: `counts.mergeHeld`) or
+ * 'review' (only what the review still wants). The panel needs it so the
+ * same reason is not said twice — a held merge already has a banner of its
+ * own — and so "ready" is never said over something the forge will refuse.
+ * `held` is true when the forge (or this app) will refuse the merge for it;
+ * false when pressing Merge is still the way (review items, a soft hold, a
+ * busy forge).
+ */
+function mergeGate(counts) {
+  const gate = (source, message, held, title = null) => ({ source, message, held, title });
+  if (!counts.prHeadSha) return gate('loading', 'The pull request is not loaded.', false);
   // Before everything the review says: a migration number taken twice breaks the deploy, whatever the code is like.
-  if (counts.migrationClash) return counts.migrationClash;
+  if (counts.migrationClash) return gate('migrations', counts.migrationClash, true, 'a migration number clashes');
   // The forge refuses these anyway; saying so here is saying it before the click.
-  if (counts.conflicts > 0) return `${counts.conflicts} file(s) conflict with ${counts.targetBranch || 'the target'}: resolve them first.`;
-  if (!counts.hasReview) return 'It has not been reviewed.';
-  if (counts.pendingFindings > 0) return `${counts.pendingFindings} finding(s) not published or dismissed.`;
-  if (counts.pendingNotes > 0) return `${counts.pendingNotes} note(s) not published.`;
-  if (counts.pendingReplies > 0) return `${counts.pendingReplies} reply(ies) waiting for an answer.`;
+  if (counts.conflicts > 0) return gate('conflicts', `${counts.conflicts} file(s) conflict with ${counts.targetBranch || 'the target'}: resolve them first.`, true, 'it has conflicts');
+  // Our merge found none, but the forge says it will not merge it automatically: it is the forge that merges.
+  if (counts.forgeConflicts) return gate('forge-conflicts', counts.forgeConflicts, true, 'the forge says it has conflicts');
+  // What the forge itself will hold it on (a red build, approvals the branch requires), known before the click — or the refusal it gave.
+  const held = counts.mergeHeld ?? null;
+  if (held?.message) return gate('hold', held.message, mergeIsHeld(held), heldTitle(held).toLowerCase());
+  if (counts.mergeHold) return gate('hold', counts.mergeHold, true);
+  const review = (message) => gate('review', message, false);
+  if (!counts.hasReview) return review('It has not been reviewed.');
+  if (counts.pendingFindings > 0) return review(`${counts.pendingFindings} finding(s) not published or dismissed.`);
+  if (counts.pendingNotes > 0) return review(`${counts.pendingNotes} note(s) not published.`);
+  if (counts.pendingReplies > 0) return review(`${counts.pendingReplies} reply(ies) waiting for an answer.`);
   // New commits are required only when we asked for a change. A review that
   // published nothing asked for nothing, and demanding a commit would leave that
   // PR unmergeable forever.
   if (counts.published > 0 && counts.reviewHeadSha && counts.reviewHeadSha === counts.prHeadSha) {
-    return 'No new commits since the review.';
+    return review('No new commits since the review.');
   }
   // Published is not resolved: merging unverified is trusting that someone fixed it because they said so.
-  if (counts.notResolved > 0) return `${counts.notResolved} published comment(s) not resolved.`;
-  if (counts.notVerified > 0) return `${counts.notVerified} published comment(s) not verified.`;
+  if (counts.notResolved > 0) return review(`${counts.notResolved} published comment(s) not resolved.`);
+  if (counts.notVerified > 0) return review(`${counts.notVerified} published comment(s) not verified.`);
+  return null;
+}
+
+/** Refusals that were about the moment, not the pull request: pressing Merge again is the way past them. */
+const PASSING_REASONS = ['busy', 'network', 'unknown', 'strategy'];
+
+/** Whether a hold (or a standing refusal) will stop the merge: not a soft one, not one about the moment. */
+function mergeIsHeld(held) {
+  return Boolean(held && !held.soft && !PASSING_REASONS.includes(held.reason));
+}
+
+/** The short name of what holds a merge, the same on the board, the merge card and the next step. */
+const HELD_TITLES = {
+  'checks-failed': 'The build failed', 'checks-pending': 'The build has not finished', checks: 'A required check has not passed',
+  'head-moved': 'New commits arrived', conflicts: 'It does not merge cleanly', behind: 'The branch is behind its target',
+  approvals: 'Approvals missing', 'changes-requested': 'Changes requested', blocked: 'Blocked by branch protection',
+  'branch-gone': 'A branch is gone', draft: 'Still a draft', rights: 'Not allowed to merge', strategy: 'That strategy is not possible',
+  busy: 'Not ready yet', network: 'No answer', closed: 'Closed', gone: 'Not found', migrations: 'A migration number clashes', unknown: 'Refused',
+};
+
+function heldTitle(held) {
+  if (held?.reason === 'approvals' && held.requested?.length) return 'A review is still requested';
+  return HELD_TITLES[held?.reason] ?? HELD_TITLES.unknown;
+}
+
+/**
+ * What the forge will hold this pull request on when Merge is pressed, worked
+ * out before it is: the build of its head, what its target branch requires
+ * (approvals, checks, who may merge) and what GitHub says about it. Null when
+ * nothing is known to be in the way.
+ *
+ * The same reasons and sentences as a refusal (`mergeRefusal` in the forge),
+ * so the panel offers the same next steps; `predicted` marks it as foreseen,
+ * and `soft` as something the forge only warns about (Bitbucket without
+ * enforced merge checks) — the merge may still go through, and is not stopped
+ * here for it. Every input is optional: `approvals` null means "not known",
+ * and an approval count is not judged on it.
+ *
+ * @param {object} input
+ * @param {object} input.pr the stored pull request (headSha, state, targetBranch, isDraft, checks)
+ * @param {object} [input.rules] what the target branch requires, from the forge's `mergeRules`
+ * @param {{who: string, state: string}[]|null} [input.approvals] the stances on it
+ * @param {string|null} [input.mergeableState] GitHub's word for it
+ * @param {{unofficial?: string[], stale?: string[], requested?: string[]}|null} [input.approvalNotes]
+ *   Forgejo's word on the stances: approvals it does not count (not an
+ *   approver; given on an older head) and official review requests still open
+ * @param {boolean} [input.behind] the branch is known to be behind its target (for this head)
+ * @param {string} [input.forge] how the forge is called in a sentence
+ */
+/**
+ * Whether a required check (as the target names it) is this reported one:
+ * the same name, or — Forgejo's required status checks are glob patterns,
+ * `ci/*` — one the pattern matches (`*` and `?` across slashes too, as
+ * Forgejo compiles them). GitHub and Bitbucket name checks literally.
+ */
+function checkMatches(required, reported) {
+  const want = String(required ?? '');
+  const name = String(reported ?? '');
+  if (want === name) return true;
+  if (!/[*?]/.test(want)) return false;
+  const source = want.split('').map((c) => (c === '*' ? '.*' : c === '?' ? '.' : c.replace(/[.+^${}()|[\]\\]/g, '\\$&'))).join('');
+  return new RegExp(`^${source}$`).test(name);
+}
+
+function mergeHold({ pr, rules = null, approvals = null, approvalNotes = null, mergeableState = null, behind = false, forge = 'the forge' } = {}) {
+  if (!pr || (pr.state && pr.state !== 'OPEN') || !pr.headSha) return null;
+  const target = pr.targetBranch || 'the target';
+  const short = String(pr.headSha).slice(0, 7);
+  const build = pr.checks && !(pr.checks.headSha && pr.checks.headSha !== pr.headSha) ? pr.checks : null;
+  const names = (items) => items.slice(0, 5).map((one) => (typeof one === 'string' ? one : one.name)).join(', ') + (items.length > 5 ? ` and ${items.length - 5} more` : '');
+  const soft = rules ? rules.enforced === false : false;
+  const hold = (reason, message, extra = {}) => ({
+    reason,
+    message: soft ? `${message} ${forge} shows this as a merge check but does not enforce it here, so the merge may still go through.` : message,
+    headSha: pr.headSha,
+    predicted: true,
+    soft,
+    ...extra,
+  });
+  if (rules?.canMerge === false) return { ...hold('rights', `This token may not merge into ${target}: the branch only lets certain people merge. Merge it on ${forge}, or ask somebody who may.`), soft: false };
+  if (pr.isDraft) return { ...hold('draft', 'It is still a draft. The author marks it ready, then it can merge.'), soft: false };
+  if (build?.state === 'FAILED') return { ...hold('checks-failed', `The build failed on ${short}: ${names(build.failed ?? [])}.`, { checks: build.failed ?? [] }), soft: false };
+  if (build?.state === 'PENDING') return { ...hold('checks-pending', `The build has not finished on ${short}: ${names(build.pending ?? [])} still running.`, { checks: build.pending ?? [] }), soft: false };
+  // A required check that never reported holds the merge as surely as a red one. Judged only on a build that was read.
+  if (rules?.checksRequired && build) {
+    const required = rules.requiredChecks ?? [];
+    const missing = build.state === 'NONE' ? (required.length ? required : ['the build']) : Array.isArray(build.names) ? required.filter((name) => !build.names.some((one) => checkMatches(name, one))) : [];
+    if (missing.length) return hold('checks', `${target} requires ${names(missing)} to pass, and ${missing.length === 1 ? 'it has' : 'they have'} not reported on ${short}.`, { missing });
+    /*
+     * Forgejo draws a check that ended with a `warning` as passed, and merges
+     * over it where nothing is required — but its required-checks gate counts
+     * only `success`, so a warning among what the target requires (or any,
+     * when it requires the build without naming checks) holds the merge as a
+     * red one would. Only Forgejo reports warnings.
+     */
+    if (build.state === 'SUCCESS' && build.warned?.length) {
+      const warned = build.warned.filter((one) => !required.length || required.some((name) => checkMatches(name, one.name)));
+      if (warned.length) return hold('checks', `${target} requires its checks to pass, and ${names(warned)} ended with a warning on ${short}: ${forge} takes only a check that passed. Fix what it warns about, or have the check pass.`, { checks: warned, warned: true });
+    }
+  }
+  /*
+   * Behind before the approvals: bringing the target in makes a new head, and
+   * a target that dismisses stale approvals drops any approval given before
+   * it — asked for first, it would have to be asked for twice. And it is one
+   * click here, where approvals wait on other people.
+   */
+  if (mergeableState === 'behind' || (behind && rules?.requireUpToDate)) return hold('behind', `The branch is behind ${target}, and ${target} requires it to be up to date. Merge ${target} into it (or rebase) first.`);
+  if (approvals && rules?.requiredApprovals > 0) {
+    const { counted: approvedBy, uncounted } = countedApprovals({ approvals, approvalNotes, rules });
+    if (approvedBy.length < rules.requiredApprovals) {
+      const notCounted = uncounted.map((one) => `${one.who}: ${one.why}`);
+      return hold('approvals', `${target} requires ${rules.requiredApprovals} approval${rules.requiredApprovals === 1 ? '' : 's'}; it has ${approvedBy.length}${approvedBy.length ? ` (${approvedBy.join(', ')})` : ''}.${notCounted.length ? ` Not counted: ${notCounted.join('; ')}.` : ''}`, { have: approvedBy.length, need: rules.requiredApprovals });
+    }
+  }
+  if (approvals && rules?.blockOnReviewRequests && approvalNotes?.requested?.length) {
+    const asked = approvalNotes.requested;
+    // Approvals may be enough here: `requested` lets the panel and the bot say "a review is requested", not "approvals missing" beside "2/2".
+    return hold('approvals', `${asked.join(', ')} ${asked.length === 1 ? 'was' : 'were'} asked to review, and ${target} does not merge while an official review request is open. They review it, or the request is taken back.`, { requested: asked });
+  }
+  if (approvals && rules?.blockOnChangesRequested) {
+    const against = approvals.filter((one) => one.state === 'CHANGES_REQUESTED').map((one) => one.who);
+    if (against.length) return hold('changes-requested', `${against.join(', ')} requested changes, and ${target} does not merge while that stands. They approve it or withdraw the request.`, { who: against });
+  }
+  if (mergeableState === 'blocked') return hold('blocked', `The protection of ${target} blocks it: a required approval or check is missing. Look at the pull request on ${forge} to see which.`);
+  return null;
+}
+
+/**
+ * The approvals the forge will count, and the ones it will not with why:
+ * somebody outside the approvers, or (where the branch says so) one given on
+ * an older head. One place, so the board's "1/2 approvals" and the hold's
+ * "requires 2; it has 1" never count differently.
+ */
+function countedApprovals({ approvals = [], approvalNotes = null, rules = null } = {}) {
+  const notCounted = new Map();
+  for (const who of approvalNotes?.unofficial ?? []) notCounted.set(who, 'not one of the approvers');
+  if (rules?.ignoreStaleApprovals) for (const who of approvalNotes?.stale ?? []) if (!notCounted.has(who)) notCounted.set(who, 'given on an older commit');
+  const given = (approvals ?? []).filter((one) => one.state === 'APPROVED').map((one) => one.who);
+  return {
+    counted: given.filter((who) => !notCounted.has(who)),
+    uncounted: given.filter((who) => notCounted.has(who)).map((who) => ({ who, why: notCounted.get(who) })),
+  };
+}
+
+/** How long "the forge was busy" or "it did not answer" is worth saying: it is about that moment, not the pull request. */
+const PASSING_REFUSAL_TTL = 15 * 60 * 1000;
+
+/**
+ * Whether a refusal kept with a pull request still says something true.
+ *
+ * Kept per head, it outlived what it was about on the same head: "the build
+ * has not finished" stayed on the merge card and the board row after the
+ * build went green, "it conflicts" after the conflicts were resolved by
+ * merging the target in the other direction, and "GitHub was busy" for days.
+ * Each goes once something read after it says otherwise: a build read later
+ * that is no longer what was refused, a conflict check later that finds none,
+ * or simply time for a refusal that was only about the moment.
+ */
+function refusalStands(pr, refusal, at = Date.now(), { stances = null } = {}) {
+  if (!pr || !refusal || (pr.state && pr.state !== 'OPEN')) return false;
+  if (refusal.headSha && pr.headSha && refusal.headSha !== pr.headSha) return false;
+  const since = Date.parse(refusal.at ?? '');
+  if (!Number.isFinite(since)) return true;
+  const later = (stamp) => Number.isFinite(Date.parse(stamp ?? '')) && Date.parse(stamp) > since;
+  const build = pr.checks && !(pr.checks.headSha && pr.headSha && pr.checks.headSha !== pr.headSha) ? pr.checks : null;
+  if (['checks-failed', 'checks-pending', 'checks'].includes(refusal.reason) && build && later(build.at)) {
+    // Green with a warning is still what Forgejo refused a required check for.
+    if (build.state === 'SUCCESS' && !(refusal.reason === 'checks' && build.warned?.length)) return false;
+    if (refusal.reason === 'checks-pending' && build.state !== 'PENDING') return false;
+    if (refusal.reason === 'checks-failed' && build.state !== 'FAILED') return false;
+  }
+  if (refusal.reason === 'conflicts' && Array.isArray(pr.conflicts) && !pr.conflicts.length && later(pr.conflictsAt)) return false;
+  if (['busy', 'network'].includes(refusal.reason) && at - since > PASSING_REFUSAL_TTL) return false;
+  /*
+   * Approvals and requested changes are people's stances, read when the pull
+   * request is opened or given from here (`stances`: `{ at, approved,
+   * changes }`). "Approvals missing" goes once more approvals stand than when
+   * it was refused (or as many as the target needs, for a refusal that did
+   * not count them); "changes requested" once nobody's request stands.
+   */
+  if (stances && later(stances.at)) {
+    if (refusal.reason === 'approvals') {
+      const had = refusal.stances?.approved;
+      if (Number.isFinite(had) ? stances.approved > had : stances.need > 0 && stances.approved >= stances.need) return false;
+    }
+    if (refusal.reason === 'changes-requested' && stances.changes === 0) return false;
+  }
+  return true;
+}
+
+/**
+ * The refusals and holds the author can get past and we cannot: a red or
+ * unfinished build, a branch behind, conflicting or gone, a draft, stances
+ * to settle. "Not allowed to merge" (our token), "busy", "no answer" or a
+ * strategy the target refuses are ours to deal with — telling the author
+ * about those only sends them looking for a problem they cannot fix.
+ */
+const AUTHOR_CAN_FIX = ['checks-failed', 'checks-pending', 'checks', 'behind', 'branch-gone', 'draft', 'changes-requested', 'approvals', 'blocked', 'conflicts', 'migrations'];
+
+function authorCanFix(refusal) {
+  return Boolean(refusal && AUTHOR_CAN_FIX.includes(refusal.reason));
+}
+
+/**
+ * What the author is asked to do about a held merge, in the words the team
+ * speaks (Spanish): one sentence per reason, the same whether it is said by
+ * "Tell the author" from the panel or by the Teams bot when they ask why
+ * their pull request does not merge.
+ */
+function authorAsk(reason, target = 'el destino') {
+  return {
+    'checks-failed': 'Mirá el build, arreglalo (o confirmame que no tiene que ver con tu cambio) y subí la rama.',
+    'checks-pending': 'Avisame cuando termine el build.',
+    checks: 'Mirá el build, arreglalo y subí la rama.',
+    behind: `Traé \`${target}\` a tu rama (merge o rebase) y subila.`,
+    conflicts: `Traé \`${target}\` a tu rama, resolvé los conflictos y subila.`,
+    'branch-gone': 'La rama no está en el servidor: subila de nuevo (o decime si el PR ya no va).',
+    migrations: 'Choca un número de migración con lo que ya está en el destino: renumerá la tuya y subí la rama.',
+    draft: 'Sigue marcado como borrador: marcalo listo cuando lo esté.',
+    'changes-requested': 'Tiene cambios pedidos sin resolver: resolvelos con quien los pidió.',
+    approvals: 'Le faltan aprobaciones (o una revisión pedida): pedíselas a quien corresponda.',
+    blocked: 'La protección de la rama lo bloquea (aprobación o check requerido): fijate qué falta.',
+  }[reason] ?? 'Fijate qué falta y avisame.';
+}
+
+/** How long a target left red by a merge stays on the board with nothing newer read about it: the watch stopped long before. */
+const RED_TARGET_TTL = 24 * 60 * 60 * 1000;
+
+/**
+ * Each target branch of one repository that the last merge read into it left
+ * red, from the after-merge watches of its merged pull requests (`afterMerge`).
+ * Walked newest merge first: a green build ends it (the target is green
+ * again), one still watched or never reported says nothing either way, one red
+ * the same way before is passed over to find the merge that did it, one
+ * dismissed ends it (dealt with elsewhere). One entry per target, so the board
+ * says a red `main` once, not under every pull request merged since.
+ */
+function redTargets(prs, at = Date.now()) {
+  const byTarget = new Map();
+  for (const pr of prs ?? []) {
+    const watch = pr?.afterMerge;
+    if (!watch?.targetBranch) continue;
+    if (!byTarget.has(watch.targetBranch)) byTarget.set(watch.targetBranch, []);
+    byTarget.get(watch.targetBranch).push(pr);
+  }
+  const out = [];
+  for (const [targetBranch, list] of byTarget) {
+    list.sort((a, b) => String(b.afterMerge.mergedAt ?? '').localeCompare(String(a.afterMerge.mergedAt ?? '')));
+    for (const pr of list) {
+      const watch = pr.afterMerge;
+      if (!(at - (Date.parse(watch.mergedAt ?? '') || 0) <= RED_TARGET_TTL) || watch.state === 'GREEN') break;
+      if (watch.state !== 'RED') continue;
+      if (watch.dismissedAt) break;
+      if (watch.alreadyRed) continue;
+      out.push({ targetBranch, prId: pr.id, title: pr.title ?? '', mergeCommit: watch.mergeCommit ?? null, failed: (watch.failed ?? []).slice(0, 5), mergedAt: watch.mergedAt ?? null });
+      break;
+    }
+  }
+  return out;
+}
+
+/**
+ * Why an open pull request cannot merge right now, said once, with the one
+ * step that moves it — for the board's "Can't merge" list, which is the
+ * owner's overview of everything stuck. Null when nothing is known to be in
+ * the way (a running build with an auto-merge waiting on it is not stuck).
+ *
+ * One reason, not all of them: the one the merge stops at first (conflicts
+ * before a build before being behind, …), from what is already known —
+ * nothing is asked of the forge. `order` ranks the list by what can be done
+ * about it from here: one click that fixes it first (update the branch,
+ * re-run a build), then work that starts here (fix the build, resolve the
+ * conflicts), then what others have to do, then waiting, then what this
+ * token cannot do at all.
+ *
+ * @param {object} input
+ * @param {object} input.pr the stored pull request (state, headSha, isDraft, targetBranch, autoMerge)
+ * @param {number} [input.conflicts] files in conflict, as last checked
+ * @param {boolean} [input.conflictsStale] that answer may be old
+ * @param {string|null} [input.forgeConflicts] the forge's own sure "conflicts", when ours did not say so
+ * @param {object|null} [input.hold] what the forge will hold it on (mergeHold)
+ * @param {object|null} [input.refusal] the last merge refusal that still stands
+ * @param {{count:number}|null} [input.behind] how far behind its target, from the clone
+ * @param {string|null} [input.update] how "Update the branch" can be done from here ('forge' | 'clone' | null)
+ * @param {boolean} [input.canRerun] the failed checks can be run again from here
+ * @param {boolean} [input.canFixBuild] the workshop can take the red build
+ * @param {string|null} [input.migrationClash] a sentence about a clashing migration
+ */
+function blockedOf(input = {}) {
+  const blocked = blockedReason(input);
+  if (blocked) blocked.es = blockedSpanish(blocked, input);
+  return blocked;
+}
+
+function blockedReason({ pr, conflicts = 0, conflictsStale = false, forgeConflicts = null, hold = null, refusal = null, behind = null, update = null, canRerun = false, canFixBuild = false, migrationClash = null } = {}) {
+  if (!pr || (pr.state && pr.state !== 'OPEN')) return null;
+  const target = pr.targetBranch || 'its target';
+  const out = (reason, title, message, step, order) => ({ reason, title, message, step, order });
+  if (conflicts > 0) {
+    return out('conflicts', conflictsStale ? 'Conflicts?' : 'Conflicts', `${conflicts} file${conflicts === 1 ? '' : 's'} in conflict with ${target}${conflictsStale ? ' (as last checked)' : ''}.`, 'resolve', 2);
+  }
+  if (forgeConflicts) return out('conflicts', 'Conflicts', forgeConflicts, 'open', 2);
+  if (migrationClash) return out('migrations', 'Migration clash', migrationClash, 'open', 3);
+  // What the forge said at the merge outranks what was foreseen: it is its own word.
+  const said = refusal ?? hold;
+  const reasonOf = (one) => one?.reason ?? null;
+  const failed = [refusal, hold].find((one) => reasonOf(one) === 'checks-failed');
+  if (failed) {
+    const step = canRerun ? 'rerun-build' : canFixBuild ? 'fix-build' : 'tell';
+    return out('checks-failed', 'Build failed', failed.message || 'The build failed.', step, step === 'rerun-build' ? 1 : step === 'fix-build' ? 1.5 : 4);
+  }
+  const behindHeld = [refusal, hold].find((one) => reasonOf(one) === 'behind');
+  if (behindHeld) {
+    const count = behind?.count > 0 ? ` (${behind.count} commit${behind.count === 1 ? '' : 's'})` : '';
+    return out('behind', `Behind ${target}`, `${behindHeld.message || `${target} requires the branch to be up to date.`}${count}`, update ? 'update-branch' : 'tell', update ? 0 : 4);
+  }
+  if (pr.isDraft || reasonOf(said) === 'draft') return out('draft', 'Draft', 'Still a draft: the author marks it ready.', 'tell', 5);
+  if (refusal && ['busy', 'network', 'unknown', 'strategy', 'head-moved', 'branch-gone', 'gone'].includes(refusal.reason)) {
+    return out(refusal.reason, 'Merge refused', refusal.message || 'The last merge was refused.', 'open', 3);
+  }
+  // The forge refused it for conflicts our own check has not seen (or not yet): still the forge's word, and still stuck.
+  if (refusal && ['conflicts', 'migrations'].includes(refusal.reason)) return out(refusal.reason, refusal.reason === 'conflicts' ? 'Conflicts' : 'Migration clash', refusal.message, 'open', refusal.reason === 'conflicts' ? 2 : 3);
+  if (said && ['approvals', 'changes-requested', 'blocked', 'checks'].includes(said.reason)) {
+    if (said.soft) return null;
+    const titles = { approvals: said.requested?.length ? 'Review requested' : 'Approvals missing', 'changes-requested': 'Changes requested', blocked: 'Blocked by protection', checks: 'Required check missing' };
+    return out(said.reason, titles[said.reason], said.message, 'open', 4);
+  }
+  if (reasonOf(said) === 'checks-pending') {
+    // Forgejo was asked to merge it when the build passes: nothing for anybody to do.
+    if (pr.autoMerge && (!pr.autoMerge.headSha || pr.autoMerge.headSha === pr.headSha)) return null;
+    return out('checks-pending', 'Build running', said.message || 'The build has not finished.', 'wait', 6);
+  }
+  if (reasonOf(said) === 'rights') return out('rights', 'Not allowed to merge', said.message, 'forge', 7);
+  return null;
+}
+
+/**
+ * The "Can't merge" reason in Spanish, for the people the Teams bot and
+ * "Tell the author" speak to. Built from the facts (counts, names, the
+ * target), not translated from the English sentence; the forge's own words,
+ * when it refused, follow as it said them. Null when there is nothing better
+ * than the English sentence.
+ */
+function blockedSpanish(blocked, { pr = {}, conflicts = 0, conflictsStale = false, hold = null, refusal = null, behind = null } = {}) {
+  const target = `\`${pr.targetBranch || 'el destino'}\``;
+  const short = String(pr.headSha ?? '').slice(0, 7);
+  const said = [refusal, hold].find((one) => one?.reason === blocked.reason) ?? refusal ?? hold ?? null;
+  const list = (items) => (items ?? []).slice(0, 5).map((one) => (typeof one === 'string' ? one : one?.name)).filter(Boolean).join(', ');
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const quote = /said: "([\s\S]*)"$/.exec(String(refusal?.message ?? ''))?.[1];
+  const forgeWords = refusal && said === refusal && quote ? ` El servidor dijo: "${quote}"` : '';
+  const sentence = (() => {
+    switch (blocked.reason) {
+      case 'conflicts':
+        return conflicts > 0
+          ? `${plural(conflicts, 'archivo', 'archivos')} en conflicto con ${target}${conflictsStale ? ' (según el último chequeo)' : ''}.`
+          : `El servidor dice que tiene conflictos con ${target}.`;
+      case 'migrations': return `Agrega una migración con un número que ya está tomado en ${target} o en otro PR.`;
+      case 'checks-failed': {
+        const names = list(said?.checks);
+        return `El build falló${short ? ` en ${short}` : ''}${names ? `: ${names}` : ''}.`;
+      }
+      case 'checks-pending': return `El build todavía no terminó${short ? ` en ${short}` : ''}.`;
+      case 'checks': {
+        if (said?.warned) return `${list(said.checks) || 'Un check'} terminó con advertencia${short ? ` en ${short}` : ''}, y ${target} solo acepta checks que pasen.`;
+        const names = list(said?.missing);
+        return names ? `${target} pide que pase ${names}, y no reportó${short ? ` en ${short}` : ''}.` : 'Falta que pase un check requerido.';
+      }
+      case 'behind': {
+        const count = behind?.count > 0 ? ` por ${plural(behind.count, 'commit', 'commits')}` : '';
+        return `La rama está atrás de ${target}${count}, y ${target} pide que esté al día.`;
+      }
+      case 'draft': return 'Está marcado como borrador.';
+      case 'approvals':
+        if (said?.requested?.length) return `Hay una revisión pedida a ${said.requested.join(', ')} sin responder, y ${target} no mergea mientras siga abierta.`;
+        if (Number.isFinite(said?.need) && Number.isFinite(said?.have)) return `${target} pide ${plural(said.need, 'aprobación', 'aprobaciones')}; tiene ${said.have}.`;
+        return `Le faltan las aprobaciones que pide ${target}.`;
+      case 'changes-requested':
+        return said?.who?.length ? `${said.who.join(', ')} pidió cambios, y ${target} no mergea mientras eso siga.` : `Hay cambios pedidos sin resolver, y ${target} no mergea mientras sigan.`;
+      case 'blocked': return `La protección de ${target} lo bloquea: falta una aprobación o un check requerido.`;
+      case 'rights': return `El Code Reviewer no tiene permiso para mergear en ${target}.`;
+      case 'busy': return 'El servidor estaba ocupado cuando se intentó mergear.';
+      case 'network': return 'El servidor no respondió cuando se intentó mergear.';
+      case 'strategy': return 'La forma de mergear elegida no está permitida en este repositorio.';
+      case 'head-moved': return 'Llegaron commits nuevos después de cargarlo: no se mergeó nada.';
+      case 'branch-gone': return 'Una de las ramas ya no está en el servidor.';
+      case 'gone': return 'El servidor ya no encuentra el PR.';
+      case 'unknown': return 'El servidor rechazó el último merge.';
+      default: return null;
+    }
+  })();
+  return sentence ? sentence + forgeWords : null;
+}
+
+/**
+ * A build log cut to what a fix needs: colour codes and the per-line
+ * timestamps CI adds taken out, the lines that name an error kept wherever
+ * they are, and the end of the log — where a build says why it stopped —
+ * up to `max` characters in all.
+ */
+function logTail(text, max = 4000) {
+  const lines = String(text ?? '')
+    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z\s?/, '').replace(/\s+$/, ''));
+  while (lines.length && !lines[lines.length - 1]) lines.pop();
+  if (!lines.length || max <= 0) return '';
+  const tail = [];
+  let used = 0;
+  const budget = Math.floor(max * 0.7);
+  for (let i = lines.length - 1; i >= 0 && used + lines[i].length + 1 <= budget; i--) {
+    tail.unshift(lines[i]);
+    used += lines[i].length + 1;
+  }
+  if (!tail.length) return lines[lines.length - 1].slice(-max);
+  const before = lines.slice(0, lines.length - tail.length);
+  const marked = [];
+  let room = max - used - 40;
+  for (const line of before) {
+    if (!/\b(error|errors|failed|failure|fatal|exception|panic|cannot|undefined reference|not found)\b|##\[error\]|✗|✖/i.test(line)) continue;
+    const cut = line.slice(0, 400);
+    if (cut.length + 1 > room) break;
+    marked.push(cut);
+    room -= cut.length + 1;
+  }
+  const skipped = before.length ? [`… (${before.length} earlier line(s)${marked.length ? ', the ones naming an error kept above' : ''})`] : [];
+  return [...marked, ...skipped, ...tail].join('\n');
+}
+
+/**
+ * What the workshop is asked when the build of a pull request is red: which
+ * checks failed, where to see them, and the end of each log that could be
+ * read. The fix is to make the build pass on this branch — and to change
+ * nothing when the failure is not the branch's (a flaky test, the CI itself).
+ */
+function buildTaskText({ headSha, failed = [], more = 0, sourceBranch = '', targetBranch = '' }) {
+  const short = String(headSha ?? '').slice(0, 7);
+  const lines = [
+    `The build of ${sourceBranch ? `\`${sourceBranch}\`` : 'this branch'} failed on ${short}${targetBranch ? ` (pull request into \`${targetBranch}\`)` : ''}, so it cannot be merged. Make it pass.`,
+    '',
+    'Failed checks:',
+    ...failed.map((one) => `- ${one.name}${one.url ? ` — ${one.url}` : ''}${one.log ? '' : ' (log not readable from here: only the link)'}`),
+    ...(more > 0 ? [`- and ${more} more`] : []),
+  ];
+  for (const one of failed.filter((item) => item.log)) lines.push('', `Log of ${one.name} (the end, and the lines naming an error):`, '```', one.log, '```');
+  lines.push(
+    '',
+    'Find why it fails in this branch and fix it in the code (or in the build configuration, when that is what the branch broke). Run what reproduces it locally when you can.',
+    'If the failure has nothing to do with this branch — a flaky test, the CI machine, something already red on the target — change nothing and say so, with what points to it.',
+  );
+  return lines.join('\n');
+}
+
+/**
+ * The Jenkins build a check's link points at, when it is on a Jenkins this
+ * app already knows (`servers`: `[{ id, url }]`, as the Jenkins extension
+ * keeps them): `{ server, path, number }`, `path` the way that extension
+ * names jobs (`team/app/PR-12`). Both link shapes Jenkins reports with —
+ * the classic `…/job/a/job/b/12/display/redirect` and Blue Ocean's
+ * `…/blue/organizations/jenkins/a%2Fb/detail/PR-12/12/pipeline`. Null for
+ * any other address: a token is only ever used on the server it was saved for.
+ */
+function jenkinsBuildOf(url, servers = []) {
+  let link;
+  try {
+    link = new URL(String(url ?? ''));
+  } catch {
+    return null;
+  }
+  for (const server of servers ?? []) {
+    let base;
+    try {
+      base = new URL(String(server?.url ?? ''));
+    } catch {
+      continue;
+    }
+    if (base.origin !== link.origin) continue;
+    const root = base.pathname.replace(/\/+$/, '');
+    if (root && !(link.pathname === root || link.pathname.startsWith(`${root}/`))) continue;
+    const parts = link.pathname.slice(root.length).split('/').filter(Boolean);
+    let decoded;
+    try {
+      decoded = parts.map((one) => decodeURIComponent(one));
+    } catch {
+      continue;
+    }
+    const number = (value) => (/^\d{1,9}$/.test(value ?? '') && Number(value) > 0 ? Number(value) : null);
+    if (decoded[0] === 'job') {
+      const names = [];
+      let i = 0;
+      while (decoded[i] === 'job' && decoded[i + 1]) {
+        names.push(decoded[i + 1]);
+        i += 2;
+      }
+      const n = number(decoded[i]);
+      if (names.length && n && !names.some((one) => one.includes('/'))) return { server: server.id, path: names.join('/'), number: n };
+      continue;
+    }
+    if (decoded[0] === 'blue' && decoded[1] === 'organizations' && decoded[3] && decoded[4] === 'detail') {
+      const n = number(decoded[6]);
+      if (n && decoded[5]) return { server: server.id, path: `${decoded[3]}/${decoded[5]}`, number: n };
+    }
+  }
   return null;
 }
 
@@ -914,20 +1506,41 @@ function foreignRequests({ findings, comments, ourName }) {
  * sync already marked ours. An answer to an answer counts, or the conversation
  * would stop at its first turn.
  */
-function repliesToUs(thread, ourIds) {
+function repliesToUs(thread, ourIds, { flat = false } = {}) {
   const ids = new Set(ourIds);
   for (const comment of thread) if (comment.ours) ids.add(comment.commentId);
   if (!ids.size) return [];
   const byId = new Map(thread.map((comment) => [comment.commentId, comment]));
+  /*
+   * What a comment answers, as far as we are concerned: its parent when that
+   * is ours; otherwise, where every answer hangs from the conversation's
+   * first comment (`flat`: Forgejo), the latest of ours before it under the
+   * same first comment — they answered us, in somebody else's conversation.
+   * GitHub threads the same way but is not passed `flat`: turned on there, a
+   * first sync would draft answers to every such comment already read.
+   */
+  const answered = (comment) => {
+    if (ids.has(comment.parentId)) return comment.parentId;
+    // Only where answers do not nest (Forgejo): on Bitbucket an answer to us hangs from us, and anything else is somebody else's.
+    if (!flat) return null;
+    const siblings = thread.filter((one) => one.parentId === comment.parentId);
+    // Answered already by one of ours after it: not waiting on us.
+    if (siblings.some((one) => ids.has(one.commentId) && String(one.createdOn) > String(comment.createdOn))) return null;
+    const before = thread
+      .filter((one) => one.parentId === comment.parentId && ids.has(one.commentId) && String(one.createdOn) < String(comment.createdOn))
+      .sort((a, b) => String(a.createdOn).localeCompare(String(b.createdOn)));
+    return before.length ? before[before.length - 1].commentId : null;
+  };
   return thread
-    .filter((comment) => comment.parentId && ids.has(comment.parentId) && !comment.ours)
+    .filter((comment) => comment.parentId && !comment.ours && answered(comment))
     .map((comment) => {
-      const ours = byId.get(comment.parentId);
+      const ourId = answered(comment);
+      const ours = byId.get(ourId);
       return {
         theirCommentId: comment.commentId,
         theirAuthor: comment.author,
         theirBody: comment.body,
-        ourCommentId: comment.parentId,
+        ourCommentId: ourId,
         ourBody: ours?.body ?? null,
         filePath: comment.inlinePath ?? ours?.inlinePath ?? null,
         lineNo: comment.inlineLine ?? ours?.inlineLine ?? null,
@@ -944,7 +1557,7 @@ function repliesToUs(thread, ourIds) {
  * done rather than disappearing: removing them made a PR with every finding fixed
  * read 0%, because the final pass was the only item left.
  */
-function readiness({ pr, review, threads, findings, foreign = [], finalPassDone, finalPassBlockers }) {
+function readiness({ pr, review, threads, findings, foreign = [], finalPassDone, finalPassBlockers, held = null }) {
   if (!pr || !review) return { percent: 0, items: [{ key: 'noReview', label: 'No review yet', weight: 1, done: false }] };
   if (pr.state && pr.state !== 'OPEN') return { percent: 100, items: [{ key: 'notOpen', label: 'Not open', weight: 1, done: true }] };
   const items = [];
@@ -981,6 +1594,23 @@ function readiness({ pr, review, threads, findings, foreign = [], finalPassDone,
   // Last in the list, first in weight: a pull request that does not merge is not ready at any percentage.
   const conflicting = conflictCount(pr);
   if (conflicting) items.push({ key: 'conflicts', label: `Merges into ${pr.targetBranch || 'its target'}`, weight: 6, done: false, detail: `${conflicting} in conflict` });
+  /*
+   * The build of this head, when there is one: a red build is a pull request
+   * the forge (or the team) will not take, at any percentage. A repository
+   * without CI, or a build not read yet, adds nothing rather than a guess.
+   */
+  const build = pr.checks && pr.headSha && pr.checks.headSha === pr.headSha ? pr.checks : null;
+  if (build && ['SUCCESS', 'FAILED', 'PENDING'].includes(build.state)) {
+    items.push({ key: 'build', label: build.state === 'PENDING' ? 'Build finished' : 'Build passes', weight: 4, done: build.state === 'SUCCESS', detail: build.state === 'FAILED' ? `${(build.failed ?? []).length} failed` : build.state === 'PENDING' ? 'running' : '' });
+  }
+  /*
+   * What the forge will hold it on beyond the build and conflicts (approvals,
+   * a draft, a branch behind, a token that may not merge) or the refusal it
+   * gave: "100% ready" in green beside "Will not merge yet" was a
+   * contradiction. Not for a soft hold or a refusal about the moment.
+   */
+  const counted = (held?.reason === 'conflicts' && conflicting) || (['checks-failed', 'checks-pending'].includes(held?.reason) && items.some((item) => item.key === 'build'));
+  if (mergeIsHeld(held) && !counted) items.push({ key: 'held', label: 'Nothing on the forge holds the merge', weight: 6, done: false, detail: heldTitle(held) });
   items.push({
     key: finalPassBlockers > 0 ? 'finalPassBlockers' : 'finalPass',
     label: finalPassBlockers > 0 ? 'Final pass found blockers' : 'Final pass on this commit',
@@ -1026,6 +1656,8 @@ function prFlags(pr, facts) {
   const flags = [];
   const isClosed = pr.state && pr.state !== 'OPEN';
   if (pr.state === 'MERGED') flags.push('MERGED');
+  // Open when its repository moved to Forgejo: what became of it is on the forge it left.
+  else if (pr.state === 'MOVED') flags.push('MOVED');
   else if (isClosed) flags.push('DECLINED');
   if (pr.isDraft) flags.push('DRAFT');
   if (facts.approved) flags.push('APPROVED');
@@ -1152,7 +1784,48 @@ function parseLog(text) {
     .filter(Boolean)
     .map((record) => record.split('\u001f'))
     .filter((fields) => fields.length >= 4)
-    .map((fields) => ({ sha: fields[0], author: fields[1], date: fields[2], subject: fields[3], body: (fields[4] ?? '').trim() }));
+    .map((fields) => ({ sha: fields[0], author: fields[1], date: fields[2], subject: fields[3], body: (fields[4] ?? '').trim(), committed: fields[5] ?? null }));
+}
+
+/**
+ * The task a branch or a title names, the way a team writes them: a project
+ * key and a number — `KS-830`, `POS-297`, `BO-59`.
+ *
+ * Every candidate is weighed, not the first: one written in capitals wins
+ * (that is how a key is written), the branch before the title. A lower-case
+ * one counts only when there is no other, and comes back weak — `node-18`,
+ * `react-18.x` and `step-2` are versions and parts, and the caller checks a
+ * weak one with Timelogbook before showing it. A number followed by a dot or
+ * an `x` is a version.
+ */
+function taskKey(branch, title, { withStrength = false } = {}) {
+  const found = [];
+  for (const [where, text] of [[0, branch], [1, title]]) {
+    const re = /(?:^|[^A-Za-z0-9])([A-Za-z][A-Za-z0-9]{0,9})-(\d{1,7})(?![A-Za-z0-9]|\.\d|x\b)/g;
+    let match;
+    while ((match = re.exec(String(text ?? '')))) {
+      const word = match[1];
+      // Standards and ciphers are never tasks; ordinary words are not, unless written in capitals as a key is (`GO-12`).
+      if (/^(utf|iso|sha|md|tls|ssl|http|cve|cwe|ghsa|rfc|ecma|aes|rsa|p|v\d*)$/i.test(word)) continue;
+      if (word !== word.toUpperCase() && /^(rc|release|hotfix|fix|feat|x|pr|node|react|python|es|step|part|phase|java|jdk|php|ruby|go|net)$/i.test(word)) continue;
+      found.push({ key: `${word.toUpperCase()}-${match[2]}`, strong: word === word.toUpperCase(), where });
+    }
+  }
+  if (!found.length) return null;
+  const best = found.slice().sort((a, b) => Number(b.strong) - Number(a.strong) || a.where - b.where)[0];
+  return withStrength ? { key: best.key, strong: best.strong } : best.key;
+}
+
+/**
+ * The name of a pull request's folders on disk. A repository moved to Forgejo
+ * numbers its pull requests from one again, so its folders say so: #12 there
+ * must not open the workshop of #12 on the forge it left. The repository kept
+ * for what it had there — "app (Bitbucket)" — keeps the folders it had.
+ */
+function workshopName(repo) {
+  if (repo?.provider === 'FORGEJO') return `${slug(repo.name)}-forgejo`;
+  // Only the copy a move leaves goes back to the old name; a repository someone named "X (GitHub)" keeps its folders.
+  return slug(repo?.movedTo ? String(repo.name ?? '').replace(/\s*\((?:Bitbucket|GitHub)\)$/, '') : repo?.name);
 }
 
 /** A filesystem-safe name for a workshop folder. */
@@ -1177,7 +1850,7 @@ function readableError(message) {
   const text = String(message ?? '');
   const status = /HTTP (\d{3})/.exec(text)?.[1];
   if (status === '404') return 'Not found: the repository does not exist, or the token cannot see it.';
-  if (status === '401') return 'Authentication failed. Bitbucket also answers 401 when it rate-limits, so retry before replacing the token.';
+  if (status === '401') return /Bitbucket does not necessarily|after \d+ attempts/.test(text) ? 'Authentication failed. Bitbucket also answers 401 when it rate-limits, so retry before replacing the token.' : 'Authentication failed: the token is wrong, expired or revoked.';
   if (status === '403') return /rate limit/i.test(text) ? 'Rate limited by the provider. Try again in a few minutes.' : 'The token is not allowed to do that.';
   if (status === '429') return 'Rate limited by the provider. Try again in a few minutes.';
   if (status && status.startsWith('5')) return `The provider failed (HTTP ${status}). Usually temporary.`;
@@ -1223,11 +1896,64 @@ function parseRecheck(raw) {
 }
 
 /** How many files stand in the way of this branch merging, as last checked; 0 when clean or not known. */
+/**
+ * The forge's own answer to "does it merge" beside ours, and what to say when
+ * they differ. Ours is a merge in the clone (`pr.conflicts`); the forge's is
+ * GitHub's `mergeable_state` ('dirty' is conflicts) or Forgejo's `mergeable`
+ * (false is a conflict, or still being checked, or an error there). Each can
+ * be the one that is behind — the clone not fetched since a push, the forge
+ * still working the merge out after the target moved — so neither is shown
+ * as the truth over the other: the disagreement is said, with what to do.
+ *
+ * @param {object} input
+ * @param {object} input.pr the stored pull request (conflicts, conflictsAt, headSha, targetBranch, isDraft)
+ * @param {{ said: 'conflicts'|'conflicts-or-checking'|'clean', headSha?: string, at?: string }|null} input.forge
+ * @param {string} [input.forgeName]
+ * @returns {{ kind: 'forge-conflicts'|'forge-clean'|'forge-only', said: string, tone: 'bad'|'warn'|'ok', message: string, blocks: boolean }|null}
+ */
+function conflictsDisagreement({ pr, forge, forgeName = 'The forge' } = {}) {
+  if (!pr || !forge || !forge.said || (pr.state && pr.state !== 'OPEN')) return null;
+  // An answer about another head is about other commits.
+  const head = String(pr.headSha ?? '');
+  const then = String(forge.headSha ?? '');
+  if (head && then && !head.startsWith(then) && !then.startsWith(head)) return null;
+  const target = pr.targetBranch || 'the target';
+  const ours = Array.isArray(pr.conflicts) ? pr.conflicts : null;
+  const forgeSays = forge.said === 'clean' ? 'clean' : 'conflicts';
+  const sure = forge.said !== 'conflicts-or-checking';
+  const theirWords = forge.said === 'conflicts'
+    ? `${forgeName} says it has conflicts with ${target}`
+    : `${forgeName} says it cannot merge it automatically (a conflict with ${target}, or it is still checking)`;
+  if (ours === null) {
+    if (forgeSays === 'clean') return { kind: 'forge-only', said: 'clean', tone: 'ok', message: `${forgeName} says it merges into ${target} without conflicts (not checked here yet).`, blocks: false };
+    return { kind: 'forge-only', said: forge.said, tone: sure ? 'bad' : 'warn', message: `${theirWords}; it has not been checked here yet.`, blocks: sure };
+  }
+  if (forgeSays === 'conflicts' && !ours.length) {
+    return {
+      kind: 'forge-conflicts',
+      said: forge.said,
+      tone: 'warn',
+      message: `${theirWords}, but merging it here found none. One of the two is behind: ${forgeName} may still be working the merge out after ${target} moved, or the copy here has not seen the latest push. Check again; if it stays, look at the pull request on ${forgeName} — it is ${forgeName} that merges.`,
+      blocks: sure,
+    };
+  }
+  if (forgeSays === 'clean' && ours.length) {
+    return {
+      kind: 'forge-clean',
+      said: 'clean',
+      tone: 'warn',
+      message: `${forgeName} says it merges into ${target} without conflicts, but merging it here leaves ${ours.length} file(s) in conflict. The answer here may be about older commits — check again. If it stays, the merge ${forgeName} tries is not the one done here (another merge base, or a target ${forgeName} has not caught up with).`,
+      blocks: false,
+    };
+  }
+  return null;
+}
+
 function conflictCount(pr) {
   return Array.isArray(pr?.conflicts) ? pr.conflicts.length : 0;
 }
 
-function nextStep({ pr, review, findings = [], notes = [], threads = [], running = [], finalPassDone = false, finalPassBlockers = 0, mergeBlocker = null }) {
+function nextStep({ pr, review, findings = [], notes = [], threads = [], running = [], finalPassDone = false, finalPassBlockers = 0, mergeBlocker = null, mergeGate = null }) {
   if (!pr) return { kind: 'act', action: 'load', title: 'Load the pull request', detail: 'It is not in the local copy yet.' };
   if (pr.state && pr.state !== 'OPEN') return { kind: 'done', title: `This pull request is ${String(pr.state).toLowerCase()}`, detail: 'Nothing is waiting here.' };
   const busy = running.find((run) => run.kind === 'review' || run.kind === 'verify' || run.kind === 'final' || run.kind === 'conflicts');
@@ -1252,6 +1978,13 @@ function nextStep({ pr, review, findings = [], notes = [], threads = [], running
   if (pending) return { kind: 'wait', title: 'Waiting for the author', detail: `${pending} published comment${pending === 1 ? ' is' : 's are'} open and no new commits arrived.` };
   if (finalPassBlockers > 0 && finalPassDone) return { kind: 'warn', action: 'final-pass', title: `The final pass found ${finalPassBlockers} blocker${finalPassBlockers === 1 ? '' : 's'}`, detail: 'Read them before merging, or run it again after the fix.' };
   if (!finalPassDone) return { kind: 'act', action: 'final-pass', title: 'Run the final pass', detail: 'The last look before merging, on this exact commit.' };
+  /*
+   * Done here, and the forge (or a clashing migration) will refuse it: not
+   * "almost ready" with a Merge button that only gets a refusal. The reason
+   * and the way past it are in their own banner under Merge, so here it is
+   * named, not said a second time.
+   */
+  if (mergeGate?.held) return { kind: 'warn', title: `Can't merge yet: ${mergeGate.title || 'the forge will refuse it'}`, detail: 'The review is done. What holds the merge, and the way past it, are under Merge.' };
   if (mergeBlocker) return { kind: 'warn', action: 'merge-open', title: 'Almost ready to merge', detail: mergeBlocker };
   return { kind: 'act', action: 'merge-open', title: 'Ready to merge', detail: 'Everything is published, answered and verified.' };
 }
@@ -1292,6 +2025,9 @@ function ageMark(days) {
 }
 
 module.exports = {
+  conflictsDisagreement,
+  taskKey,
+  workshopName,
   gitRefused,
   parseRecheck,
   wantsAnswer,
@@ -1329,6 +2065,9 @@ module.exports = {
   findingComment,
   fixReply,
   fixReplyStandalone,
+  fixLostReply,
+  fixLandedReply,
+  sameConcern,
   fixCommitMessage,
   fixResolutionNote,
   followUpText,
@@ -1340,7 +2079,25 @@ module.exports = {
   openForCarry,
   resolutionClosed,
   mergeBlocker,
+  mergeGate,
+  mergeIsHeld,
+  heldTitle,
+  HELD_TITLES,
+  blockedSpanish,
   mergeCounts,
+  mergeHold,
+  checkMatches,
+  countedApprovals,
+  refusalStands,
+  blockedOf,
+  redTargets,
+  RED_TARGET_TTL,
+  AUTHOR_CAN_FIX,
+  authorCanFix,
+  authorAsk,
+  logTail,
+  buildTaskText,
+  jenkinsBuildOf,
   buildConversation,
   foreignRequests,
   repliesToUs,

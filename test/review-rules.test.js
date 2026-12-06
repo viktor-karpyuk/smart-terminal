@@ -336,6 +336,7 @@ test('prompts carry the range, the depth and the rules, and schemas are strict a
 test('a failed read is said in words a person can act on', () => {
   assert.match(R.readableError('[billing-ms · vkarp/billing-ms] HTTP 404 — {"type":"error"}'), /^Not found: the repository does not exist, or the token cannot see it\.$/);
   assert.match(R.readableError('[x] HTTP 401 after 10 attempts — nope'), /rate-limits, so retry before replacing the token/);
+  assert.match(R.readableError('[x] HTTP 401 — bad token\n\nThe token was refused'), /wrong, expired or revoked/);
   assert.match(R.readableError('[x] HTTP 403 — API rate limit exceeded'), /Rate limited/);
   assert.match(R.readableError('[x] HTTP 403 — forbidden'), /not allowed/);
   assert.match(R.readableError('[x] HTTP 502 — bad gateway'), /HTTP 502\)\. Usually temporary/);
@@ -501,4 +502,359 @@ test('a recheck answer is read carefully: anything unclear keeps the finding', (
   assert.equal(R.parseRecheck({ verdict: 'maybe' }).verdict, 'STILL');
   assert.equal(R.parseRecheck('not json').verdict, 'STILL');
   assert.equal(R.parseRecheck('```json\n{"verdict":"NOT_APPLICABLE","evidence":"gone"}\n```').verdict, 'NOT_APPLICABLE');
+});
+
+test('a branch or a title names its task the way teams write them', () => {
+  assert.equal(R.taskKey('feature/KS-830-access', ''), 'KS-830');
+  assert.equal(R.taskKey('fix/pos-297-hold', ''), 'POS-297');
+  assert.equal(R.taskKey('main', 'BO-59: tenant applications'), 'BO-59');
+  assert.equal(R.taskKey('feature/KS-1', 'BO-2'), 'KS-1', 'the branch first');
+  assert.equal(R.taskKey('release-1.2', 'v-12 UTF-8'), null);
+  assert.equal(R.taskKey('feature/no-task-here', 'Nothing'), null);
+});
+
+test('versions and parts are not tasks, and a key in capitals wins wherever it is', () => {
+  assert.equal(R.taskKey('feature/node-18-upgrade', ''), null);
+  assert.equal(R.taskKey('dependabot/npm_and_yarn/lodash-4.17.21', ''), null);
+  assert.equal(R.taskKey('renovate/react-18.x', ''), null);
+  assert.equal(R.taskKey('feature/step-2-KS-830', ''), 'KS-830');
+  assert.equal(R.taskKey('feature/cleanup-3', 'KS-9: tidy'), 'KS-9');
+  assert.deepEqual(R.taskKey('fix/pos-297-hold', '', { withStrength: true }), { key: 'POS-297', strong: false });
+});
+
+test('a moved repository\'s folders say so; what it left behind keeps the old ones', () => {
+  assert.equal(R.workshopName({ name: 'Kubrik ERP', provider: 'FORGEJO' }), 'kubrik-erp-forgejo');
+  assert.equal(R.workshopName({ name: 'Kubrik ERP (Bitbucket)', provider: 'BITBUCKET', hidden: true, movedTo: 'r1' }), 'kubrik-erp');
+  assert.equal(R.workshopName({ name: 'Kubrik ERP (Bitbucket)', provider: 'BITBUCKET' }), 'kubrik-erp-bitbucket', 'one named so by hand keeps its folders');
+  assert.equal(R.workshopName({ name: 'Kubrik ERP (Bitbucket)', provider: 'BITBUCKET', hidden: true }), 'kubrik-erp-bitbucket', 'and so does one hidden by hand');
+  assert.equal(R.workshopName({ name: 'Kubrik ERP', provider: 'BITBUCKET' }), 'kubrik-erp');
+});
+
+test('an answer after ours in somebody else\'s conversation is an answer to ours', () => {
+  const thread = [
+    { commentId: 'a', author: 'X', body: 'question', parentId: null, createdOn: '2026-12-01T10:00:00Z' },
+    { commentId: 'b', author: 'Me', body: 'fixed', parentId: 'a', ours: true, createdOn: '2026-12-01T11:00:00Z' },
+    { commentId: 'c', author: 'X', body: 'not quite', parentId: 'a', createdOn: '2026-12-01T12:00:00Z' },
+    { commentId: 'd', author: 'Y', body: 'before us', parentId: 'a', createdOn: '2026-12-01T10:30:00Z' },
+  ];
+  const got = R.repliesToUs(thread, [], { flat: true });
+  assert.deepEqual(got.map((one) => [one.theirCommentId, one.ourCommentId]), [['c', 'b']]);
+  assert.deepEqual(R.repliesToUs(thread, []), [], 'where answers nest (Bitbucket), an answer to somebody else is theirs');
+  const answered = [...thread, { commentId: 'e', author: 'Me', body: 'ok', parentId: 'a', ours: true, createdOn: '2026-12-01T13:00:00Z' }];
+  assert.deepEqual(R.repliesToUs(answered, [], { flat: true }), [], 'answered already: not waiting on us');
+});
+
+test('mergeHold weighs the rest of a protection: up to date, approvals the forge will not count, open review requests', () => {
+  const pr = { state: 'OPEN', headSha: 'abcdef123', targetBranch: 'main', isDraft: false, checks: null };
+  const rules = (extra = {}) => ({ requiredApprovals: 0, requiredChecks: [], checksRequired: false, canMerge: null, blockOnChangesRequested: null, enforced: true, ...extra });
+  // Behind holds only where the branch requires it up to date; behind elsewhere is not a hold.
+  assert.equal(R.mergeHold({ pr, rules: rules({ requireUpToDate: true }), behind: true }).reason, 'behind');
+  assert.equal(R.mergeHold({ pr, rules: rules({ requireUpToDate: true }), behind: false }), null);
+  assert.equal(R.mergeHold({ pr, rules: rules(), behind: true }), null, 'not known to be required: not held');
+  // Behind and short of approvals: the branch first — an approval given before the update goes stale with it.
+  assert.equal(R.mergeHold({ pr, rules: rules({ requireUpToDate: true, requiredApprovals: 1, blockOnChangesRequested: true }), behind: true, approvals: [{ who: 'Bo', state: 'CHANGES_REQUESTED' }] }).reason, 'behind');
+  // Forgejo does not count an approval from outside the approvers, nor (when the branch says so) one of an older head.
+  const approvals = [{ who: 'Ana', state: 'APPROVED' }, { who: 'Bo', state: 'APPROVED' }];
+  const notes = { unofficial: ['Bo'], stale: ['Ana'], requested: [] };
+  const two = R.mergeHold({ pr, rules: rules({ requiredApprovals: 2 }), approvals, approvalNotes: notes });
+  assert.equal(two.reason, 'approvals');
+  assert.match(two.message, /it has 1 \(Ana\)\. Not counted: Bo: not one of the approvers\./);
+  assert.match(R.mergeHold({ pr, rules: rules({ requiredApprovals: 1, ignoreStaleApprovals: true }), approvals, approvalNotes: notes }).message, /it has 0\. Not counted: Ana: given on an older commit; Bo: not one of the approvers/);
+  assert.equal(R.mergeHold({ pr, rules: rules({ requiredApprovals: 1 }), approvals, approvalNotes: notes }), null, 'a stale approval counts unless the branch says otherwise');
+  // An official review request still open holds a branch that blocks on them.
+  const asked = R.mergeHold({ pr, rules: rules({ blockOnReviewRequests: true }), approvals, approvalNotes: { requested: ['Cy', 'team core'] } });
+  assert.equal(asked.reason, 'approvals');
+  assert.match(asked.message, /Cy, team core were asked to review, and main does not merge while an official review request is open/);
+  assert.equal(R.mergeHold({ pr, rules: rules({ blockOnReviewRequests: false }), approvals, approvalNotes: { requested: ['Cy'] } }), null);
+  // The author is asked the same way wherever it is said.
+  assert.match(R.authorAsk('behind', 'main'), /Traé `main` a tu rama/);
+  assert.match(R.authorAsk('nothing-known'), /Fijate qué falta/);
+});
+
+test('mergeHold: what the forge will hold a pull request on, foreseen before the click', () => {
+  const pr = (extra = {}) => ({ state: 'OPEN', headSha: 'abcdef123', targetBranch: 'main', isDraft: false, checks: null, ...extra });
+  const build = (state, extra = {}) => ({ state, headSha: 'abcdef123', failed: [], pending: [], names: [], ...extra });
+  const rules = (extra = {}) => ({ requiredApprovals: 0, requiredChecks: [], checksRequired: false, canMerge: null, blockOnChangesRequested: null, enforced: true, ...extra });
+  assert.equal(R.mergeHold({ pr: pr() }), null, 'nothing known, nothing held');
+  assert.equal(R.mergeHold({ pr: pr({ state: 'MERGED', checks: build('FAILED') }) }), null);
+  const red = R.mergeHold({ pr: pr({ checks: build('FAILED', { failed: [{ name: 'ci/test', url: 'u' }] }) }) });
+  assert.deepEqual([red.reason, red.predicted, red.soft, red.checks.length], ['checks-failed', true, false, 1]);
+  assert.match(red.message, /The build failed on abcdef1: ci\/test/);
+  assert.equal(R.mergeHold({ pr: pr({ checks: build('FAILED', { headSha: 'older' }) }) }), null, 'a build of an older head says nothing');
+  assert.equal(R.mergeHold({ pr: pr({ checks: build('PENDING', { pending: [{ name: 'ci' }] }) }) }).reason, 'checks-pending');
+  assert.equal(R.mergeHold({ pr: pr(), rules: rules({ canMerge: false }), forge: 'Forgejo' }).reason, 'rights');
+  assert.equal(R.mergeHold({ pr: pr({ isDraft: true }) }).reason, 'draft');
+  // A required check that never reported holds it like a red one; one that passed does not.
+  const required = rules({ checksRequired: true, requiredChecks: ['ci/test', 'e2e'] });
+  const missing = R.mergeHold({ pr: pr({ checks: build('SUCCESS', { names: ['ci/test'] }) }), rules: required });
+  assert.equal(missing.reason, 'checks');
+  assert.match(missing.message, /main requires e2e to pass, and it has not reported on abcdef1/);
+  assert.equal(R.mergeHold({ pr: pr({ checks: build('SUCCESS', { names: ['ci/test', 'e2e'] }) }), rules: required }), null);
+  assert.equal(R.mergeHold({ pr: pr({ checks: build('NONE') }), rules: rules({ checksRequired: true }) }).reason, 'checks', 'no build at all on a branch that wants one');
+  assert.equal(R.mergeHold({ pr: pr(), rules: required }), null, 'a build not read yet is not judged');
+  // Approvals: counted only when the stances are known.
+  const two = rules({ requiredApprovals: 2 });
+  const short = R.mergeHold({ pr: pr(), rules: two, approvals: [{ who: 'Bo', state: 'APPROVED' }, { who: 'Cy', state: 'CHANGES_REQUESTED' }] });
+  assert.equal(short.reason, 'approvals');
+  assert.match(short.message, /main requires 2 approvals; it has 1 \(Bo\)/);
+  assert.equal(R.mergeHold({ pr: pr(), rules: two, approvals: null }), null, 'the board does not count stances');
+  assert.equal(R.mergeHold({ pr: pr(), rules: two, approvals: [{ who: 'Bo', state: 'APPROVED' }, { who: 'Di', state: 'APPROVED' }] }), null);
+  assert.equal(R.mergeHold({ pr: pr(), rules: rules({ blockOnChangesRequested: true }), approvals: [{ who: 'Cy', state: 'CHANGES_REQUESTED' }] }).reason, 'changes-requested');
+  // Bitbucket without enforced merge checks only warns: said so, and marked soft.
+  const soft = R.mergeHold({ pr: pr(), rules: rules({ requiredApprovals: 1, enforced: false }), approvals: [], forge: 'Bitbucket' });
+  assert.equal(soft.soft, true);
+  assert.match(soft.message, /Bitbucket shows this as a merge check but does not enforce it/);
+  // GitHub's own word, when nothing more precise is known.
+  assert.equal(R.mergeHold({ pr: pr(), mergeableState: 'behind' }).reason, 'behind');
+  assert.equal(R.mergeHold({ pr: pr(), mergeableState: 'blocked', forge: 'GitHub' }).reason, 'blocked');
+  assert.equal(R.mergeHold({ pr: pr(), mergeableState: 'clean' }), null);
+});
+
+test('the merge gate and the readiness take the build into account', () => {
+  const base = { prHeadSha: 'h', hasReview: true, pendingFindings: 0, pendingNotes: 0, pendingReplies: 0, published: 0, notResolved: 0, notVerified: 0 };
+  assert.equal(R.mergeBlocker(base), null);
+  assert.match(R.mergeBlocker({ ...base, mergeHold: 'The build failed on h: ci.' }), /The build failed/);
+  assert.match(R.mergeBlocker({ ...base, mergeHold: 'x', conflicts: 2 }), /2 file\(s\) conflict/, 'conflicts first');
+  const pr = { state: 'OPEN', headSha: 'h', targetBranch: 'main' };
+  const review = { headSha: 'h' };
+  const ready = (checks) => R.readiness({ pr: { ...pr, checks }, review, threads: [], findings: [], finalPassDone: true, finalPassBlockers: 0 });
+  assert.equal(ready(null).percent, 100, 'no build known: nothing added');
+  assert.equal(ready({ state: 'NONE', headSha: 'h' }).percent, 100, 'a repository without CI');
+  const red = ready({ state: 'FAILED', headSha: 'h', failed: [{ name: 'ci' }] });
+  assert.ok(red.percent < 100);
+  assert.deepEqual(red.items.find((item) => item.key === 'build'), { key: 'build', label: 'Build passes', weight: 4, done: false, detail: '1 failed' });
+  assert.equal(ready({ state: 'FAILED', headSha: 'older' }).percent, 100, 'an older head\'s build is not this one');
+  assert.equal(ready({ state: 'SUCCESS', headSha: 'h' }).percent, 100);
+  const next = R.nextStep({ pr: { ...pr }, review, findings: [], finalPassDone: true, mergeBlocker: R.mergeBlocker({ ...base, mergeHold: 'The build failed on h: ci.' }) });
+  assert.deepEqual([next.title, next.detail], ['Almost ready to merge', 'The build failed on h: ci.']);
+});
+
+test('refusalStands: a kept refusal goes once something read after it says otherwise', () => {
+  const at = Date.parse('2026-12-01T12:00:00Z');
+  const refusal = (reason, extra = {}) => ({ reason, message: 'm', headSha: 'h1', at: '2026-12-01T11:00:00Z', ...extra });
+  const pr = (extra = {}) => ({ state: 'OPEN', headSha: 'h1', ...extra });
+  const build = (state, when = '2026-12-01T11:30:00Z', headSha = 'h1') => ({ state, headSha, at: when });
+  assert.equal(R.refusalStands(pr(), refusal('approvals'), at), true);
+  assert.equal(R.refusalStands(pr({ headSha: 'h2' }), refusal('approvals'), at), false, 'new commits');
+  assert.equal(R.refusalStands(pr({ state: 'MERGED' }), refusal('approvals'), at), false);
+  // The build: green since, finished since, or still the same.
+  assert.equal(R.refusalStands(pr({ checks: build('SUCCESS') }), refusal('checks-failed'), at), false, 're-run and green');
+  assert.equal(R.refusalStands(pr({ checks: build('FAILED') }), refusal('checks-pending'), at), false, 'finished: the build chip says how');
+  assert.equal(R.refusalStands(pr({ checks: build('PENDING') }), refusal('checks-pending'), at), true);
+  assert.equal(R.refusalStands(pr({ checks: build('FAILED') }), refusal('checks-failed'), at), true);
+  assert.equal(R.refusalStands(pr({ checks: build('SUCCESS', '2026-12-01T10:00:00Z') }), refusal('checks-failed'), at), true, 'a read from before the refusal says nothing');
+  assert.equal(R.refusalStands(pr({ checks: build('SUCCESS', '2026-12-01T11:30:00Z', 'h0') }), refusal('checks-failed'), at), true, 'nor a build of another head');
+  // Conflicts asked again and gone.
+  assert.equal(R.refusalStands(pr({ conflicts: [], conflictsAt: '2026-12-01T11:30:00Z' }), refusal('conflicts'), at), false);
+  assert.equal(R.refusalStands(pr({ conflicts: ['a.js'], conflictsAt: '2026-12-01T11:30:00Z' }), refusal('conflicts'), at), true);
+  assert.equal(R.refusalStands(pr({ conflicts: null }), refusal('conflicts'), at), true, 'not asked is not answered');
+  // About the moment only.
+  assert.equal(R.refusalStands(pr(), refusal('busy'), at), false, 'an hour later, "try again in a minute" is old news');
+  assert.equal(R.refusalStands(pr(), refusal('network', { at: '2026-12-01T11:55:00Z' }), at), true);
+});
+
+test('refusalStands: approvals and requested changes go once the stances read since say otherwise', () => {
+  const at = Date.parse('2026-12-01T12:00:00Z');
+  const pr = { state: 'OPEN', headSha: 'h1' };
+  const refusal = (reason, stances) => ({ reason, message: 'm', headSha: 'h1', at: '2026-12-01T11:00:00Z', ...(stances ? { stances } : {}) });
+  const seen = (approved, changes, need = 0, when = '2026-12-01T11:30:00Z') => ({ stances: { at: when, approved, changes, need } });
+  assert.equal(R.refusalStands(pr, refusal('approvals', { approved: 1, changes: 0 }), at, seen(1, 0)), true, 'the same approvals');
+  assert.equal(R.refusalStands(pr, refusal('approvals', { approved: 1, changes: 0 }), at, seen(2, 0)), false, 'one more since');
+  assert.equal(R.refusalStands(pr, refusal('approvals', { approved: 0, changes: 0 }), at, seen(3, 0, 3, '2026-12-01T10:00:00Z')), true, 'read before the refusal says nothing');
+  assert.equal(R.refusalStands(pr, refusal('approvals'), at, seen(2, 0, 2)), false, 'not counted then: enough for the target now');
+  assert.equal(R.refusalStands(pr, refusal('approvals'), at, seen(1, 0, 2)), true);
+  assert.equal(R.refusalStands(pr, refusal('approvals'), at), true, 'stances never read');
+  assert.equal(R.refusalStands(pr, refusal('changes-requested'), at, seen(0, 1)), true);
+  assert.equal(R.refusalStands(pr, refusal('changes-requested'), at, seen(0, 0)), false, 'withdrawn');
+});
+
+test('the author is told only about what the author can get past', () => {
+  for (const reason of ['checks-failed', 'behind', 'conflicts', 'approvals', 'draft', 'migrations']) assert.equal(R.authorCanFix({ reason }), true, reason);
+  for (const reason of ['rights', 'busy', 'network', 'strategy', 'head-moved', 'closed', 'unknown']) assert.equal(R.authorCanFix({ reason }), false, reason);
+  assert.equal(R.authorCanFix(null), false);
+});
+
+test('a build log is cut to what a fix needs: no colours or timestamps, the error lines, and the end', () => {
+  const log = ['2026-12-01T10:00:00.1234567Z \u001b[32mInstalling\u001b[0m', 'src/a.ts(3,1): error TS2304: Cannot find name x', ...Array.from({ length: 300 }, (_, i) => `step ${i}`), 'Tests: 1 failed', '##[error]Process completed with exit code 1.', ''].join('\r\n');
+  const cut = R.logTail(log, 600);
+  assert.ok(cut.length <= 600, String(cut.length));
+  assert.match(cut, /^src\/a\.ts\(3,1\): error TS2304/, 'the error line, from far above the end');
+  assert.match(cut, /… \(\d+ earlier line\(s\), the ones naming an error kept above\)/);
+  assert.match(cut, /Tests: 1 failed\n##\[error\]Process completed with exit code 1\.$/);
+  assert.ok(!/\u001b|2026-12-01T/.test(cut));
+  assert.equal(R.logTail('short\nlog\n', 600), 'short\nlog');
+  assert.equal(R.logTail('', 600), '');
+  const text = R.buildTaskText({ headSha: 'abcdef123', sourceBranch: 'feature', targetBranch: 'main', failed: [{ name: 'ci', url: 'https://ci/1', log: 'boom' }, { name: 'jenkins', url: 'https://j/2', log: '' }], more: 2 });
+  assert.match(text, /The build of `feature` failed on abcdef1 \(pull request into `main`\)/);
+  assert.match(text, /- jenkins — https:\/\/j\/2 \(log not readable from here: only the link\)\n- and 2 more/);
+  assert.match(text, /Log of ci [^\n]*\n```\nboom\n```/);
+  assert.match(text, /change nothing and say so/);
+});
+
+test('conflictsDisagreement: the forge and the merge here are both said when they differ, neither hidden', () => {
+  const pr = (extra) => ({ state: 'OPEN', headSha: 'abc123', targetBranch: 'develop', conflicts: [], ...extra });
+  const forge = (said, extra) => ({ said, headSha: 'abc123', ...extra });
+  const clean = R.conflictsDisagreement({ pr: pr(), forge: forge('conflicts'), forgeName: 'GitHub' });
+  assert.strictEqual(clean.kind, 'forge-conflicts');
+  assert.strictEqual(clean.blocks, true, 'GitHub dirty is sure: the board does not say ready');
+  assert.match(clean.message, /GitHub says it has conflicts with develop, but merging it here found none/);
+  const unsure = R.conflictsDisagreement({ pr: pr(), forge: forge('conflicts-or-checking'), forgeName: 'Forgejo' });
+  assert.strictEqual(unsure.blocks, false, 'Forgejo false may be "still checking"');
+  assert.match(unsure.message, /or it is still checking/);
+  const theirsClean = R.conflictsDisagreement({ pr: pr({ conflicts: ['a.js'] }), forge: forge('clean'), forgeName: 'GitHub' });
+  assert.strictEqual(theirsClean.kind, 'forge-clean');
+  assert.match(theirsClean.message, /1 file\(s\) in conflict/);
+  assert.strictEqual(R.conflictsDisagreement({ pr: pr(), forge: forge('clean') }), null, 'agreeing is nothing to say');
+  assert.strictEqual(R.conflictsDisagreement({ pr: pr({ conflicts: ['a'] }), forge: forge('conflicts') }), null);
+  assert.strictEqual(R.conflictsDisagreement({ pr: pr(), forge: forge('conflicts', { headSha: 'fff999' }) }), null, 'about other commits');
+  assert.strictEqual(R.conflictsDisagreement({ pr: pr({ state: 'MERGED' }), forge: forge('conflicts') }), null);
+  const only = R.conflictsDisagreement({ pr: pr({ conflicts: null }), forge: forge('conflicts'), forgeName: 'GitHub' });
+  assert.strictEqual(only.kind, 'forge-only');
+  assert.match(only.message, /not been checked here yet/);
+  assert.match(R.mergeBlocker({ prHeadSha: 'abc', conflicts: 0, forgeConflicts: clean.message, hasReview: true }), /GitHub says it has conflicts/);
+});
+
+test('a check link on a Jenkins the app knows is its job path and build number; any other address is not', () => {
+  const servers = [{ id: 'a', url: 'https://ci.example.com' }, { id: 'b', url: 'https://tools.example.com/jenkins' }];
+  assert.deepEqual(R.jenkinsBuildOf('https://ci.example.com/job/team/job/app/job/PR-12/7/display/redirect', servers), { server: 'a', path: 'team/app/PR-12', number: 7 });
+  assert.deepEqual(R.jenkinsBuildOf('https://ci.example.com/job/app/job/feature%252Fx/3/', servers), { server: 'a', path: 'app/feature%2Fx', number: 3 });
+  assert.deepEqual(R.jenkinsBuildOf('https://tools.example.com/jenkins/job/app/9/console', servers), { server: 'b', path: 'app', number: 9 });
+  assert.deepEqual(R.jenkinsBuildOf('https://ci.example.com/blue/organizations/jenkins/team%2Fapp/detail/PR-12/7/pipeline', servers), { server: 'a', path: 'team/app/PR-12', number: 7 });
+  // Not a build, or not a Jenkins set up here: nothing (a token goes only where it was saved for).
+  assert.equal(R.jenkinsBuildOf('https://ci.example.com/job/app/lastBuild/', servers), null);
+  assert.equal(R.jenkinsBuildOf('https://ci.example.com/job/app/', servers), null);
+  assert.equal(R.jenkinsBuildOf('https://tools.example.com/other/job/app/9/', servers), null);
+  assert.equal(R.jenkinsBuildOf('https://tools.example.com/jenkinsX/job/app/9/', servers), null);
+  assert.equal(R.jenkinsBuildOf('https://evil.example.com/job/app/9/', servers), null);
+  assert.equal(R.jenkinsBuildOf('http://ci.example.com/job/app/9/', servers), null, 'another scheme is another origin');
+  assert.equal(R.jenkinsBuildOf('not a url', servers), null);
+  assert.equal(R.jenkinsBuildOf('https://ci.example.com/job/app/9/', []), null);
+});
+
+test('blockedOf: one main reason a pull request cannot merge, and the step that moves it, ranked by what can be done from here', () => {
+  const pr = { state: 'OPEN', headSha: 'h1', targetBranch: 'main' };
+  assert.equal(R.blockedOf({ pr }), null, 'nothing known in the way');
+  assert.equal(R.blockedOf({ pr: { ...pr, state: 'MERGED' }, conflicts: 3 }), null, 'only open ones');
+  // Conflicts first, whatever else holds it.
+  const conflicts = R.blockedOf({ pr, conflicts: 2, hold: { reason: 'checks-failed', message: 'red' } });
+  assert.deepEqual([conflicts.reason, conflicts.step, conflicts.order], ['conflicts', 'resolve', 2]);
+  assert.match(conflicts.message, /2 files in conflict with main/);
+  assert.equal(R.blockedOf({ pr, conflicts: 1, conflictsStale: true }).title, 'Conflicts?');
+  assert.equal(R.blockedOf({ pr, forgeConflicts: 'GitHub says it conflicts.' }).step, 'open');
+  // A red build: re-run when it can be, else the workshop, else the author.
+  const red = { reason: 'checks-failed', message: 'The build failed on h1: ci.' };
+  assert.deepEqual([R.blockedOf({ pr, hold: red, canRerun: true, canFixBuild: true }).step, R.blockedOf({ pr, hold: red, canRerun: true }).order], ['rerun-build', 1]);
+  assert.equal(R.blockedOf({ pr, hold: red, canFixBuild: true }).step, 'fix-build');
+  assert.deepEqual([R.blockedOf({ pr, refusal: red }).step, R.blockedOf({ pr, refusal: red }).order], ['tell', 4]);
+  // Behind, held on it: updated from here first of all; the clone's count said.
+  const behind = R.blockedOf({ pr, refusal: { reason: 'behind', message: 'main requires it up to date.' }, behind: { count: 3 }, update: 'clone' });
+  assert.deepEqual([behind.reason, behind.step, behind.order], ['behind', 'update-branch', 0]);
+  assert.match(behind.message, /\(3 commits\)/);
+  assert.equal(R.blockedOf({ pr, hold: { reason: 'behind', message: 'x' }, update: null }).step, 'tell', 'no way to update it from here');
+  // Behind without being held on it is not "can't merge".
+  assert.equal(R.blockedOf({ pr, behind: { count: 9 }, update: 'forge' }), null);
+  assert.equal(R.blockedOf({ pr: { ...pr, isDraft: true } }).reason, 'draft');
+  assert.deepEqual([R.blockedOf({ pr, refusal: { reason: 'busy', message: 'busy' } }).step, R.blockedOf({ pr, refusal: { reason: 'busy', message: 'b' } }).order], ['open', 3]);
+  assert.equal(R.blockedOf({ pr, hold: { reason: 'approvals', message: 'needs 2' } }).reason, 'approvals');
+  assert.equal(R.blockedOf({ pr, hold: { reason: 'approvals', message: 'needs 2', soft: true } }), null, 'a check the forge does not enforce is not "can\'t"');
+  assert.deepEqual([R.blockedOf({ pr, hold: { reason: 'checks-pending', message: 'running' } }).step, R.blockedOf({ pr, hold: { reason: 'checks-pending', message: 'r' } }).order], ['wait', 6]);
+  assert.equal(R.blockedOf({ pr: { ...pr, autoMerge: { headSha: 'h1' } }, hold: { reason: 'checks-pending', message: 'r' } }), null, 'Forgejo merges it by itself');
+  assert.deepEqual([R.blockedOf({ pr, hold: { reason: 'rights', message: 'no' } }).step, R.blockedOf({ pr, hold: { reason: 'rights', message: 'no' } }).order], ['forge', 7]);
+  assert.equal(R.blockedOf({ pr, migrationClash: 'V12 is taken.' }).reason, 'migrations');
+});
+
+test('the merge gate says where it stops: a held merge is never "ready" or "almost ready" with a Merge button, nor 100%', () => {
+  const base = { prHeadSha: 'h', hasReview: true, pendingFindings: 0, pendingNotes: 0, pendingReplies: 0, published: 0, notResolved: 0, notVerified: 0 };
+  assert.equal(R.mergeGate(base), null);
+  assert.deepEqual({ ...R.mergeGate({ ...base, pendingFindings: 1 }) }, { source: 'review', message: '1 finding(s) not published or dismissed.', held: false, title: null });
+  const approvals = { reason: 'approvals', message: 'main requires 2 approvals; it has 1.', have: 1, need: 2 };
+  const gate = R.mergeGate({ ...base, hasReview: false, mergeHeld: approvals });
+  assert.deepEqual([gate.source, gate.held, gate.message, gate.title], ['hold', true, approvals.message, 'approvals missing'], 'before "not reviewed"');
+  assert.equal(R.mergeBlocker({ ...base, mergeHeld: approvals }), approvals.message, 'mergeBlocker is the same gate');
+  // A soft hold (Bitbucket not enforcing) or a refusal about the moment: pressing Merge is still the way.
+  assert.equal(R.mergeGate({ ...base, mergeHeld: { ...approvals, soft: true } }).held, false);
+  assert.equal(R.mergeGate({ ...base, mergeHeld: { reason: 'busy', message: 'later' } }).held, false);
+  assert.equal(R.mergeGate({ ...base, mergeHeld: approvals, conflicts: 1 }).source, 'conflicts');
+  assert.equal(R.mergeGate({ ...base, migrationClash: 'V7 twice' }).held, true);
+  assert.equal(R.mergeGate({ ...base, mergeHeld: { reason: 'approvals', message: 'Bo was asked', requested: ['Bo'] } }).title, 'a review is still requested');
+
+  const pr = { state: 'OPEN', headSha: 'h', targetBranch: 'main' };
+  const review = { headSha: 'h' };
+  const held = R.nextStep({ pr, review, findings: [], finalPassDone: true, mergeBlocker: gate.message, mergeGate: gate });
+  assert.deepEqual([held.kind, held.title, held.action], ['warn', 'Can\'t merge yet: approvals missing', undefined], 'no Merge… over a merge the forge will refuse');
+  assert.ok(!held.detail.includes(approvals.message), 'the banner under Merge says the reason; not twice');
+  const soft = R.mergeGate({ ...base, mergeHeld: { ...approvals, soft: true } });
+  assert.deepEqual([R.nextStep({ pr, review, findings: [], finalPassDone: true, mergeBlocker: soft.message, mergeGate: soft }).title], ['Almost ready to merge']);
+
+  const ready = (heldBy, checks = null, conflicts = []) => R.readiness({ pr: { ...pr, checks, conflicts }, review, threads: [], findings: [], finalPassDone: true, finalPassBlockers: 0, held: heldBy });
+  assert.equal(ready(null).percent, 100);
+  const short = ready(approvals);
+  assert.ok(short.percent < 100, '"100% ready" beside "Will not merge yet" was a contradiction');
+  assert.deepEqual(short.items.find((item) => item.key === 'held'), { key: 'held', label: 'Nothing on the forge holds the merge', weight: 6, done: false, detail: 'Approvals missing' });
+  assert.equal(ready({ ...approvals, soft: true }).percent, 100, 'a soft hold may still go through');
+  assert.equal(ready({ reason: 'network', message: 'x' }).percent, 100, 'about the moment, not the pull request');
+  const red = ready({ reason: 'checks-failed', message: 'x' }, { state: 'FAILED', headSha: 'h', failed: [] });
+  assert.equal(red.items.filter((item) => !item.done).length, 1, 'the red build is the build item: not counted twice');
+  assert.equal(ready({ reason: 'checks-failed', message: 'x' }).items.some((item) => item.key === 'held'), true, 'refused for a build not read here: still counted');
+});
+
+test('the "Can\'t merge" reason in Spanish, from the facts, with the forge\'s words after it', () => {
+  const pr = { state: 'OPEN', headSha: 'abcdef1234', targetBranch: 'main' };
+  const es = (input) => R.blockedOf({ pr, ...input }).es;
+  assert.equal(es({ conflicts: 2 }), '2 archivos en conflicto con `main`.');
+  assert.equal(es({ conflicts: 1, conflictsStale: true }), '1 archivo en conflicto con `main` (según el último chequeo).');
+  assert.equal(es({ forgeConflicts: 'GitHub says it has conflicts.' }), 'El servidor dice que tiene conflictos con `main`.');
+  assert.equal(es({ hold: { reason: 'checks-failed', message: 'm', checks: [{ name: 'ci/test' }, { name: 'lint' }] } }), 'El build falló en abcdef1: ci/test, lint.');
+  assert.equal(es({ hold: { reason: 'behind', message: 'm' }, behind: { count: 3 } }), 'La rama está atrás de `main` por 3 commits, y `main` pide que esté al día.');
+  assert.equal(es({ hold: { reason: 'approvals', message: 'm', have: 0, need: 1 } }), '`main` pide 1 aprobación; tiene 0.');
+  assert.equal(es({ hold: { reason: 'approvals', message: 'm', requested: ['Bo'] } }), 'Hay una revisión pedida a Bo sin responder, y `main` no mergea mientras siga abierta.');
+  assert.equal(R.blockedOf({ pr, hold: { reason: 'approvals', message: 'm', requested: ['Bo'] } }).title, 'Review requested', 'not "approvals missing" beside 2/2');
+  assert.equal(es({ hold: { reason: 'changes-requested', message: 'm', who: ['Bo'] } }), 'Bo pidió cambios, y `main` no mergea mientras eso siga.');
+  assert.equal(es({ hold: { reason: 'checks', message: 'm', missing: ['ci/e2e'] } }), '`main` pide que pase ci/e2e, y no reportó en abcdef1.');
+  assert.equal(es({ hold: { reason: 'rights', message: 'm' } }), 'El Code Reviewer no tiene permiso para mergear en `main`.');
+  assert.equal(es({ refusal: { reason: 'branch-gone', message: 'A branch of it is gone. GitHub said: "Head branch does not exist"' } }), 'Una de las ramas ya no está en el servidor. El servidor dijo: "Head branch does not exist"');
+  assert.equal(es({ refusal: { reason: 'busy', message: 'GitHub was not ready.' } }), 'El servidor estaba ocupado cuando se intentó mergear.');
+  // A refusal for conflicts our own check did not see is still stuck, and listed.
+  assert.deepEqual([R.blockedOf({ pr, refusal: { reason: 'conflicts', message: 'c' } }).reason, R.blockedOf({ pr, refusal: { reason: 'conflicts', message: 'c' } }).step], ['conflicts', 'open']);
+  // The facts the sentences are built from, kept on the hold.
+  const hold = R.mergeHold({ pr: { ...pr, checks: { state: 'SUCCESS', headSha: 'abcdef1234', names: [] } }, rules: { requiredApprovals: 2, enforced: true, blockOnChangesRequested: true }, approvals: [{ who: 'Ana', state: 'APPROVED' }] });
+  assert.deepEqual([hold.have, hold.need], [1, 2]);
+});
+
+/*
+ * Forgejo's `warning` is a pass to look at, but its required-checks gate
+ * takes only `success`; and its required checks are glob patterns. Neither
+ * holds where nothing is required.
+ */
+test('mergeHold: a check that passed with a warning holds a target that requires it; required checks match as Forgejo globs', () => {
+  const pr = { id: 7, state: 'OPEN', headSha: 'abc1234def', targetBranch: 'main' };
+  const rules = (extra = {}) => ({ requiredApprovals: 0, requiredChecks: [], checksRequired: true, canMerge: true, enforced: true, ...extra });
+  const build = (extra = {}) => ({ state: 'SUCCESS', headSha: pr.headSha, names: ['ci/build', 'ci/lint'], failed: [], pending: [], ...extra });
+  const warned = [{ name: 'ci/lint', url: 'https://ci/3' }];
+
+  const held = R.mergeHold({ pr: { ...pr, checks: build({ warned }) }, rules: rules({ requiredChecks: ['ci/*'] }), forge: 'Forgejo' });
+  assert.equal(held.reason, 'checks');
+  assert.equal(held.warned, true);
+  assert.deepEqual(held.checks, warned);
+  assert.match(held.message, /ci\/lint ended with a warning on abc1234: Forgejo takes only a check that passed/);
+  assert.equal(R.mergeHold({ pr: { ...pr, checks: build({ warned }) }, rules: rules() }).reason, 'checks', 'the build required without naming checks: every one counts');
+  assert.equal(R.mergeHold({ pr: { ...pr, checks: build({ warned }) }, rules: rules({ requiredChecks: ['ci/build'] }) }), null, 'the warning is not on a required check');
+  assert.equal(R.mergeHold({ pr: { ...pr, checks: build({ warned }) }, rules: rules({ checksRequired: false }) }), null, 'nothing required: Forgejo merges over a warning');
+  assert.equal(R.mergeHold({ pr: { ...pr, checks: build({ warned }) }, rules: null }), null);
+
+  // A pattern is not a check that "never reported".
+  assert.equal(R.mergeHold({ pr: { ...pr, checks: build() }, rules: rules({ requiredChecks: ['ci/*', 'ci/?uild'] }) }), null);
+  assert.deepEqual(R.mergeHold({ pr: { ...pr, checks: build() }, rules: rules({ requiredChecks: ['deploy/*'] }) }).missing, ['deploy/*']);
+  assert.equal(R.checkMatches('ci/build', 'ci/build'), true);
+  assert.equal(R.checkMatches('ci.build', 'ciXbuild'), false, 'a dot is a dot');
+  assert.equal(R.checkMatches('ci/*', 'ci/a/b'), true, 'across slashes, as Forgejo compiles it');
+
+  // The refusal Forgejo gave for it stands while the build is green with that warning, and goes when it is plainly green.
+  const refusal = { reason: 'checks', headSha: pr.headSha, at: '2026-12-01T10:00:00Z' };
+  assert.equal(R.refusalStands({ ...pr, checks: build({ warned, at: '2026-12-01T10:05:00Z' }) }, refusal), true);
+  assert.equal(R.refusalStands({ ...pr, checks: build({ at: '2026-12-01T10:05:00Z' }) }, refusal), false);
+
+  // Said in Spanish from its facts.
+  const es = R.blockedSpanish({ reason: 'checks' }, { pr, hold: held });
+  assert.match(es, /ci\/lint terminó con advertencia en abc1234, y `main` solo acepta checks que pasen/);
 });

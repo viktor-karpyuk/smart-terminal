@@ -77,6 +77,8 @@ export function App() {
 
   // A Jenkins notification was clicked: the window is already in front, this shows what it was about.
   useEffect(() => window.api.jenkins.onOpen((place) => useStore.getState().openJenkinsAt(place)), []);
+  // A Code Reviewer notification was clicked (a pull request that started conflicting): its pull request, opened.
+  useEffect(() => window.api.review.onOpen((place) => useStore.getState().openReviewerAt(place)), []);
 
   // The platform on the root, for the few rules that differ — the title bar
   // only leaves room for traffic lights where there are traffic lights.

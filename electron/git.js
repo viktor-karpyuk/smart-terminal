@@ -117,7 +117,8 @@ async function status(root) {
     if (line.startsWith('u ')) {
       const parts = line.split(' ');
       // Which kind of conflict it is: both changed it (UU, AA), or one side deleted it (DU, UD...).
-      out.files.push({ ...entry(root, parts.slice(10).join(' '), 'UU'), conflicted: true, unmerged: parts[1] });
+      // `u XY sub m1 m2 m3 mW h1 h2 h3 path`: whether it is a submodule, and our side's blob — what git leaves in the tree when it cannot merge a binary.
+      out.files.push({ ...entry(root, parts.slice(10).join(' '), 'UU'), conflicted: true, unmerged: parts[1], submodule: parts[2]?.startsWith('S') || parts[4] === '160000' || parts[5] === '160000', oursBlob: parts[8] });
       continue;
     }
     if (line.startsWith('? ')) {
@@ -134,11 +135,65 @@ const OPEN_MARKER = /^<{7}( |$)/m;
 const CLOSE_MARKER = /^>{7}( |$)/m;
 const MARKER_SCAN_LIMIT = 4 * 1024 * 1024;
 
-function hasConflictMarkers(file) {
+/**
+ * Whether a file still holds a conflict block.
+ *
+ * A status refresh reads every changed file, so past a few megabytes it does
+ * not look. `deep` is for the places where a "no" lets a merge be committed —
+ * a resolution's last check, a file git still calls unmerged: there a large
+ * lockfile or generated file with its markers left in is read to the end, in
+ * pieces, rather than waved through as clean.
+ */
+function hasConflictMarkers(file, { deep = false } = {}) {
   try {
-    if (fs.statSync(file).size > MARKER_SCAN_LIMIT) return false;
-    const text = fs.readFileSync(file, 'utf8');
-    return OPEN_MARKER.test(text) && CLOSE_MARKER.test(text);
+    const size = fs.statSync(file).size;
+    if (size <= MARKER_SCAN_LIMIT) {
+      const text = fs.readFileSync(file, 'utf8');
+      return OPEN_MARKER.test(text) && CLOSE_MARKER.test(text);
+    }
+    if (!deep) return false;
+    return scanForMarkers(file);
+  } catch {
+    return false;
+  }
+}
+
+/** The same test over a file too big to read at once. A marker split across two pieces is still found. */
+function scanForMarkers(file) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.alloc(MARKER_SCAN_LIMIT);
+    let carry = '';
+    let open = false;
+    let close = false;
+    for (;;) {
+      const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (!read) break;
+      const text = carry + buffer.toString('latin1', 0, read);
+      open = open || OPEN_MARKER.test(text);
+      close = close || CLOSE_MARKER.test(text);
+      if (open && close) return true;
+      // What follows the last newline may be the start of a marker line; anything longer cannot be one, and is no line start for the next piece.
+      const tail = text.slice(text.lastIndexOf('\n') + 1);
+      carry = tail.length < 8 ? tail : '\0';
+    }
+    return false;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Git's own test for a binary file: a NUL in its first 8000 bytes. */
+function looksBinary(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buffer = Buffer.alloc(8000);
+      const read = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      return buffer.subarray(0, read).includes(0);
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     return false;
   }
@@ -175,10 +230,30 @@ async function mergeState(root, files) {
   const settled = [];
   for (const file of files) {
     if (file.untracked) continue;
-    const markers = hasConflictMarkers(path.join(root, file.path));
-    const deletion = Boolean(file.unmerged && file.unmerged.includes('D'));
-    if (markers || deletion) {
+    const full = path.join(root, file.path);
+    const markers = hasConflictMarkers(full, { deep: Boolean(file.unmerged) });
+    /*
+     * One side only: deleted by one (UD, DU, DD), or added by one alone (AU,
+     * UA) — which is how a file both sides renamed differently comes out,
+     * under each new name. No markers in either; the AU/UA ones were taken
+     * for "fixed by hand", and concluding committed the file under both names.
+     */
+    const deletion = Boolean(file.unmerged && (file.unmerged.includes('D') || file.unmerged === 'AU' || file.unmerged === 'UA'));
+    /*
+     * Also no markers, and no less a conflict: a submodule both sides moved,
+     * and a binary file git could not merge, which it leaves as our side.
+     * Taken for "fixed by hand", concluding staged our side without anybody
+     * choosing it (and a submodule could not be staged at all). A binary that
+     * is no longer our side was replaced by somebody, and is settled.
+     */
+    let undecided = null;
+    if (!markers && !deletion && file.unmerged) {
+      if (file.submodule) undecided = 'submodule';
+      else if (looksBinary(full) && file.oursBlob && (await run(root, ['hash-object', '--', file.path])).stdout.trim() === file.oursBlob) undecided = 'binary';
+    }
+    if (markers || deletion || undecided) {
       file.markers = markers;
+      if (undecided) file.undecided = undecided;
       conflicted.push(file.path);
     } else if (file.unmerged) {
       settled.push(file.path);

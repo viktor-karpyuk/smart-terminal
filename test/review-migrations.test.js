@@ -385,6 +385,14 @@ test('a number typed by hand is used when it is free, and refused when it is not
   assert.equal(taken.steps[0].renames[0].to, 'db/V005__invoices.sql', 'a number in use falls back to the next free one');
   assert.match(taken.problems[0], /already used/);
   assert.match(renumberPlan({ clashes, prs, targets, overrides: { 'db/V003__invoices.sql': 'x1' } }).problems[0], /not a number/);
+  // A number the bus handed to a session (nothing pushed yet) is not free, even below the reserved floor; this pull request's own renumbering is.
+  const slots = [{ number: 20, token: 'tok-a', prId: null, label: 'session ana: invoices' }, { number: 21, token: 'renumber', prId: 62, label: 'renumber #62' }];
+  const held = renumberPlan({ clashes, prs, targets, slots, overrides: { 'db/V003__invoices.sql': '20' } });
+  assert.equal(held.steps[0].renames[0].manual, false);
+  assert.notEqual(held.steps[0].renames[0].toNumber, '20');
+  assert.match(held.problems[0], /20 is reserved \(session ana: invoices\)/);
+  const own = renumberPlan({ clashes, prs, targets, slots, overrides: { 'db/V003__invoices.sql': '21' } });
+  assert.deepEqual([own.steps[0].renames[0].toNumber, own.steps[0].renames[0].manual, own.problems], ['21', true, []]);
 });
 
 test('a number already on the target is kept by the target, whatever is chosen', () => {
@@ -434,6 +442,39 @@ test('resolving: the losing branch gets one commit, pushed, with its references 
   assert.deepEqual(service.store.migrationClashes(repo.id), [], 'and the board stops saying it');
   // The numbers it took are reserved, so the bus never hands them out.
   assert.deepEqual(service.store.all('SELECT number FROM cr_migration_slot ORDER BY number').map((row) => row.number), [5, 6]);
+});
+
+test('resolving runs the repository\'s check on each renamed branch first: one it fails on is not pushed', { skip }, async () => {
+  const { service, repo, call, w } = setup({ repo: { migrationsPath: 'db/migration', checkCommand: 'test -f db/migration/V003__invoices.sql' } });
+  await call('refreshPrs', { repoId: repo.id });
+  const before = git(w.seed, 'ls-remote', 'origin', 'refs/heads/invoices').split(/\s+/)[0];
+  const result = await call('renumberMigrations', { repoId: repo.id, comment: false });
+  assert.strictEqual(result.done[0].ok, false);
+  assert.match(result.done[0].error, /The check failed on the renumbered branch \(`test -f db\/migration\/V003__invoices\.sql`\); nothing was pushed to invoices/);
+  assert.strictEqual(git(w.seed, 'ls-remote', 'origin', 'refs/heads/invoices').split(/\s+/)[0], before, 'the branch is as it was');
+  assert.deepStrictEqual(service.store.all('SELECT number FROM cr_migration_slot'), [], 'nothing reserved for a renumbering that did not go out');
+});
+
+test('a repository-wide renumbering is a run: its check can be stopped, nothing is pushed or reserved, and a second one waits its turn', { skip }, async () => {
+  const { renumberKey } = require('../electron/review-migrations');
+  const { service, repo, call, w } = setup({ repo: { migrationsPath: 'db/migration', checkCommand: 'sleep 30' } });
+  await call('refreshPrs', { repoId: repo.id });
+  const before = git(w.seed, 'ls-remote', 'origin', 'refs/heads/invoices').split(/\s+/)[0];
+  const started = Date.now();
+  const running = call('renumberMigrations', { repoId: repo.id, comment: false });
+  const key = renumberKey(repo.id);
+  for (let i = 0; i < 500 && !service.engine.activity.runs.get(key)?.handle; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(service.engine.activity.runs.get(key)?.handle, 'the check is running, with a handle to stop it');
+  assert.match((await call('renumberMigrations', { repoId: repo.id, comment: false })).error, /already being renumbered/);
+  assert.equal((await call('cancelRun', { key })).ok, true);
+  const result = await running;
+  assert.ok(Date.now() - started < 20000, 'stopped, not waited out');
+  assert.equal(result.done[0].ok, false);
+  assert.equal(result.done[0].cancelled, true);
+  assert.match(result.done[0].error, /Cancelled during the check; nothing was pushed to invoices/);
+  assert.strictEqual(git(w.seed, 'ls-remote', 'origin', 'refs/heads/invoices').split(/\s+/)[0], before);
+  assert.deepStrictEqual(service.store.all('SELECT number FROM cr_migration_slot'), []);
+  assert.equal(service.engine.activity.has(key), false, 'the run is over');
 });
 
 test('resolving refuses to force: a branch that moved since it was read is left alone', { skip }, async () => {

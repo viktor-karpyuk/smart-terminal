@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Bitbucket (and GitHub) pull requests, as an MCP server a Claude session starts.
+ * Bitbucket, GitHub and Forgejo pull requests, as an MCP server a Claude session starts.
  *
  * A relay and nothing more, like `jenkins-mcp-stdio.js`: it knows which session
  * it belongs to and where the app listens; every call crosses the app's socket
@@ -34,7 +34,7 @@ const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
 function ask(tool, args, timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve) => {
     if (!BRIDGE || !SESSION_ID) {
-      resolve({ ok: false, error: 'This Claude is not connected to Smart Terminal, so there is no Bitbucket to ask.' });
+      resolve({ ok: false, error: 'This Claude is not connected to Smart Terminal, so there is no forge (Bitbucket, GitHub or Forgejo) to ask.' });
       return;
     }
     let settled = false;

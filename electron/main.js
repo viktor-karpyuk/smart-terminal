@@ -19,7 +19,7 @@ const { createOffer } = require('./worktree-offer');
 const { CwdWatcher, worthRemembering } = require('./cwd-watcher');
 const { ContextStore, transcriptPath, locateTranscript, readTurnState } = require('./context-store');
 const { Housekeeping } = require('./housekeeping');
-const { parseRemote } = require('./review-forge');
+const { remoteIsRepo } = require('./review-forge');
 const { HousekeepingStore } = require('./housekeeping-store');
 const { DiskUsage } = require('./disk-usage');
 const { HousekeepingMonitor, topProcesses } = require('./housekeeping-monitor');
@@ -490,6 +490,8 @@ function createTeamsService() {
 const jenkinsNotes = new Set();
 /** A banner the system never closes would sit here for ever: past this many the oldest let go. */
 const JENKINS_NOTES_MAX = 50;
+/** The Code Reviewer's notifications that open a pull request when clicked, held the same way. */
+const reviewNotes = new Set();
 
 /**
  * The one window a notice is for: the one in front, or the first there is.
@@ -868,10 +870,53 @@ function createReviewService() {
       db: db.db,
       secrets,
       fetch: (url, init) => net.fetch(url, init),
+      /*
+       * Where a forge redirects a request, not followed: net.fetch forwards the
+       * token to any host it is redirected to, and throws on 'manual' without
+       * saying where. A build log is then fetched from there without the token.
+       */
+      redirectOf: (url, headers) => new Promise((resolve) => {
+        let request;
+        try {
+          request = net.request({ url, method: 'GET', redirect: 'manual', useSessionCookies: false });
+          for (const [name, value] of Object.entries(headers ?? {})) request.setHeader(name, String(value));
+        } catch {
+          resolve(null);
+          return;
+        }
+        const done = (value) => {
+          clearTimeout(timer);
+          try { request.abort(); } catch { /* already over */ }
+          resolve(value);
+        };
+        const timer = setTimeout(() => done(null), 30000);
+        request.on('redirect', (_status, _method, location) => done(String(location ?? '') || null));
+        request.on('response', () => done(null));
+        request.on('error', () => done(null));
+        request.end();
+      }),
       profiles,
       resolvePath: (profileShell) => resolvedPath(profileShell || process.env.SHELL || '/bin/zsh'),
-      notify: (title, body) => {
-        if (Notification.isSupported()) new Notification({ title, body }).show();
+      notify: (title, body, place) => {
+        if (!Notification.isSupported()) return;
+        const note = new Notification({ title, body });
+        if (place) {
+          // Held until clicked or closed: one nobody references can be collected, and its click does nothing.
+          reviewNotes.add(note);
+          while (reviewNotes.size > JENKINS_NOTES_MAX) reviewNotes.delete(reviewNotes.values().next().value);
+          note.on('close', () => reviewNotes.delete(note));
+          // The pull request it is about, opened where the next step is.
+          note.on('click', () => {
+            reviewNotes.delete(note);
+            const win = windowForNotice();
+            if (!win) return;
+            if (win.isMinimized()) win.restore();
+            win.show();
+            win.focus();
+            win.webContents.send('review:open', place);
+          });
+        }
+        note.show();
       },
       emit: (event) => send('review:event', event),
       dataDir: app.getPath('userData'),
@@ -882,6 +927,20 @@ function createReviewService() {
       },
       openExternal: (url) => shell.openExternal(url),
       DatabaseSync,
+      /*
+       * The Jenkins extension, for a pull request whose build runs there: the
+       * failing console read and the build re-run with the servers and tokens
+       * already set up in it. Only those two verbs — the reviewer is not handed
+       * the rest of Jenkins.
+       */
+      jenkins: {
+        servers: () => jenkinsService?.store.servers() ?? [],
+        call: (name, args) => {
+          if (!jenkinsService) return Promise.resolve({ ok: false, error: 'Jenkins is not running.' });
+          if (name !== 'brief' && name !== 'rebuild') return Promise.resolve({ ok: false, error: `Not a verb the reviewer uses: ${String(name).slice(0, 40)}` });
+          return jenkinsService.call(name, args);
+        },
+      },
       // Known once messaging has opened its socket; a fix started before that runs without the bus.
       busServer: () => reviewBusServer,
       /*
@@ -929,7 +988,32 @@ function createReviewService() {
         const person = teamsService.store.matchPerson(handle, address);
         return { ok: true, person: { handle: person?.handle, address: person?.address } };
       },
-      personAddress: (handle) => teamsService?.store.person(handle)?.address ?? null,
+      personAddress: (handle, hint) => teamsService?.addressOf(handle, hint) ?? null,
+      /*
+       * A Timelogbook task by its key, read with the person's own Timelogbook
+       * key, for the pull request that names it. Read only: `tasks_get_task`
+       * changes nothing, so nothing is asked.
+       */
+      taskInfo: async (key) => {
+        const conn = timelogbookService?.connection();
+        if (!conn || conn.keyError) return { ok: false, why: 'no-timelogbook' };
+        // A personal task (T-42) is in My work; a project's (KS-830) in Tasks.
+        const tool = /^T-\d+$/i.test(key) ? 'me_get_task' : 'tasks_get_task';
+        let result;
+        try {
+          result = await timelogbookService.run(tool, { key }, 'The Code Reviewer');
+        } catch (error) {
+          // Unreachable, every app's list fails and the tool "cannot be used": the reason is what reaching it said.
+          return { ok: false, why: 'failed', detail: String(timelogbookService.found?.error || error?.message || error).slice(0, 300) };
+        }
+        // Only "no such task" is an answer; a server that was slow, down or refused is a failure, asked again soon.
+        if (result.isError || !result.data) {
+          const code = String(result.data?.code ?? '');
+          return { ok: false, why: code === 'NOT_FOUND' || (!code && !result.isError) ? 'not-found' : 'failed', detail: String(result.data?.message ?? result.text ?? '').slice(0, 300) };
+        }
+        const site = timelogbookService.site(conn.base);
+        return { ok: true, task: result.data, site };
+      },
       deliveryState: () => {
         const connection = teamsService?.connection();
         return {
@@ -1233,17 +1317,6 @@ function createWindow(windowId = randomUUID(), bounds = null) {
  * adapters rather than the services, so what it may do to each is written here
  * and nowhere else.
  */
-/**
- * A remote whose host is an SSH alias (`git@bitbucket-work:owner/repo.git`) names
- * no known host for the strict parser; the word in the alias still says where it goes.
- */
-function parseRemoteLoosely(url) {
-  const text = String(url ?? '').trim();
-  const match = /(github|bitbucket)[^:/\s]*[:/]+(?:[^/\s]+\/)*?([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(text);
-  if (!match) return null;
-  return { provider: match[1].toLowerCase() === 'github' ? 'GITHUB' : 'BITBUCKET', owner: match[2], slug: match[3] };
-}
-
 function createHousekeeping() {
   const userData = app.getPath('userData');
   const store = new HousekeepingStore(db.db);
@@ -1258,7 +1331,7 @@ function createHousekeeping() {
           const running = fixer.running();
           const out = [];
           for (const repo of reviewService.store.repos()) {
-            const prefix = `${rules.slug(repo.name)}-pr`;
+            const prefix = `${rules.workshopName(repo)}-pr`;
             for (const name of fs.readdirSync(root)) {
               if (!name.startsWith(prefix)) continue;
               const prId = Number(name.slice(prefix.length));
@@ -1289,14 +1362,12 @@ function createHousekeeping() {
         },
         dirOf: (repoId, prId) => {
           const repo = reviewService.store.repos().find((one) => one.id === repoId);
-          return repo && reviewService.fixer?.root ? path.join(reviewService.fixer.root, `${rules.slug(repo.name)}-pr${prId}`) : null;
+          return repo && reviewService.fixer?.root ? path.join(reviewService.fixer.root, `${rules.workshopName(repo)}-pr${prId}`) : null;
         },
         discard: (repoId, prId) => reviewService.fixer.discard(repoId, prId),
-        /** The forge adapter of the reviewer's repository whose owner/slug a git remote URL names, or null. */
+        /** The forge adapter of the reviewer's repository a git remote URL points at (`remoteIsRepo`), or null. */
         forgeByRemote: (url) => {
-          const parsed = parseRemote(url) ?? parseRemoteLoosely(url);
-          if (!parsed) return null;
-          const repo = reviewService.store.repos().find((one) => one.provider === parsed.provider && one.owner.toLowerCase() === parsed.owner.toLowerCase() && one.slug.toLowerCase() === parsed.slug.toLowerCase());
+          const repo = reviewService.store.repos().find((one) => !one.movedTo && remoteIsRepo(one, url));
           return repo ? reviewService.forge.of(repo) : null;
         },
       }
@@ -2479,9 +2550,15 @@ function registerIpc() {
      * proposal (reads only), the proposal carried out and staged, and the merge
      * commit once nothing is left in conflict.
      */
-    conflictsJob: (root) => ({ ok: true, job: localConflicts.job(root) }),
+    // Read again when a resolved file was edited since (by hand, staged or not): the per-file review says what is there now.
+    conflictsJob: async (root) => ({ ok: true, job: await localConflicts.fresh(root) }),
     conflictsAnalyze: async (root) => ({ ok: true, job: await localConflicts.analyze(root) }),
     conflictsResolve: async (root, { note }) => ({ ok: true, job: await localConflicts.resolve(root, { note: String(note ?? '').slice(0, 2000) }) }),
+    // One resolved file back to Claude with what is wrong with it; the others stay as they are.
+    conflictsRedoFile: async (root, { path: file, note }) => ({ ok: true, job: await localConflicts.redoFile(root, { path: String(file ?? ''), note: String(note ?? '').slice(0, 2000) }) }),
+    // Files Claude created while redoing one: removed (all, or the ones picked), or kept and no longer listed.
+    conflictsRemoveCreated: async (root, { paths } = {}) => ({ ok: true, job: await localConflicts.removeCreated(root, { paths: Array.isArray(paths) ? paths.map(String) : null }) }),
+    conflictsKeepCreated: (root) => ({ ok: true, job: localConflicts.keepCreated(root) }),
     conflictsCancel: (root) => ({ ok: localConflicts.cancel(root) }),
     conflictsDiscard: (root) => ({ ok: localConflicts.discard(root) }),
     concludeMerge: (root) => localConflicts.conclude(root),
@@ -3267,6 +3344,10 @@ if (isPrimaryInstance) app.whenReady().then(() => {
     });
     teamsService.setBot(teamsBot);
     reviewService.snoozed = (repoId, prId) => teamsBot.snoozed(repoId, prId);
+    reviewService.onRepoMoved = (repoId, { from, to } = {}) => {
+      teamsBot.forgetRepo(repoId);
+      if (from && to) teamsService.carryPeople(from, to);
+    };
     // Only when it has been set up: an unconfigured bot asks nothing of anybody.
     teamsBot.start();
   }

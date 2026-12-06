@@ -200,22 +200,24 @@ const REVIEW_READ = [
   'fixDiff', 'workshopDiff', 'due',
   'overview', 'dashboard', 'repos', 'repo', 'prs', 'pr', 'files', 'diff', 'commits', 'commitFiles', 'commitDiff',
   'guidelines', 'usage', 'activity', 'viewed', 'fileText', 'importInspect', 'models', 'depths', 'rerunCheck', 'followUpText', 'brief', 'paths', 'migrationInventory',
-  'detectRemote', 'bus',
+  'detectRemote', 'bus', 'forgejoCandidates', 'task',
   'fixTimes', 'watchBudget', 'migrationClashes', 'previewFix',
 ] as const;
 const REVIEW_WRITE = [
-  'pickFolder', 'saveRepo', 'testRepo', 'deleteRepo', 'hideRepo', 'saveSettings', 'saveGuideline', 'deleteGuideline',
+  'pickFolder', 'saveRepo', 'testRepo', 'moveToForgejo', 'deleteRepo', 'hideRepo', 'saveSettings', 'saveGuideline', 'deleteGuideline',
   'importClaudeMd', 'importRun', 'setViewed', 'replyToComment', 'autoRunNow', 'openUrl', 'refreshPrs', 'refreshAll', 'searchHistory', 'loadPr',
   'review', 'reviewMany', 'cancel', 'cancelRun', 'verify', 'finalPass', 'saveReviewBody', 'publishReview', 'publishFinding',
   'publishAll', 'recheckFinding', 'dismissFinding', 'closeFinding', 'settleFinding', 'editFinding', 'addNote', 'updateNote', 'deleteNote', 'publishNote',
   'checkConflicts', 'checkMigrations', 'migrationPlan', 'renumberMigrations',
-  'conflictsAnalyze', 'conflictsResolve', 'conflictsPush', 'conflictsDiscard', 'conflictsCancel', 'tellConflicts', 'notifyFindings', 'matchAuthor',
-  'crossfixPrepare', 'crossfixPublish', 'crossfixDiscard',
+  'conflictsAnalyze', 'conflictsResolve', 'conflictsRedoFile', 'conflictsRecheck', 'conflictsRenumber', 'conflictsPush', 'conflictsDiscard', 'conflictsCancel', 'tellConflicts', 'tellMergeRefusal', 'fixBuild', 'rerunBuild', 'updateBranch', 'notifyFindings', 'matchAuthor',
+  'crossfixPrepare', 'crossfixPublish', 'crossfixDiscard', 'crossfixTrack', 'crossfixFront',
+  'afterMergeCheck', 'afterMergePrepare', 'afterMergePublish', 'afterMergeDiscard', 'afterMergeDismiss',
   'draftReply', 'draftAll', 'saveReplyDraft', 'publishReply', 'dismissReply', 'dismissAllReplies', 'followUp',
   'adopt', 'closeRequest', 'fix', 'fixAll', 'retryFixReply', 'giveBack', 'discardWorkshop', 'push', 'dropFix',
+  'setAsideWorkshop', 'refixAfterCheck', 'recheckFix', 'refixLost', 'replayWorkshop', 'clearAutoFixNote',
   'setWorkshopBrief', 'setFixDepth', 'setFixPresets', 'addWorkshopTask',
   'remind', 'sweepReminders', 'escalateNow', 'speak',
-  'approve', 'unapprove', 'requestChanges', 'undoRequestChanges', 'decline', 'merge',
+  'approve', 'unapprove', 'requestChanges', 'undoRequestChanges', 'decline', 'merge', 'cancelAutoMerge',
 ] as const;
 const REVIEW_APP = ['shell', 'ask'] as const;
 
@@ -1165,6 +1167,9 @@ export function needsConsent(name: string, args: Record<string, unknown>): strin
       return `Stop reviewing ${String(args?.repoName ?? 'this repository')} and delete everything stored about it?\n\nReviews, findings, drafts and history go. Nothing on GitHub or Bitbucket changes.`;
     }
     if (name === 'review.discardWorkshop') {
+      if (args?.force === true) {
+        return `Delete the fix workshop of pull request${pr}${repo}, with the ${String(args?.count ?? 'fixes')} fix(es) not handed back yet?\n\nThose commits are lost and their findings come back on the list. Nothing on the PR changes.`;
+      }
       return `Delete the fix workshop of pull request${pr}${repo}?\n\nIts commits are gone unless they were handed back to your clone.`;
     }
     return null;

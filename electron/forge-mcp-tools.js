@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * The pull-request tools a Claude session can call: Bitbucket (and GitHub)
+ * The pull-request tools a Claude session can call: Bitbucket, GitHub and Forgejo
  * through the repositories the Code Reviewer knows, with the tokens the person
  * gave it there. The session never sees a token.
  *
@@ -39,7 +39,7 @@ const TOOLS = [
   },
   {
     name: 'pull_request',
-    description: 'One pull request with its description, who approved or asked for changes, and its comments — general and inline.',
+    description: 'One pull request with its description, who approved or asked for changes, its comments — general and inline — and, when the Code Reviewer follows it, whether it can merge now and what holds it (conflicts, the build, a branch behind its target, approvals), with the step that moves it.',
     props: {
       repo,
       id: { type: 'number', min: 1, max: 1_000_000_000, description: 'The pull request number.' },

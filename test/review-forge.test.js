@@ -8,7 +8,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { Forge, ForgeError, lenientParse, retryDelay, nextLink, parseRemote } = require('../electron/review-forge');
+const { Forge, ForgeError, lenientParse, retryDelay, nextLink, parseRemote, mergeRefusal, summarizeChecks } = require('../electron/review-forge');
 
 function scripted(responses) {
   const calls = [];
@@ -117,6 +117,166 @@ test('Bitbucket merge and decline: the reason goes first, as a comment', async (
   assert.deepEqual(calls[2].body, { message: 'm', close_source_branch: true, merge_strategy: 'squash' });
 });
 
+test('a refused merge is explained by its reason, in the forge\'s own words too', () => {
+  const said = (provider, status, body) => mergeRefusal(provider, new ForgeError('x', status, typeof body === 'string' ? body : JSON.stringify(body)));
+  const cases = [
+    ['GITHUB', 405, { message: 'At least 1 approving review is required by reviewers with write access.' }, 'approvals'],
+    ['GITHUB', 405, { message: 'Required status check "ci/test" is expected.' }, 'checks'],
+    ['GITHUB', 409, { message: 'Head branch was modified. Review and try the merge again.' }, 'head-moved'],
+    ['GITHUB', 405, { message: 'Base branch was modified. Review and try the merge again.' }, 'busy'],
+    ['GITHUB', 405, { message: 'Merge commits are not allowed on this repository.' }, 'strategy'],
+    ['GITHUB', 403, { message: 'Resource not accessible by integration' }, 'rights'],
+    ['GITHUB', 401, { message: 'Bad credentials' }, 'rights'],
+    ['FORGEJO', 405, { message: 'User not allowed to merge PR' }, 'rights'],
+    ['FORGEJO', 405, { message: 'PR is not ready to be merged: Does not have enough approvals' }, 'approvals'],
+    ['FORGEJO', 405, { message: 'PR is not ready to be merged: There are requested changes' }, 'changes-requested'],
+    ['FORGEJO', 405, { message: 'Not all required status checks successful' }, 'checks'],
+    ['FORGEJO', 405, { message: 'The head branch is behind the base branch' }, 'behind'],
+    ['FORGEJO', 405, { message: 'PR is not ready to be merged: There are official review requests' }, 'approvals'],
+    ['FORGEJO', 405, { message: 'PR is not ready to be merged: Changed protected files' }, 'rights'],
+    ['FORGEJO', 405, { message: 'Merge DivergingFastForwardOnly' }, 'strategy'],
+    ['FORGEJO', 405, { message: 'PR already merged' }, 'merged'],
+    ['FORGEJO', 405, { message: 'PR is a work in progress' }, 'draft'],
+    ['FORGEJO', 405, { message: 'Please try again later' }, 'busy'],
+    ['FORGEJO', 409, { message: 'merge push out of date' }, 'busy'],
+    ['FORGEJO', 423, { message: 'repo is archived' }, 'rights'],
+    ['BITBUCKET', 400, { type: 'error', error: { message: 'You can\'t merge until you resolve all merge conflicts.' } }, 'conflicts'],
+    ['BITBUCKET', 400, { type: 'error', error: { message: 'This pull request is already closed.' } }, 'closed'],
+    ['BITBUCKET', 404, '<html>Not found</html>', 'gone'],
+    ['BITBUCKET', 400, { type: 'error', error: { message: 'Something odd' } }, 'unknown'],
+  ];
+  for (const [provider, status, body, reason] of cases) assert.equal(said(provider, status, body).reason, reason, JSON.stringify(body));
+  const one = said('FORGEJO', 405, { message: 'Does not have enough approvals' });
+  assert.match(one.message, /approvals the branch requires[\s\S]*Forgejo said: "Does not have enough approvals"/);
+  assert.equal(said('BITBUCKET', 404, '<html>x</html>').message.includes('<html>'), false, 'an error page is not quoted');
+  assert.equal(mergeRefusal('GITHUB', new Error('fetch failed')).reason, 'network');
+});
+
+test('checks sum up as failed before pending before passed, and none is none', () => {
+  assert.equal(summarizeChecks([]).state, 'NONE');
+  assert.equal(summarizeChecks([{ name: 'a', state: 'SUCCESS' }, { name: 'b', state: 'PENDING' }]).state, 'PENDING');
+  const red = summarizeChecks([{ name: 'a', state: 'FAILED' }, { name: 'b', state: 'PENDING' }, { name: 'c', state: 'SUCCESS' }]);
+  assert.deepEqual([red.state, red.failed.map((one) => one.name), red.pending.map((one) => one.name)], ['FAILED', ['a'], ['b']]);
+});
+
+test('Bitbucket: a merge that goes on in the background is waited for, not taken as done', async () => {
+  const task = 'https://api.bitbucket.org/2.0/repositories/team/app/pullrequests/5/merge/task-status/t1';
+  const { forge, calls, slept } = scripted([
+    { status: 202, body: '', headers: { location: task } },
+    { body: { task_status: 'PENDING' } },
+    { body: { task_status: 'SUCCESS', merge_result: { links: { html: { href: 'merged-url' } } } } },
+  ]);
+  assert.equal(await forge.of(bitbucket).merge(5, { message: 'm', strategy: 'MERGE_COMMIT' }), 'merged-url');
+  assert.deepEqual(calls.map((c) => c.url), ['https://api.bitbucket.org/2.0/repositories/team/app/pullrequests/5/merge', task, task]);
+  assert.deepEqual(slept, [2000]);
+  // A task address anywhere else is not followed with the token.
+  const away = scripted([{ status: 202, body: '', headers: { location: 'https://evil.example/x' } }]);
+  await assert.rejects(away.forge.of(bitbucket).merge(5, { message: 'm' }), (error) => error.reason === 'busy');
+  assert.equal(away.calls.length, 1);
+  // Refused: the reason travels with the error.
+  const no = scripted([{ status: 400, body: { type: 'error', error: { message: 'You can\'t merge until you resolve all merge conflicts.' } } }]);
+  await assert.rejects(no.forge.of(bitbucket).merge(5, { message: 'm' }), (error) => error.reason === 'conflicts' && /Bitbucket said/.test(error.message));
+});
+
+test('Bitbucket and GitHub read a commit\'s checks', async () => {
+  const bb = scripted([{ body: { values: [{ key: 'b1', name: 'Pipeline', state: 'FAILED', url: 'u1' }, { key: 'b2', name: 'Lint', state: 'INPROGRESS' }] } }]);
+  const got = await bb.forge.of(bitbucket).checks('abc');
+  assert.equal(got.state, 'FAILED');
+  assert.deepEqual(got.failed, [{ name: 'Pipeline', state: 'FAILED', url: 'u1' }]);
+  assert.match(bb.calls[0].url, /\/commit\/abc\/statuses/);
+  const gh = scripted([
+    (url) => (url.includes('/check-runs') ? { body: { check_runs: [{ name: 'build', status: 'in_progress' }, { name: 'lint', status: 'completed', conclusion: 'skipped' }] } } : { body: { state: 'success', statuses: [{ context: 'ci', state: 'success' }] } }),
+  ]);
+  const runs = await gh.forge.of(github).checks('def');
+  assert.equal(runs.state, 'PENDING');
+  assert.deepEqual(runs.pending.map((one) => one.name), ['build']);
+});
+
+test('GitHub marks an Actions run as a job and reads its log; another app\'s run has none', async () => {
+  const gh = scripted([
+    (url) => (url.includes('/check-runs')
+      ? { body: { check_runs: [
+        { id: 91, name: 'test', status: 'completed', conclusion: 'failure', html_url: 'https://github.com/me/lib/actions/runs/5/job/91', app: { slug: 'github-actions' } },
+        { id: 92, name: 'sonar', status: 'completed', conclusion: 'failure', html_url: 'https://sonar.example/p/1', app: { slug: 'sonarcloud' } },
+      ] } }
+      : { body: { state: 'failure', statuses: [{ context: 'jenkins', state: 'failure', target_url: 'https://jenkins/1' }] } }),
+  ]);
+  const client = gh.forge.of(github);
+  const got = await client.checks('abc');
+  assert.deepEqual(got.failed.map((one) => [one.name, one.jobId ?? null, one.url]), [['jenkins', null, 'https://jenkins/1'], ['test', '91', 'https://github.com/me/lib/actions/runs/5/job/91'], ['sonar', null, 'https://sonar.example/p/1']]);
+  const logs = scripted([{ body: 'Run npm test\nFAIL' }]);
+  assert.equal(await logs.forge.of(github).checkLog(got.failed[1]), 'Run npm test\nFAIL');
+  assert.equal(logs.calls[0].url, 'https://api.github.com/repos/me/lib/actions/jobs/91/logs');
+  assert.equal(await logs.forge.of(github).checkLog(got.failed[2]), null);
+  assert.equal(logs.calls.length, 1, 'not asked for a run that is no Actions job');
+});
+
+test('GitHub re-runs a failed Actions job, once; another app\'s run is not asked for', async () => {
+  const gh = scripted([{ status: 201, body: '' }]);
+  const client = gh.forge.of(github);
+  assert.equal(await client.rerunCheck({ name: 'test', jobId: '91' }), true);
+  assert.deepEqual([gh.calls[0].method, gh.calls[0].url], ['POST', 'https://api.github.com/repos/me/lib/actions/jobs/91/rerun']);
+  assert.equal(await client.rerunCheck({ name: 'sonar', url: 'https://sonar.example/p/1' }), false);
+  assert.equal(gh.calls.length, 1);
+  const refused = scripted([{ status: 403, body: { message: 'Resource not accessible by personal access token' } }]);
+  await assert.rejects(refused.forge.of(github).rerunCheck({ jobId: '91' }), /not accessible/);
+  assert.equal(refused.calls.length, 1, 'a POST that starts a run is not repeated');
+});
+
+test('Bitbucket reads the failed steps of a Pipelines run from its status link, only for its own repository', async () => {
+  const bb = scripted([(url) => {
+    if (url.endsWith('/pipelines/42')) return { body: { uuid: '{p-1}', build_number: 42 } };
+    if (url.includes('/steps/?')) return { body: { values: [{ uuid: '{s-1}', name: 'Build', state: { result: { name: 'SUCCESSFUL' } } }, { uuid: '{s-2}', name: 'Test', state: { result: { name: 'FAILED' } } }] } };
+    if (url.includes('/steps/%7Bs-2%7D/log')) return { body: '+ npm test\nFAIL add.test.js' };
+    return { status: 404, body: {} };
+  }]);
+  const client = bb.forge.of(bitbucket);
+  assert.equal(await client.checkLog({ url: 'https://bitbucket.org/team/app/pipelines/results/42' }), '+ npm test\nFAIL add.test.js');
+  assert.deepEqual(bb.calls.map((one) => one.url), [
+    'https://api.bitbucket.org/2.0/repositories/team/app/pipelines/42',
+    'https://api.bitbucket.org/2.0/repositories/team/app/pipelines/%7Bp-1%7D/steps/?pagelen=100',
+    'https://api.bitbucket.org/2.0/repositories/team/app/pipelines/%7Bp-1%7D/steps/%7Bs-2%7D/log',
+  ]);
+  // The old address shape, with the number after the hash.
+  assert.equal(await client.checkLog({ url: 'https://bitbucket.org/team/app/addon/pipelines/home#!/results/42' }), '+ npm test\nFAIL add.test.js');
+  const before = bb.calls.length;
+  // Another repository's pipeline, Jenkins, nonsense: not asked.
+  assert.equal(await client.checkLog({ url: 'https://bitbucket.org/team/other/pipelines/results/42' }), null);
+  assert.equal(await client.checkLog({ url: 'https://jenkins.example/job/app/42/' }), null);
+  assert.equal(await client.checkLog({ url: 'not a url' }), null);
+  assert.equal(bb.calls.length, before);
+  // A run that cannot be read is no log, not an error.
+  assert.equal(await client.checkLog({ url: 'https://bitbucket.org/team/app/pipelines/results/7' }), null);
+});
+
+test('GitHub merges the reviewed head only, and says which reason "not mergeable" was', async () => {
+  const ok = scripted([{ body: { sha: 'm1' } }]);
+  assert.equal(await ok.forge.of(github).merge(4, { message: 't\n\nb', strategy: 'SQUASH', headSha: 'h1' }), 'm1');
+  assert.deepEqual(ok.calls[0].body, { commit_title: 't', commit_message: 'b', merge_method: 'squash', sha: 'h1' });
+  const vague = scripted([{ status: 405, body: { message: 'Pull Request is not mergeable' } }, { body: { number: 4, mergeable_state: 'blocked' } }]);
+  await assert.rejects(vague.forge.of(github).merge(4, { message: 't', headSha: 'h1' }), (error) => error.reason === 'blocked' && /protection/.test(error.message));
+  const behind = scripted([{ status: 405, body: { message: 'Pull Request is not mergeable' } }, { body: { number: 4, mergeable_state: 'behind' } }]);
+  await assert.rejects(behind.forge.of(github).merge(4, { message: 't' }), (error) => error.reason === 'behind');
+});
+
+test('GitHub deletes the merged branch when asked — only its own, never a fork\'s or the default one', async () => {
+  const head = (repo, ref) => ({ body: { number: 4, head: { ref, repo: { full_name: repo } }, base: { ref: 'main', repo: { full_name: 'me/lib', default_branch: 'main' } } } });
+  const own = scripted([{ body: { sha: 'm1' } }, head('me/lib', 'feature/x'), { status: 204, body: '' }]);
+  assert.equal(await own.forge.of(github).merge(4, { message: 't', closeSourceBranch: true }), 'm1');
+  assert.deepEqual(own.calls.map((c) => `${c.method} ${c.url.replace('https://api.github.com/repos/me/lib', '')}`), ['PUT /pulls/4/merge', 'GET /pulls/4', 'DELETE /git/refs/heads/feature/x']);
+  // A fork's branch carries the same name as one of ours could: left alone.
+  const fork = scripted([{ body: { sha: 'm1' } }, head('them/lib', 'main')]);
+  await fork.forge.of(github).merge(4, { message: 't', closeSourceBranch: true });
+  assert.equal(fork.calls.length, 2);
+  // Not asked: not touched.
+  const keep = scripted([{ body: { sha: 'm1' } }]);
+  await keep.forge.of(github).merge(4, { message: 't', closeSourceBranch: false });
+  assert.equal(keep.calls.length, 1);
+  // Already deleted by the repository's own setting (422): still a merge.
+  const gone = scripted([{ body: { sha: 'm1' } }, head('me/lib', 'f'), { status: 422, body: { message: 'Reference does not exist' } }]);
+  assert.equal(await gone.forge.of(github).merge(4, { message: 't', closeSourceBranch: true }), 'm1');
+});
+
 test('GitHub pages by Link, merges both comment kinds, and threads replies only under review comments', async () => {
   assert.equal(nextLink('<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=5>; rel="last"'), 'https://api.github.com/x?page=2');
   const { forge, calls } = scripted([
@@ -194,4 +354,126 @@ test('a GitHub PR whose reviews cannot be read says its stances are unknown', as
   const pr = await forge.of(github).get(4);
   assert.equal(pr.stancesUnknown, true);
   assert.equal(pr.sourceBranch, 'f');
+});
+
+test('what a target branch requires: GitHub from the branch, the protection and the rulesets; Bitbucket from its restrictions', async () => {
+  const base = 'https://api.github.com/repos/me/lib';
+  const answers = {
+    [`${base}/branches/main`]: { body: { name: 'main', protected: true, protection: { required_status_checks: { contexts: ['ci/test'], checks: [{ context: 'lint' }] } } } },
+    // Only an admin reads the classic protection: a 404 here is the usual answer.
+    [`${base}/branches/main/protection/required_pull_request_reviews`]: { status: 404, body: { message: 'Not Found' } },
+    [`${base}/rules/branches/main`]: { body: [{ type: 'pull_request', parameters: { required_approving_review_count: 2 } }, { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'ci/test' }, { context: 'e2e' }] } }] },
+  };
+  const gh = scripted([(url) => answers[url] ?? { status: 404, body: {} }]);
+  assert.deepEqual(await gh.forge.of(github).mergeRules('main'), { requiredApprovals: 2, requiredChecks: ['ci/test', 'lint', 'e2e'], checksRequired: true, canMerge: null, blockOnChangesRequested: true, enforced: true });
+  const nothing = scripted([{ status: 404, body: {} }]);
+  assert.equal(await nothing.forge.of(github).mergeRules('main'), null);
+  // A ruleset that wants branches up to date says so to anyone who reads the repository.
+  answers[`${base}/rules/branches/main`].body[1].parameters.strict_required_status_checks_policy = true;
+  assert.equal((await scripted([(url) => answers[url] ?? { status: 404, body: {} }]).forge.of(github).mergeRules('main')).requireUpToDate, true);
+
+  const restrictions = { values: [
+    { kind: 'require_approvals_to_merge', branch_match_kind: 'glob', pattern: 'release/*', value: 2 },
+    { kind: 'require_passing_builds_to_merge', branch_match_kind: 'glob', pattern: 'release/*', value: 1 },
+    { kind: 'require_approvals_to_merge', branch_match_kind: 'glob', pattern: 'main', value: 5 },
+    { kind: 'require_approvals_to_merge', branch_match_kind: 'branching_model', branch_type: 'production', value: 9 },
+  ] };
+  const bb = scripted([{ body: restrictions }]);
+  assert.deepEqual(await bb.forge.of(bitbucket).mergeRules('release/2.0'), { requiredApprovals: 2, requiredChecks: [], checksRequired: true, canMerge: null, blockOnChangesRequested: null, enforced: false }, 'without enforced merge checks Bitbucket only warns');
+  const enforced = scripted([{ body: { values: [...restrictions.values, { kind: 'enforce_merge_checks', branch_match_kind: 'glob', pattern: '*' }] } }]);
+  assert.equal((await enforced.forge.of(bitbucket).mergeRules('release/2.0')).enforced, true);
+  // Reading restrictions takes admin rights: refused is "not known".
+  const refusedRead = scripted([{ status: 403, body: { error: { message: 'Forbidden' } } }]);
+  assert.equal(await refusedRead.forge.of(bitbucket).mergeRules('main'), null);
+});
+
+test('GitHub checks: a token that may not read check runs still reports a red status, but never green from half of it', async () => {
+  const half = (statuses) => scripted([
+    (url) => (url.includes('/check-runs') ? { status: 403, body: { message: 'Resource not accessible by personal access token' } } : { body: { state: 'x', statuses } }),
+  ]);
+  const red = await half([{ context: 'ci', state: 'failure', target_url: 'u' }]).forge.of(github).checks('abc');
+  assert.equal(red.state, 'FAILED');
+  assert.deepEqual(red.failed.map((one) => one.name), ['ci']);
+  await assert.rejects(half([{ context: 'ci', state: 'success' }]).forge.of(github).checks('abc'), 'green statuses with unreadable runs are not "passed"');
+  await assert.rejects(half([]).forge.of(github).checks('abc'));
+});
+
+test('GitHub\'s own "does it merge": dirty is conflicts, mergeable is clean, still computing says nothing', () => {
+  const { Forge } = require('../electron/review-forge');
+  const gh = new Forge({ fetch: async () => { throw new Error('no network'); } }).of({ id: 'g', name: 'app', provider: 'GITHUB', owner: 'o', slug: 'app', token: 't' });
+  const raw = (extra) => ({ number: 1, title: 't', user: { login: 'a' }, state: 'open', head: { ref: 'f', sha: 'abc', repo: { full_name: 'o/app' } }, base: { ref: 'main', repo: { full_name: 'o/app' } }, ...extra });
+  assert.strictEqual(gh.toPr(raw({ mergeable: false, mergeable_state: 'dirty' })).forgeMergeable, 'conflicts');
+  assert.strictEqual(gh.toPr(raw({ mergeable: true, mergeable_state: 'blocked' })).forgeMergeable, 'clean', 'blocked by protection is not a conflict');
+  assert.strictEqual(gh.toPr(raw({ mergeable: null, mergeable_state: 'unknown' })).forgeMergeable, null);
+  assert.strictEqual(gh.toPr(raw({})).forgeMergeable, null, 'a list says nothing');
+});
+
+test('a build log handed out by redirect is fetched from the other host without the token — also where fetch throws on a manual redirect', async () => {
+  // Node's way: the 3xx comes back, with its Location.
+  const node = scripted([
+    { status: 302, headers: { location: 'https://results.blob.example.net/log.txt?sig=abc' }, body: '' },
+    { body: 'Run npm test\nFAIL' },
+  ]);
+  assert.equal(await node.forge.of(github).checkLog({ jobId: '91' }), 'Run npm test\nFAIL');
+  assert.equal(node.calls[0].headers.Authorization, 'Bearer pat');
+  assert.equal(node.calls[1].url, 'https://results.blob.example.net/log.txt?sig=abc');
+  assert.equal(node.calls[1].headers.Authorization, undefined, 'the token stays with GitHub');
+  // A redirect on the same host keeps it.
+  const same = scripted([
+    { status: 307, headers: { location: '/2.0/elsewhere/log' }, body: '' },
+    { body: 'step log' },
+  ]);
+  assert.equal(await same.forge.download('https://api.bitbucket.org/2.0/x/log', { headers: { Authorization: 'Bearer tok' } }), 'step log');
+  assert.equal(same.calls[1].url, 'https://api.bitbucket.org/2.0/elsewhere/log');
+  assert.equal(same.calls[1].headers.Authorization, 'Bearer tok');
+  // Electron's way: 'manual' throws; where it goes is asked of redirectOf, then fetched bare.
+  const calls = [];
+  const electronish = new Forge({
+    fetch: async (url, init) => {
+      calls.push({ url, headers: init?.headers ?? {} });
+      if (init?.redirect === 'manual') throw new TypeError('Redirect was cancelled');
+      return { status: 200, text: async () => 'the log', headers: { get: () => null } };
+    },
+    redirectOf: async (url, headers) => (url.endsWith('/logs') && headers.Authorization ? 'https://pipelines.example.net/log?sig=1' : null),
+  });
+  assert.equal(await electronish.of(github).checkLog({ jobId: '9' }), 'the log');
+  assert.deepEqual(calls.map((one) => [one.url, one.headers.Authorization ?? null]), [
+    ['https://api.github.com/repos/me/lib/actions/jobs/9/logs', 'Bearer pat'],
+    ['https://pipelines.example.net/log?sig=1', null],
+  ]);
+  // Without a way to learn where, no log — never a follow with the token.
+  const blind = new Forge({ fetch: async (url, init) => { if (init?.redirect === 'manual') throw new TypeError('Redirect was cancelled'); throw new Error('followed'); } });
+  assert.equal(await blind.of(github).checkLog({ jobId: '9' }), null);
+  // Bitbucket's step log goes the same way.
+  const bb = scripted([(url) => {
+    if (url.endsWith('/pipelines/42')) return { body: { uuid: '{p-1}' } };
+    if (url.includes('/steps/?')) return { body: { values: [{ uuid: '{s-2}', name: 'Test', state: { result: { name: 'FAILED' } } }] } };
+    if (url.includes('/steps/%7Bs-2%7D/log')) return { status: 307, headers: { location: 'https://bbuseastlogs.s3.amazonaws.com/x?sig=2' }, body: '' };
+    if (url.startsWith('https://bbuseastlogs')) return { body: 'FAIL add.test.js' };
+    return { status: 404, body: {} };
+  }]);
+  assert.equal(await bb.forge.of(bitbucket).checkLog({ url: 'https://bitbucket.org/team/app/pipelines/results/42' }), 'FAIL add.test.js');
+  assert.equal(bb.calls.at(-1).headers.Authorization, undefined);
+});
+
+test('GitHub updates a branch by merging the target in, onto the head read; its refusals say what next', async () => {
+  const { updateRefusal } = require('../electron/review-forge');
+  const gh = scripted([{ status: 202, body: { message: 'Updating pull request branch.' } }]);
+  assert.deepEqual(await gh.forge.of(github).updateBranch(5, { headSha: 'abc' }), { style: 'merge', pending: true });
+  assert.deepEqual([gh.calls[0].method, gh.calls[0].url, gh.calls[0].body], ['PUT', 'https://api.github.com/repos/me/lib/pulls/5/update-branch', { expected_head_sha: 'abc' }]);
+  await assert.rejects(gh.forge.of(github).updateBranch(5, { headSha: 'abc', style: 'rebase' }), (error) => error.reason === 'strategy');
+  assert.equal(gh.calls.length, 1, 'a rebase is not done as something else');
+  const conflict = scripted([{ status: 422, body: { message: 'merge conflict between base and head' } }]);
+  await assert.rejects(conflict.forge.of(github).updateBranch(5, { headSha: 'abc' }), (error) => error.reason === 'conflicts' && /GitHub said: "merge conflict/.test(error.message));
+  assert.equal(conflict.calls.length, 1, 'not retried');
+  const cases = [
+    [422, "expected head sha didn't match current head ref.", 'head-moved'],
+    [422, 'There are no new commits on the base branch.', 'up-to-date'],
+    [403, 'Resource not accessible by integration', 'rights'],
+    [404, 'Not Found', 'gone'],
+    [409, 'merge conflict', 'conflicts'],
+    [500, 'boom', 'unknown'],
+  ];
+  for (const [status, message, reason] of cases) assert.equal(updateRefusal('GITHUB', { status, body: JSON.stringify({ message }) }).reason, reason, message);
+  assert.equal(updateRefusal('FORGEJO', { status: 0, message: 'socket hang up' }).reason, 'network');
 });

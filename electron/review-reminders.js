@@ -99,7 +99,7 @@ function dueFor({ row, threads = [], rules, skipMine = true, me = null }) {
         rule: unanswered,
         to: pr.author,
         days: longest,
-        key: `code-review:${row.repoId}:${pr.id}:unanswered`,
+        key: `code-review:${row.repoId}:${prTag({ provider: row.provider }, pr.id)}:unanswered`,
         title: `${row.repoName} #${pr.id} is waiting on you`,
         body: waiting.length === 1
           ? `A comment has had no answer for ${longest} days.`
@@ -119,7 +119,7 @@ function dueFor({ row, threads = [], rules, skipMine = true, me = null }) {
         rule: stalled,
         to: pr.author,
         days: since,
-        key: `code-review:${row.repoId}:${pr.id}:no-commits`,
+        key: `code-review:${row.repoId}:${prTag({ provider: row.provider }, pr.id)}:no-commits`,
         title: `${row.repoName} #${pr.id} is waiting on you`,
         body: `Changes were asked for ${since} days ago and no commit has arrived since.`,
         quote: null,
@@ -133,7 +133,7 @@ function dueFor({ row, threads = [], rules, skipMine = true, me = null }) {
       rule: unreviewed,
       to: null, // yourself: there is nobody else to tell
       days: row.ageDays,
-      key: `code-review:${row.repoId}:${pr.id}:unreviewed`,
+      key: `code-review:${row.repoId}:${prTag({ provider: row.provider }, pr.id)}:unreviewed`,
       title: `${row.repoName} #${pr.id} has not been reviewed`,
       body: `It has been open ${row.ageDays} days by ${pr.author}, and nothing has looked at it.`,
       quote: pr.title,
@@ -144,13 +144,22 @@ function dueFor({ row, threads = [], rules, skipMine = true, me = null }) {
 }
 
 /**
+ * A pull request's part of a message's dedupe key. A repository moved to
+ * Forgejo numbers its pull requests from one again, so its numbers are marked:
+ * a reminder sent about Bitbucket #12 must not silence one about Forgejo #12.
+ */
+function prTag(repo, prId) {
+  return repo?.provider === 'FORGEJO' ? `fj${prId}` : String(prId);
+}
+
+/**
  * The message, as the delivery extension's contract wants it.
  *
  * Nothing in here mentions Teams, a channel or an address: a person as the
  * forge names them, a few lines, and a link. Swap the delivery extension for
  * another and not a word of this changes.
  */
-function asMessage(due, { row, provider, me }) {
+function asMessage(due, { row, provider, me, emailFor = null }) {
   const pr = row.pr;
   /*
    * A person, named the way the forge names them — including you.
@@ -163,8 +172,10 @@ function asMessage(due, { row, provider, me }) {
    */
   const forge = String(provider ?? 'forge').toLowerCase();
   const handle = due.to ? `${forge}:${due.to}` : (me ? `${forge}:${me}` : null);
+  // The address the forge gave for them (Forgejo does), as the guess Teams may use for that person.
+  const email = due.to && emailFor ? emailFor(due.to) : null;
   return {
-    to: handle ? { handle, display: due.to ?? me } : {},
+    to: handle ? { handle, display: due.to ?? me, ...(email ? { email } : {}) } : {},
     title: due.title,
     body: due.body,
     quote: due.quote,
@@ -181,4 +192,4 @@ function asMessage(due, { row, provider, me }) {
   };
 }
 
-module.exports = { RULES, MODES, readRule, readRules, dueFor, asMessage };
+module.exports = { RULES, MODES, readRule, readRules, dueFor, asMessage, prTag };

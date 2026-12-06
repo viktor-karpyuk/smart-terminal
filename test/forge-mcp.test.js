@@ -108,3 +108,64 @@ test('unknown tools, bad arguments and a loop are refused', async () => {
   for (let i = 0; i < 40; i++) last = await mcp.handle({ tool: 'repositories', args: {}, ...SESSION });
   assert.match(last.error, /Too many/);
 });
+
+test('a Forgejo repository is found by its server and path, and a lookalike server is not it', async () => {
+  const repos = [{ id: 3, name: 'erp-be', provider: 'FORGEJO', baseUrl: 'https://git.example.org', owner: 'kubrik', slug: 'kubrik-erp-be', localPath: '/repos/fj', hasToken: true, token: 't' }];
+  const review = fakeReview({ repos });
+  const mcp = new ForgeMcp({ review: () => review, confirm: async () => true, remotes: async (cwd) => (cwd === '/repos/fj' ? ['https://git.example.org/kubrik/kubrik-erp-be.git'] : ['https://git.example.org.evil.test/kubrik/kubrik-erp-be.git']) });
+  assert.equal((await mcp.byRemotes('/repos/fj', repos))?.id, 3);
+  assert.equal(await mcp.byRemotes('/elsewhere', repos), null);
+});
+
+/*
+ * A session asking about a pull request hears whether it can merge the way
+ * the Code Reviewer's board says it — the reason and the step — and only for
+ * the head the reviewer last checked.
+ */
+test('pull_request says whether it can merge, with the reviewer\'s reason and step, for the head it checked', async () => {
+  const review = fakeReview({ repos: REPOS, prs: { feat: [{ id: 9, state: 'OPEN', title: 'Feat', targetBranch: 'main', sourceBranch: 'feat', headSha: 'aaa1111' }] } });
+  let stored = { id: 9, state: 'OPEN', headSha: 'aaa1111' };
+  review.store.pr = (repoId, prId) => (repoId === 1 && prId === 9 ? stored : null);
+  let status = { open: true, blocked: { reason: 'checks-failed', title: 'Build failed', message: 'The build failed on aaa1111: ci/test.', step: 'fix-build', order: 1.5 } };
+  review.mergeStatus = (repoId, prId) => (repoId === 1 && prId === 9 ? status : null);
+  const mcp = new ForgeMcp({ review: () => review, confirm: async () => 'yes', remotes });
+  const ask = async () => (await mcp.handle({ tool: 'pull_request', args: { id: 9 }, ...SESSION })).text;
+  assert.match(await ask(), /## Can it merge\nNo — Build failed: The build failed on aaa1111: ci\/test\.\nThe Code Reviewer can fix the build in its workshop/);
+  status = { open: true, blocked: null };
+  assert.match(await ask(), /Nothing known holds it on the forge/);
+  // Pushed since the reviewer looked: not judged on the old head.
+  stored = { ...stored, headSha: 'bbb2222' };
+  assert.match(await ask(), /Not known for aaa1111: the Code Reviewer last checked bbb2222/);
+  // Not followed by the reviewer: nothing said about merging.
+  review.store.pr = () => null;
+  assert.doesNotMatch(await ask(), /Can it merge/);
+});
+
+test('pull_request: an "open it" step says what to do for its reason, and a merged one says how its target took it', async () => {
+  const prs = { feat: [{ id: 9, state: 'OPEN', title: 'Feat', targetBranch: 'main', sourceBranch: 'feat', headSha: 'aaa1111' }] };
+  const review = fakeReview({ repos: REPOS, prs });
+  let stored = { id: 9, state: 'OPEN', headSha: 'aaa1111', targetBranch: 'main' };
+  review.store.pr = () => stored;
+  review.mergeStatus = () => ({ open: true, targetBranch: 'main', blocked: { reason: 'busy', title: 'Merge refused', message: 'Bitbucket is still merging it.', step: 'open', order: 3 } });
+  const mcp = new ForgeMcp({ review: () => review, confirm: async () => 'yes', remotes });
+  const ask = async () => (await mcp.handle({ tool: 'pull_request', args: { id: 9 }, ...SESSION })).text;
+  assert.match(await ask(), /Bitbucket is still merging it\.\nThe forge was still busy with it: try again in a minute\./);
+  review.mergeStatus = () => ({ open: true, targetBranch: 'main', blocked: { reason: 'approvals', title: 'Approvals missing', message: 'main requires 2.', step: 'open', order: 4 } });
+  assert.match(await ask(), /It needs the approvals its target asks for/);
+
+  prs.feat[0].state = 'MERGED';
+  stored = { ...stored, state: 'MERGED', afterMerge: { state: 'RED', targetBranch: 'main', mergeCommit: 'ccc3333dddd', failed: [{ name: 'ci/test', url: 'https://ci/1' }] } };
+  let text = await ask();
+  assert.match(text, /## After the merge\nmain went red after this merge \(ccc3333\): ci\/test <https:\/\/ci\/1>\. Fix it on a new branch from main, or revert the merge as a new pull request/);
+  assert.match(text, /never by pushing to main directly/);
+  assert.doesNotMatch(text, /Can it merge/);
+  review.mergeStatus = () => ({ open: false, state: 'MERGED', afterMerge: { ...stored.afterMerge, opened: { kind: 'fix', prId: 31, url: 'https://x/31', branch: 'fix-main-build-after-9' } } });
+  assert.match(await ask(), /A fix is open already: #31 <https:\/\/x\/31> \(branch fix-main-build-after-9\) — review that one rather than starting another\./);
+  delete review.mergeStatus;
+  stored = { ...stored, afterMerge: { ...stored.afterMerge, alreadyRed: { sha: 'b' } } };
+  assert.match(await ask(), /was the same way before this merge: it did not break it/);
+  stored = { ...stored, afterMerge: { state: 'GREEN', targetBranch: 'main', mergeCommit: 'ccc3333dddd' } };
+  assert.match(await ask(), /The build of main passed on the merge commit \(ccc3333\)/);
+  stored = { ...stored, afterMerge: { ...stored.afterMerge, state: 'RED', dismissedAt: 't' } };
+  assert.doesNotMatch(await ask(), /After the merge/);
+});
