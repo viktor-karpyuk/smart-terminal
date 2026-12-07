@@ -65,7 +65,8 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         // closed, back with everything that was in it.
         {
           label: 'Reopen Closed Window',
-          accelerator: 'CmdOrCtrl+Shift+T',
+          // Not ⇧⌘T: that is New Shell, and of two items with one key only one answers it.
+          accelerator: 'CmdOrCtrl+Alt+Shift+T',
           click: () => reopenWindow(),
         },
         { type: 'separator' },

@@ -133,7 +133,12 @@ class PtyManager {
       cols,
       rows,
       encoding: 'utf8',
-      handleFlowControl: true,
+      /*
+       * Not `handleFlowControl`: with it node-pty reads every write for
+       * Ctrl+S and Ctrl+Q, pauses on the first and passes neither on. One
+       * Ctrl+S froze a terminal until a Ctrl+Q, and no program ever saw either
+       * key. `pause()` and `resume()`, which the backlog control uses, do not need it.
+       */
     });
 
     const session = {

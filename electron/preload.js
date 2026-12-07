@@ -356,6 +356,8 @@ contextBridge.exposeInMainWorld('api', {
     homedir: () => ipcRenderer.invoke('system:homedir'),
     paths: () => ipcRenderer.invoke('system:paths'),
     openExternal: (url) => ipcRenderer.send('system:open-external', url),
+    /** How many files this window holds edited and unsaved, said whenever it changes: a quit asks about them before it ends anything. */
+    unsaved: (count) => ipcRenderer.send('system:unsaved', count),
     /** Save some text to a file the person picks. The dialog is the consent. */
     saveText: (name, text) => ipcRenderer.invoke('system:save-text', { name, text }),
     // An image on the clipboard, written down so its path can be pasted.

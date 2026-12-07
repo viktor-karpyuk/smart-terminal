@@ -9,11 +9,14 @@ const SNAPSHOT_INTERVAL = 8000;
 
 /**
  * Claude Code stores a conversation as one JSONL file per session, under the
- * account's config dir, in a folder named after the working directory with every
- * slash turned into a dash.
+ * account's config dir, in a folder named after the working directory with
+ * everything that is not a letter or a digit turned into a dash — the slashes,
+ * and also a dot, a space or an underscore: `…/Application Support/…` is kept
+ * under `…-Application-Support-…`. Turning only the slashes missed every such
+ * folder, so its conversation was never recorded, found again or carried over.
  */
 function projectFolder(cwd) {
-  return cwd.replace(/\//g, '-');
+  return String(cwd).replace(/[^a-zA-Z0-9]/g, '-');
 }
 
 function defaultConfigDir() {
@@ -685,7 +688,15 @@ function cwdFromFolderName(folder) {
 
 function cwdFromTranscript(file) {
   try {
-    for (const line of fs.readFileSync(file, 'utf8').split('\n', 40)) {
+    // The first lines only, and so only the head of the file: a long conversation is hundreds of megabytes.
+    const handle = fs.openSync(file, 'r');
+    const head = Buffer.alloc(256 * 1024);
+    let read = 0;
+    try { read = fs.readSync(handle, head, 0, head.length, 0); } finally { fs.closeSync(handle); }
+    const lines = head.toString('utf8', 0, read).split('\n', 40);
+    // The last of them may be cut where the read stopped.
+    if (read === head.length) lines.pop();
+    for (const line of lines) {
       if (!line.trim()) continue;
       const cwd = JSON.parse(line).cwd;
       if (typeof cwd === 'string' && cwd.startsWith('/')) return cwd;

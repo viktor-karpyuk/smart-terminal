@@ -201,6 +201,24 @@ let adoptionSweep = null;
 let isQuitting = false;
 /** Set once the person has confirmed, so the question is asked exactly once. */
 let quitConfirmed = false;
+/** Files edited and not saved, per window, as each window says. */
+const unsavedByWindow = new Map();
+/** Windows whose unsaved edits the person agreed to lose: their refusal to unload is overruled. */
+const discardingWindows = new Set();
+let discardAll = false;
+
+/** "2 files have changes that were not saved" — asked before anything is ended. True to go on and lose them. */
+async function confirmDiscarding(parent, count, scope) {
+  const { response } = await dialog.showMessageBox(parent ?? undefined, {
+    type: 'warning',
+    buttons: [scope === 'window' ? 'Close without saving' : 'Quit without saving', 'Keep working'],
+    defaultId: 1,
+    cancelId: 1,
+    message: `${count} file${count === 1 ? ' has' : 's have'} changes that were not saved.`,
+    detail: 'They are open in Files. What was typed and not saved is lost.',
+  });
+  return response === 0;
+}
 /** Windows allowed to close without asking again. */
 const closingWindows = new Set();
 /** Latest foreground reading per pty, so adoption can keep trying. */
@@ -1103,9 +1121,15 @@ function releaseTreesOf(windowId) {
 function forgetPty(ptyId) {
   // A secret ends with the process it was given to: nothing running can use it afterwards.
   const owner = sessionByPty.get(ptyId);
-  if (owner) sessionSecrets.forget(owner);
-  windowByPty.delete(ptyId);
   sessionByPty.delete(ptyId);
+  /*
+   * Unless the session already has another: a restart kills the old process
+   * and starts the new one back to back, and the old one's exit arrives
+   * after the new one was given its secret. Forgetting it then left the
+   * session unable to prove who it is to any of the app's own tools.
+   */
+  if (owner && ![...sessionByPty.values()].includes(owner)) sessionSecrets.forget(owner);
+  windowByPty.delete(ptyId);
   foregroundByPty.delete(ptyId);
 }
 
@@ -1257,15 +1281,37 @@ function createWindow(windowId = randomUUID(), bounds = null) {
   win.on('close', (event) => {
     if (isQuitting || quitConfirmed || closingWindows.has(windowId)) return;
     const running = runningIn(windowId);
-    if (!running.total) return;
+    const unsaved = discardingWindows.has(windowId) ? 0 : unsavedByWindow.get(windowId) ?? 0;
+    if (!running.total && !unsaved) return;
 
     // preventDefault has to happen before the first await, or the window is gone.
     event.preventDefault();
-    confirmClosing(win, running, 'window').then((confirmed) => {
-      if (!confirmed) return;
+    (async () => {
+      if (unsaved && !(await confirmDiscarding(win, unsaved, 'window'))) return;
+      if (unsaved) discardingWindows.add(windowId);
+      if (running.total && !(await confirmClosing(win, running, 'window'))) return;
       closingWindows.add(windowId);
       setImmediate(() => win.close());
+    })();
+  });
+
+  /*
+   * The page refuses to unload while a file is edited and unsaved, and
+   * Electron asks nobody: the refusal simply stood, so Close did nothing.
+   * When the question was already asked and answered, it is overruled here;
+   * when it was not — a reload — it is asked now.
+   */
+  win.webContents.on('will-prevent-unload', (event) => {
+    if (discardAll || discardingWindows.has(windowId)) { event.preventDefault(); return; }
+    const choice = dialog.showMessageBoxSync(win, {
+      type: 'warning',
+      buttons: ['Leave without saving', 'Stay'],
+      defaultId: 1,
+      cancelId: 1,
+      message: 'Some files have changes that were not saved.',
+      detail: 'What was typed and not saved is lost.',
     });
+    if (choice === 0) event.preventDefault();
   });
 
   win.on('closed', () => {
@@ -1278,6 +1324,8 @@ function createWindow(windowId = randomUUID(), bounds = null) {
      * confirmation and no chance to cancel.
      */
     closingWindows.delete(windowId);
+    discardingWindows.delete(windowId);
+    unsavedByWindow.delete(windowId);
     for (const [streamId, owner] of [...kubeStreamOwners]) {
       if (owner !== windowId) continue;
       kubeStreams.stop(streamId);
@@ -3248,6 +3296,14 @@ function registerIpc() {
   ipcMain.on('system:open-external', (_e, url) => {
     if (/^https?:\/\//.test(url)) shell.openExternal(url);
   });
+  ipcMain.on('system:unsaved', (event, count) => {
+    const windowId = windowIdOf(event);
+    const n = Math.max(0, Math.floor(Number(count)) || 0);
+    if (n) unsavedByWindow.set(windowId, n);
+    else unsavedByWindow.delete(windowId);
+    // Saved, or discarded in the panel itself: an old agreement to lose edits is not one about new ones.
+    if (!n) discardingWindows.delete(windowId);
+  });
 }
 
 app.setAboutPanelOptions({
@@ -3324,7 +3380,16 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   if (crashed.length) console.log(`[db] closed ${crashed.length} session(s) left open by a previous run`);
   // Those rows were open a second ago, so they are tabs being carried across a
   // restart, not history — and history is the only thing the prune is for.
-  db.prune({ keep: crashed });
+  // And whatever a window still has as a tab: after a clean quit every row is ended, and a tab left paused for months
+  // — or a shell older than the thousand newest — was history to the prune, and was erased from under its tab.
+  const tabbed = [];
+  try {
+    for (const one of db.openWindows()) {
+      const stored = db.loadWorkspace(one.id);
+      if (stored) tabbed.push(...tabsInLayout(stored.layout), ...minimizedIds(stored.minimized ?? []), ...sectionIds(stored.sections ?? []));
+    }
+  } catch { /* a layout that cannot be read keeps nothing extra */ }
+  db.prune({ keep: [...crashed, ...tabbed] });
   teamsService = createTeamsService();
   // What the hours held back is looked at again on a clock of its own: the
   // delivery extension promises the morning, and something has to bring it.
@@ -4338,6 +4403,17 @@ app.on('will-quit', () => {
  */
 
 app.on('before-quit', (event) => {
+  // Before anything is ended: once the sessions are closed and the database with them, a window that then refuses to go is a window over nothing.
+  const unsaved = discardAll ? 0 : [...unsavedByWindow.values()].reduce((sum, count) => sum + count, 0);
+  if (unsaved) {
+    event.preventDefault();
+    confirmDiscarding(BrowserWindow.getFocusedWindow(), unsaved, 'app').then((confirmed) => {
+      if (!confirmed) { updates?.quitCancelled(); return; }
+      discardAll = true;
+      setImmediate(() => app.quit());
+    });
+    return;
+  }
   if (!quitConfirmed) {
     const running = runningIn();
     // A Spring Boot application is running work too: quitting stops it.
@@ -4350,6 +4426,8 @@ app.on('before-quit', (event) => {
           // install is not happening. The script waiting outside works that out
           // for itself and leaves; the panel has to be told.
           updates?.quitCancelled();
+          // The edits were agreed to be lost for a quit that is not happening.
+          discardAll = false;
           return;
         }
         quitConfirmed = true;

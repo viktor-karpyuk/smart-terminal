@@ -1438,6 +1438,21 @@ export const useStore = create<State>((set, get) => ({
       event.preventDefault();
       event.returnValue = '';
     });
+    /*
+     * And the main process is told how many, as it changes. Electron shows no
+     * dialog for a refused unload: a quit went through ending every session
+     * and closing the database, and only then met the refusal — a window left
+     * standing over an app that was already gone. Knowing the count, the quit
+     * asks first.
+     */
+    let saidUnsaved = 0;
+    useStore.subscribe((state) => {
+      let count = 0;
+      for (const buffer of Object.values(state.buffers)) if (buffer.text !== buffer.savedText) count += 1;
+      if (count === saidUnsaved) return;
+      saidUnsaved = count;
+      window.api.system.unsaved(count);
+    });
 
     window.api.history.setRecordDefault(settings.recordConversations);
     get().refreshAllAuth();
@@ -1626,6 +1641,15 @@ export const useStore = create<State>((set, get) => ({
       cwd: session.cwd || session.startCwd,
       customTitle: session.customTitle,
       startCwd: session.startCwd,
+      // What the tab was given stays the tab's: a restart rebuilt the record from nothing, and the group, the colour,
+      // the text size and autopilot went with it — then were saved that way.
+      groupId: session.groupId,
+      color: session.color,
+      fontSize: session.fontSize,
+      autopilot: session.autopilot,
+      lastCommand: session.lastCommand,
+      resumeCommand: session.resumeCommand,
+      record: session.recording,
       // Pick the conversation back up instead of throwing it away — unless the
       // whole point of this restart was to leave it behind.
       ...(!fresh && session.claudeSessionId && session.kind === 'claude'
@@ -3236,6 +3260,8 @@ export const useStore = create<State>((set, get) => ({
       title: session.customTitle ?? undefined,
       resumeSessionId: moved.claudeSessionId,
       handoffFrom: { profileId: session.profileId, at: Date.now() },
+      // The same work under another account is still in the group it was in.
+      groupId: session.groupId ?? undefined,
     });
 
     if (newId) {
