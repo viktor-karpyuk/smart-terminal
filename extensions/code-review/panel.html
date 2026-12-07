@@ -1986,7 +1986,7 @@
       html += drawFixBoard(d.fixBoard || [], f);
       return html + '</div>';
     }
-    if (!rows.length) html += '<div class="empty">No pull requests match.' + (f.flags.length || f.mine || f.authors.length || f.text ? ' <button class="link" data-act="dash-clear">Clear the filters</button>' : '') + '</div>';
+    if (!rows.length) html += '<div class="empty">' + (f.flags.length || f.mine || f.authors.length || f.text ? 'No pull requests match.' : 'No open pull requests.') + (f.flags.length || f.mine || f.authors.length || f.text ? ' <button class="link" data-act="dash-clear">Clear the filters</button>' : '') + '</div>';
     groups.forEach(function (g) {
       if (!g[2].length) return;
       html += fold('dash-' + g[0], '<strong>' + g[1] + '</strong><span class="count">' + g[2].length + '</span>', '', drawPrTable(g[2], true), g[0] !== 'others' || groups[0][2].length === 0);
@@ -2453,8 +2453,9 @@
     return html + '</table>';
   }
 
-  function drawPrTable(rows, withRepo) {
-    if (!rows.length) return '<div class="empty">No pull requests match.</div>';
+  function drawPrTable(rows, withRepo, nothing) {
+    // "None match" is said only when something was asked for: a repository with nothing open is not a filter hiding rows.
+    if (!rows.length) return '<div class="empty">' + esc(nothing || 'No pull requests match.') + '</div>';
     /*
      * One repository's pull requests together, under its name.
      *
@@ -2764,7 +2765,7 @@
     }).join('') + '</select></div>';
     if (list.readError) html += '<div class="banner bad" title="' + esc(list.readError.detail) + '"><strong>The last read failed ' + esc(when(list.readError.at)) + '.</strong> ' + esc(list.readError.message) + '</div>';
     if (!list.fetchedAt && !rows.length) html += '<div class="empty">This repository has not been read yet. <button class="btn primary" data-act="prs-refresh">Read pull requests</button></div>';
-    else html += pickedBar() + drawPrTable(rows, false);
+    else html += pickedBar() + drawPrTable(rows, false, list.rows.length ? '' : 'No open pull requests' + (list.fetchedAt ? ', as read ' + when(list.fetchedAt) + '.' : '.'));
     return html + '</div>';
   }
 

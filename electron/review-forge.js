@@ -262,6 +262,10 @@ function shapeMergeRules({ requiredApprovals = 0, requiredChecks = [], checksReq
   return shaped;
 }
 
+/** How many times a server that does not answer at all is tried, and for how long it is then taken to be down. */
+const UNREACHED_TRIES = 3;
+const DOWN_MS = 45_000;
+
 class Forge {
   /**
    * @param {object} deps
@@ -282,6 +286,9 @@ class Forge {
     this.reviewComments = new Map();
     this.branchLists = new Map();
     this.ownDomains = new Map();
+    /** Servers that did not answer a moment ago, by host: `{ until, said }`. */
+    this.down = new Map();
+    this.now = () => Date.now();
   }
 
   /**
@@ -291,6 +298,21 @@ class Forge {
   async send(url, { method = 'GET', headers = {}, body, idempotent = method === 'GET', attempts = 10, context = '', conditional = false, backoff, retry401 = true, redirect } = {}) {
     let lastStatus = 0;
     let lastBody = '';
+    /*
+     * A server that is not there is not asked ten times per request, and then
+     * again for the next repository on it. Thirty repositories on one server
+     * that was down meant hours for one round of the watch, with everything
+     * on other servers waiting behind it. Three tries, and for a short while
+     * after them every read of that server fails at once with what it said.
+     */
+    let host = '';
+    try { host = new URL(url).host; } catch { /* not an address: the fetch will say so */ }
+    const known = this.down.get(host);
+    if (known && idempotent) {
+      if (known.until > this.now()) throw new ForgeError(`${context ? `[${context}] ` : ''}${known.said}`, 0, '');
+      this.down.delete(host);
+    }
+    let unreached = 0;
     for (let attempt = 0; attempt < attempts; attempt++) {
       let response;
       try {
@@ -305,10 +327,16 @@ class Forge {
         // The network itself failed. Safe to retry only when nothing could have happened on the other side.
         lastStatus = 0;
         lastBody = String(error?.message ?? error);
+        unreached += 1;
         if (!idempotent || attempt === attempts - 1) break;
+        if (unreached >= UNREACHED_TRIES) {
+          if (host) this.down.set(host, { until: this.now() + DOWN_MS, said: lastBody });
+          break;
+        }
         await this.sleep(retryDelay(attempt, this.random));
         continue;
       }
+      if (host) this.down.delete(host);
       const text = await response.text();
       if ((response.status >= 200 && response.status < 300) || (conditional && response.status === 304)) {
         return { status: response.status, body: text, headers: response.headers };

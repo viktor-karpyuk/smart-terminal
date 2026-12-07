@@ -374,7 +374,14 @@ function cleanBaseUrl(value) {
     throw new Error(`Not an address: ${text.slice(0, 80)}`);
   }
   if (parsed.protocol !== 'https:') throw new Error('The forge has to be reached over https.');
-  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  /*
+   * The server, not a repository on it. A clone address pasted here —
+   * `…/team/app.git` — was kept whole, the API was then looked for under the
+   * repository, and what came back was "not found: the token cannot see it".
+   */
+  let at = parsed.pathname.replace(/\/+$/, '');
+  if (/\.git$/i.test(at)) at = at.replace(/\/[^/]+\/[^/]+\.git$/i, '');
+  return `${parsed.origin}${at}`;
 }
 
 const reviewRow = (row) =>

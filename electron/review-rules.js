@@ -1854,7 +1854,10 @@ function readableError(message) {
   if (status === '403') return /rate limit/i.test(text) ? 'Rate limited by the provider. Try again in a few minutes.' : 'The token is not allowed to do that.';
   if (status === '429') return 'Rate limited by the provider. Try again in a few minutes.';
   if (status && status.startsWith('5')) return `The provider failed (HTTP ${status}). Usually temporary.`;
-  if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|fetch failed|network|timeout/i.test(text)) return 'Could not reach the provider. Check the connection.';
+  // The app's own fetch says these the way Chromium does: `net::ERR_CONNECTION_REFUSED`.
+  if (/ERR_CERT_|certificate/i.test(text)) return 'The server\'s certificate was not accepted. On a server of your own, check that its certificate is valid and trusted by this computer.';
+  if (/ERR_NAME_NOT_RESOLVED|ENOTFOUND/i.test(text)) return 'The server\'s name could not be found. Check the address, and the VPN if it is behind one.';
+  if (/ECONNREFUSED|ETIMEDOUT|fetch failed|network|timeout|net::ERR_/i.test(text)) return 'Could not reach the provider. Check the connection, and the VPN if the server is behind one.';
   return text.replace(/^\[[^\]]*\]\s*/, '').split('\n')[0].slice(0, 200) || 'It failed without saying why.';
 }
 

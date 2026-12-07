@@ -1949,7 +1949,8 @@ class ReviewService {
     const found = { provider: 'FORGEJO', baseUrl, owner: parsed.owner, slug: parsed.slug };
     const kept = this.forgejoHosts.get(baseUrl);
     // A server that answered is remembered; one that did not (no VPN, asleep) is asked again in ten minutes.
-    if (kept && (kept.answered || Date.now() - kept.at < 10 * 60 * 1000)) return kept.yes ? found : null;
+    // …in half a minute, not ten: "Read remote" pressed again after turning the VPN on gave the same wrong answer.
+    if (kept && (kept.answered || Date.now() - kept.at < 30 * 1000)) return kept.yes ? found : null;
     let yes = false;
     let answered = false;
     try {
@@ -2186,7 +2187,8 @@ class ReviewService {
         if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
         const full = path.join(dir, entry.name);
         if (entry.isFile() && entry.name === 'CLAUDE.md') found.push(full);
-        else if (entry.isDirectory() && depth < 2) walk(full, depth + 1);
+        // Another repository cloned inside this one has guidelines of its own, and they are not this one's.
+        else if (entry.isDirectory() && depth < 2 && !fs.existsSync(path.join(full, '.git'))) walk(full, depth + 1);
       }
     };
     walk(repo.localPath, 0);
@@ -2299,6 +2301,9 @@ class ReviewService {
       task: (args) => s.taskFor(str(args.repoId, 'A repository'), num(args.prId), { fresh: Boolean(args.fresh) }),
       moveToForgejo: (args) => s.moveToForgejo({ repoIds: Array.isArray(args.repoIds) ? args.repoIds.map(String) : [], token: String(args.token ?? '') }),
       deleteRepo: (args) => {
+        // Not from under a review or a fix: it would finish, paid for, into rows that are gone.
+        const working = s.busyWith(str(args.repoId, 'A repository'));
+        if (working) throw new Error(`${working} is running on it. Wait for it to finish, then remove it.`);
         s.store.deleteRepo(str(args.repoId, 'A repository'));
         forgetForgeRemote(String(args.repoId));
         s.emitRaw({ type: 'repos' });

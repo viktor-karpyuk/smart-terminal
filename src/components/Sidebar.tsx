@@ -716,7 +716,9 @@ function ReviewerList({ inline = false }: { inline?: boolean }) {
       );
     };
     read();
-    const stop = window.api.review.onEvent(() => {
+    const stop = window.api.review.onEvent((event) => {
+      // Not for each line a running review prints: the summary is the same, and reading it costs a pass over every repository.
+      if ((event as { type?: string } | null)?.type === 'activity') return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(read, 500);
     });
