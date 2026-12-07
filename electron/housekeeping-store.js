@@ -73,8 +73,10 @@ const MIGRATIONS = [
 ];
 
 class HousekeepingStore {
-  constructor(db) {
+  /** `now` is the clock what is old is measured against: the app's own, or a test's. */
+  constructor(db, { now = () => Date.now() } = {}) {
     this.db = db;
+    this.now = now;
     this.#migrate();
   }
 
@@ -153,7 +155,7 @@ class HousekeepingStore {
 
   /** Keep the log from growing without bound: two years, so a year's balance has a year to compare with. */
   trimLog({ keepDays = 730 } = {}) {
-    return this.db.prepare('DELETE FROM hk_log WHERE at < ?').run(Date.now() - keepDays * 86_400_000).changes;
+    return this.db.prepare('DELETE FROM hk_log WHERE at < ?').run(this.now() - keepDays * 86_400_000).changes;
   }
 
   /** What was given back since a time: bytes and actions, by action. */
@@ -218,7 +220,7 @@ class HousekeepingStore {
 
   /** Finished jobs older than a month go; the log keeps what they gave back. */
   trimJobs({ keepDays = 30 } = {}) {
-    return this.db.prepare("DELETE FROM hk_job WHERE status IN ('done','cancelled','failed') AND updated_at < ?").run(Date.now() - keepDays * 86_400_000).changes;
+    return this.db.prepare("DELETE FROM hk_job WHERE status IN ('done','cancelled','failed') AND updated_at < ?").run(this.now() - keepDays * 86_400_000).changes;
   }
 
   // --- readings ---------------------------------------------------------------
@@ -247,7 +249,7 @@ class HousekeepingStore {
 
   /** A month of readings is enough for a trend; a minute's worth a day for a year is not worth keeping. */
   trimReadings({ keepDays = 30 } = {}) {
-    return this.db.prepare('DELETE FROM hk_reading WHERE at < ?').run(Date.now() - keepDays * 86_400_000).changes;
+    return this.db.prepare('DELETE FROM hk_reading WHERE at < ?').run(this.now() - keepDays * 86_400_000).changes;
   }
 
   // --- daily roll-up ------------------------------------------------------------
@@ -271,7 +273,7 @@ class HousekeepingStore {
   }
 
   trimDaily({ keepDays = 800 } = {}) {
-    return this.db.prepare('DELETE FROM hk_daily WHERE day < ?').run(Math.floor(Date.now() / 86_400_000) - keepDays).changes;
+    return this.db.prepare('DELETE FROM hk_daily WHERE day < ?').run(Math.floor(this.now() / 86_400_000) - keepDays).changes;
   }
 
   // --- settings ---------------------------------------------------------------

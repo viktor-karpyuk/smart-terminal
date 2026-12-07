@@ -31,7 +31,8 @@ function world({ free = 500 * GB, total = 2000 * GB, mem = 8 * GB, load = [1, 1,
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-hkm-'));
   made.push(dir);
   const db = new sqlite.DatabaseSync(path.join(dir, 'test.db'));
-  const store = new HousekeepingStore(db);
+  // The same clock as the monitor's: on the computer's own, "a month old" came true for today's reading a month after this was written.
+  const store = new HousekeepingStore(db, { now: () => clock });
   const sys = { statfs: () => ({ free, total }), freemem: () => mem, totalmem: () => 16 * GB, loadavg: () => load, cpus: () => cores, rss: () => 1 * GB, swap: () => ({ total: 4 * GB, used: 1 * GB }) };
   const notes = [];
   const events = [];
