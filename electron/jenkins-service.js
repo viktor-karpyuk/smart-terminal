@@ -2645,6 +2645,7 @@ class JenkinsService {
     const keeper = await this.#startKeeping(id, stream, entry).catch(() => null);
     const started = this.now();
     let idle = 0;
+    let misses = 0;
     let finished = false;
     const alive = () => !entry.stopped && !this.closed && this.#age(started) < STREAM_MAX_MS;
     try {
@@ -2656,7 +2657,21 @@ class JenkinsService {
         let chunk;
         try {
           chunk = await stream.read();
+          misses = 0;
         } catch (error) {
+          /*
+           * One read that failed is not the end of a forty-minute build: a
+           * timeout, or a 502 while Jenkins restarts, ended the follow for
+           * good. What is not an answer at all, or is the server's own
+           * trouble, is asked again a few times, further apart; a refusal
+           * (not found, not allowed) is final at once.
+           */
+          const status = Number(error?.status) || 0;
+          misses += 1;
+          if ((status === 0 || status >= 500) && misses <= 4 && alive()) {
+            await this.sleep(Math.min(15_000, 1500 * 2 ** (misses - 1)));
+            continue;
+          }
           this.emit({ type: 'log', id, text: '', next: stream.offset, more: false, error: this.#words(error) });
           return;
         }

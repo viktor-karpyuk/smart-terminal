@@ -1108,7 +1108,7 @@
       loadBuildExtras(build, Boolean(first), wasRunning);
       if (wasRunning && !build.running) say(page.path + ' #' + page.number + ' ' + word(build.status));
     }, function (error) {
-      if (state.page.type !== 'build') return;
+      if (state.page.type !== 'build' || state.page.number !== page.number || state.page.path !== page.path) return;
       state.buildError = error.message;
       drawMain();
     });
@@ -1881,6 +1881,8 @@
     }
     if (payload.expired) {
       log.ended = true;
+      // Not for good: when the panel is shown again and the build is still going, it is followed again.
+      log.expired = true;
       log.box.appendChild(h('div', { class: 'gap', text: 'Stopped following: the console was not asked for in time. Open the build again to continue.' }));
       drawLogBar();
       return;
@@ -2197,6 +2199,8 @@
   function forgetServer() {
     state.epoch += 1;
     state.nodes = {}; state.views = null; state.home = null; state.queue = null; state.runInfo = {};
+    // The folders open in the tree were this server's: the other one was asked for each of them, and answered that it has none.
+    state.open = {};
     state.job = null; state.build = null; state.stopped = {};
     state.search = { q: '', rows: null, busy: false, cursor: 0 };
     if (els.q) els.q.value = '';
@@ -5735,6 +5739,8 @@
     data.params.forEach(function (p) { if (p.reactive) p.updating = true; });
     if (state.formRefresh) state.formRefresh();
     plan.reactiveTimer = setTimeout(function () {
+      // The page was left while this waited.
+      if (state.plan !== plan || !state.form) return;
       var values = {};
       data.params.forEach(function (p) {
         if (p.secret || p.type === 'display') return;
@@ -5940,7 +5946,7 @@
       groups.options.length ? h('div', { class: 'form runform optform' }, groups.options.map(function (p) { return planField(p, job, refresh); })) : null,
       h('details', { class: 'sendbox' }, h('summary', { text: 'What will be sent' }), preview),
       h('div', { class: 'row actionbar' }, run,
-        h('button', { class: 'btn', type: 'button', text: 'Run at…', title: 'Start it later, at a time you choose', onclick: function () { openSchedule(job.path, formValues(job, params)); } }),
+        h('button', { class: 'btn', type: 'button', text: 'Run at…', title: 'Start it later, at a time you choose', onclick: function () { openSchedule(job.path, formValues(job, params), params || job.parameters); } }),
         h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: function () { form.open = false; drawMain(); } }),
         changed,
         h('span', { class: 'spacer' }),
@@ -6099,13 +6105,17 @@
 
   /* -- a time to run at -- */
 
-  function openSchedule(path, params) {
+  function openSchedule(path, params, defs) {
     var now = Date.now();
     var chosen = { at: now + 30 * 60000, label: 'In 30 minutes' };
     var input = h('input', { type: 'datetime-local', 'aria-label': 'Date and time to run', value: toLocalTime(chosen.at), 'data-first': '1' });
     var note = h('input', { type: 'text', maxlength: '120', placeholder: 'A note, if you like', 'aria-label': 'Note' });
     var out = h('div', { role: 'alert' });
-    var secrets = Object.keys(params || {}).filter(function (k) { return /pass|secret|token|key/i.test(k); });
+    // What the job itself says is a secret, when that is known: by name alone, BYPASS_TESTS and JIRA_KEY were dropped
+    // and the run fired with their defaults.
+    var secrets = defs
+      ? defs.filter(function (p) { return p.secret; }).map(function (p) { return p.name; })
+      : Object.keys(params || {}).filter(function (k) { return /pass|secret|token|key/i.test(k); });
     var clean = {};
     Object.keys(params || {}).forEach(function (k) { if (secrets.indexOf(k) < 0) clean[k] = params[k]; });
     var summary = h('div', { class: 'dim', role: 'status' });
@@ -7177,7 +7187,9 @@
     if (!waiting) { bx.input = null; drawInputCard(); return; }
     tryApi('pendingInput', { path: build.path, number: build.number }).then(function (data) {
       if (state.bx !== bx) return;
-      bx.input = data && data.input ? data.input : null;
+      // No answer is not "no input": one poll that timed out took the form away, with what was being typed into it.
+      if (!data) return;
+      bx.input = data.input ? data.input : null;
       drawInputCard();
       drawBuildHead();
     });
@@ -7585,6 +7597,8 @@
   host.on('showing', function (payload) {
     state.showing = !payload || payload.showing !== false;
     if (state.showing && state.started && state.server) refreshSoon();
+    // A console that stopped being followed because nobody was looking is followed again now that somebody is.
+    if (state.showing && state.log && state.log.expired && state.page.type === 'build' && state.build && state.build.running) startLog(state.build);
   });
   /*
    * Nothing is asked of Jenkins until the app has said where this panel was:
@@ -7624,9 +7638,9 @@
       return;
     }
     if (server && server !== state.server && state.servers.some(function (one) { return one.id === server; })) {
+      // It loads the page it is given: going to it again read everything twice and opened two consoles.
       switchServer(server, page);
       if (page.type === 'setup') openSetup(null);
-      else go(page);
       return;
     }
     if (page.type === 'setup') { openSetup(null); return; }
