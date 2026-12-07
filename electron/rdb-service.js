@@ -286,9 +286,11 @@ class RdbService {
 
   /** One thing at a time on a connection: a page read inside a transaction must not have a stranger's statement in the middle of it. */
   #locked(entry, work) {
+    // Counted from the moment it is asked, not from when it starts: what waits its turn is in use too.
+    entry.busy = (entry.busy ?? 0) + 1;
     const run = entry.tail.then(() => work(entry.session));
     entry.tail = run.then(() => {}, () => {});
-    return run.finally(() => { entry.used = Date.now(); });
+    return run.finally(() => { entry.busy -= 1; entry.used = Date.now(); });
   }
 
   async #browse(id, database, work) {
@@ -361,7 +363,7 @@ class RdbService {
   async #makeRoom() {
     if (this.sessions.size < MAX_SESSIONS) return;
     const idle = [...this.sessions.values()]
-      .filter((entry) => entry.session && entry.session.txn === 'idle')
+      .filter((entry) => entry.session && !entry.busy && entry.session.txn === 'idle')
       .sort((a, b) => a.used - b.used)[0];
     if (!idle) throw new Error(`There are already ${MAX_SESSIONS} connections open. Close a query tab.`);
     this.sessions.delete(idle.key);
@@ -373,7 +375,12 @@ class RdbService {
     for (const entry of this.sessions.values()) {
       if (!entry.session) continue;
       const limit = entry.session.txn === 'idle' ? IDLE_MS : IDLE_IN_TRANSACTION_MS;
-      if (entry.session.closed || now - entry.used > limit) {
+      /*
+       * A statement that is still running is not an idle connection: `used`
+       * is written when one starts and when it ends, and a CREATE INDEX that
+       * takes eleven minutes was closed from under itself at ten.
+       */
+      if (entry.session.closed || (!entry.busy && now - entry.used > limit)) {
         this.sessions.delete(entry.key);
         entry.session.close().catch(() => {});
       }
@@ -628,7 +635,7 @@ class RdbService {
       query: (args) => this.#query(args),
 
       cancel: async (args) => {
-        const entry = this.sessions.get(this.#key(args.id, args.database, `q:${String(args.tab ?? '')}`));
+        const entry = this.sessions.get(this.#key(args.id, args.database, `q:${String(args.tab ?? 'default')}`));
         if (!entry?.session) return { ok: true, cancelled: false };
         // Not through the lock: the lock is held by the very statement being cancelled.
         return { ok: true, cancelled: await entry.session.cancel() };

@@ -86,7 +86,10 @@ function scan(sql, engine) {
       let end = source.indexOf('*/', i + 2);
       end = end === -1 ? source.length : end + 2;
       text += source.slice(i, end);
-      bare += ' ';
+      // A MySQL versioned comment (slash, star, bang) is not a comment: the server runs what is inside, and a dump is
+      // full of them. Read as one, `DROP VIEW v` wrapped that way was a statement of nothing: never sent, never asked about.
+      const versioned = mysql && source[i + 2] === '!';
+      bare += versioned ? ` ${source.slice(i + 3, end).replace(/\*\/$/, '').replace(/^\d{5}/, '')} ` : ' ';
       i = end;
       continue;
     }
@@ -108,7 +111,7 @@ function scan(sql, engine) {
       continue;
     }
     if (ch === '$') {
-      const tag = /^\$[A-Za-z_]*\$/.exec(source.slice(i, i + 64));
+      const tag = /^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/.exec(source.slice(i, i + 64));
       if (tag) {
         let end = source.indexOf(tag[0], i + tag[0].length);
         end = end === -1 ? source.length : end + tag[0].length;
@@ -246,7 +249,8 @@ function selectPage({ engine, schema, table, where, orderBy, limit, offset }) {
   if (filter) {
     const parts = scan(filter, engine);
     if (parts.length !== 1) throw new Error('A filter is one condition, not several statements');
-    sql += ` WHERE ${filter}`;
+    // On its own lines: a filter that ends in `-- a note` would otherwise comment out the order and the page.
+    sql += ` WHERE (${filter}\n)`;
   }
   const order = (Array.isArray(orderBy) ? orderBy : [])
     .filter((one) => one && one.column)
@@ -265,7 +269,7 @@ function countRows({ engine, schema, table, where }) {
   const filter = String(where ?? '').trim().replace(/;\s*$/, '');
   if (filter) {
     if (scan(filter, engine).length !== 1) throw new Error('A filter is one condition, not several statements');
-    sql += ` WHERE ${filter}`;
+    sql += ` WHERE (${filter}\n)`;
   }
   return sql;
 }
@@ -354,7 +358,9 @@ function toJson(columns, rows) {
 function toInserts(engine, schema, table, columns, rows) {
   const target = qualified(engine, schema, table || 'table_name');
   const names = columns.map((column) => quoteIdent(engine, column.name)).join(', ');
-  return `${rows.map((row) => `INSERT INTO ${target} (${names}) VALUES (${row.map(literal).join(', ')});`).join('\n')}\n`;
+  // MySQL reads a backslash inside quotes as an escape, so one in a value is written twice.
+  const written = (value) => (engine === 'mysql' && typeof value === 'string' ? literal(value.replace(/\\/g, '\\\\')) : literal(value));
+  return `${rows.map((row) => `INSERT INTO ${target} (${names}) VALUES (${row.map(written).join(', ')});`).join('\n')}\n`;
 }
 
 /** Text written into a statement for one engine. MySQL reads a backslash as an escape; the others read it as a backslash. */

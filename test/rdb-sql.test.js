@@ -170,14 +170,14 @@ test('names are quoted the way each engine quotes them', () => {
 test('a page of a table is built from quoted names and one typed condition', () => {
   assert.equal(
     S.selectPage({ engine: 'postgres', schema: 'public', table: 'customer', where: "name <> 'x'", orderBy: [{ column: 'id', desc: true }], limit: 50, offset: 100 }),
-    `SELECT * FROM "public"."customer" WHERE name <> 'x' ORDER BY "id" DESC LIMIT 50 OFFSET 100`,
+    `SELECT * FROM "public"."customer" WHERE (name <> 'x'\n) ORDER BY "id" DESC LIMIT 50 OFFSET 100`,
   );
   assert.equal(S.selectPage({ engine: 'mysql', schema: 'shop', table: 't' }), 'SELECT * FROM `shop`.`t` LIMIT 200');
   assert.equal(S.selectPage({ engine: 'sqlite', table: 't', limit: 999999 }), `SELECT * FROM "t" LIMIT ${S.PAGE_MAX}`);
   assert.throws(() => S.selectPage({ engine: 'postgres', schema: 'public', table: 't', where: 'id = 1; DELETE FROM t' }), /one condition/);
   assert.throws(() => S.countRows({ engine: 'postgres', schema: 'public', table: 't', where: '1=1; DROP TABLE t' }), /one condition/);
   // A semicolon in a string is not a second statement, and a trailing one is only a habit.
-  assert.match(S.selectPage({ engine: 'postgres', schema: 'p', table: 't', where: "note = 'a;b';" }), /WHERE note = 'a;b' LIMIT/);
+  assert.match(S.selectPage({ engine: 'postgres', schema: 'p', table: 't', where: "note = 'a;b';" }), /WHERE \(note = 'a;b'\n\) LIMIT/);
 });
 
 test('what the grid changed becomes parameters, never text in the statement', () => {
@@ -424,4 +424,27 @@ test('the tables a statement names are found well enough to fetch their definiti
   // A word inside a string is not a table, a table named twice is one, and a function is not a table.
   assert.deepEqual(names("SELECT 'from nowhere' FROM a JOIN a AS b ON true, LATERAL (SELECT 1) z"), ['a']);
   assert.deepEqual(names('SELECT 1'), []);
+});
+
+test('what MySQL runs inside a versioned comment is read as code, and a plain comment is not', () => {
+  assert.deepEqual(S.scan('/*!50001 DROP VIEW IF EXISTS v*/; SELECT 1', 'mysql').map((one) => one.bare), ['DROP VIEW IF EXISTS v', 'SELECT 1']);
+  assert.deepEqual(S.risks('/*!DROP*/ TABLE t', 'mysql'), ['DROP TABLE']);
+  assert.deepEqual(S.scan('/* a note */ SELECT 1', 'mysql').map((one) => one.bare), ['SELECT 1']);
+  // Postgres has no such thing: there it is a comment.
+  assert.deepEqual(S.scan('/*!50001 DROP VIEW v*/; SELECT 1', 'postgres').map((one) => one.bare), ['SELECT 1']);
+});
+
+test('a dollar tag may carry digits, and what it quotes is one statement', () => {
+  assert.equal(S.scan('DO $body1$ BEGIN a; b; END $body1$; SELECT 2', 'postgres').length, 2);
+});
+
+test('a filter that ends in a comment keeps its order and its page', () => {
+  const sql = S.selectPage({ engine: 'postgres', table: 't', where: "a = 1 -- todo", orderBy: [{ column: 'a' }], limit: 10 });
+  assert.match(sql, /-- todo\n\) ORDER BY "a" LIMIT 10$/);
+  assert.match(S.countRows({ engine: 'postgres', table: 't', where: 'a = 1 -- todo' }), /\n\)$/);
+});
+
+test('rows written as INSERTs for MySQL double a backslash', () => {
+  assert.match(S.toInserts('mysql', null, 't', [{ name: 'a' }], [['c:\\x']]), /VALUES \('c:\\\\x'\)/);
+  assert.match(S.toInserts('postgres', null, 't', [{ name: 'a' }], [['c:\\x']]), /VALUES \('c:\\x'\)/);
 });

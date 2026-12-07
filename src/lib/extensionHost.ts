@@ -705,8 +705,11 @@ export function sqlStatements(sql: string, engine?: string): string[] {
     }
     if (two === '/*') {
       const end = source.indexOf('*/', i + 2);
-      bare += ' ';
-      i = end === -1 ? source.length : end + 2;
+      const stop = end === -1 ? source.length : end + 2;
+      // MySQL runs what is inside `/*! … */`; the same reading as electron/rdb-sql.js.
+      const versioned = mysql && source[i + 2] === '!';
+      bare += versioned ? ` ${source.slice(i + 3, stop).replace(/\*\/$/, '').replace(/^\d{5}/, '')} ` : ' ';
+      i = stop;
       continue;
     }
     if (ch === "'" || ch === '"' || ch === '`') {
@@ -724,7 +727,7 @@ export function sqlStatements(sql: string, engine?: string): string[] {
       continue;
     }
     if (ch === '$') {
-      const tag = /^\$[A-Za-z_]*\$/.exec(source.slice(i, i + 64));
+      const tag = /^\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$/.exec(source.slice(i, i + 64));
       if (tag) {
         const end = source.indexOf(tag[0], i + tag[0].length);
         bare += "''";
