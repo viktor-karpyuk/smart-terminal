@@ -140,3 +140,24 @@ test('an amend is refused when the last commit is not the one that was shown', a
   const fine = await git.commit(dir, 'second, reworded', { amend: true, expect: sh('rev-parse', 'HEAD').trim() });
   assert.equal(fine.ok, true, fine.error);
 });
+
+test('discard puts a changed file back, takes a new one away through what it is given, and stays in the repository', async () => {
+  const { dir, sh } = repo();
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'changed\n');
+  sh('add', 'a.txt');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'changed twice\n');
+  fs.writeFileSync(path.join(dir, 'new.txt'), 'never committed\n');
+  fs.writeFileSync(path.join(dir, 'added.txt'), 'added, never committed\n');
+  sh('add', 'added.txt');
+  const trashed = [];
+  const out = await git.discard(dir, ['a.txt', 'new.txt', 'added.txt'], { remove: async (full) => { trashed.push(path.basename(full)); fs.rmSync(full); } });
+  assert.equal(out.ok, true, out.error);
+  assert.equal(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'one\n');
+  assert.deepEqual(trashed.sort(), ['added.txt', 'new.txt']);
+  assert.equal(sh('status', '--short'), '');
+
+  const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'st-out-')), 'keep');
+  fs.writeFileSync(outside, 'mine\n');
+  assert.equal((await git.discard(dir, [outside, '--source=x'], { remove: async (full) => fs.rmSync(full) })).ok, false);
+  assert.ok(fs.existsSync(outside));
+});

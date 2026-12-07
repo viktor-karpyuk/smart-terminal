@@ -2600,6 +2600,8 @@ function registerIpc() {
     deleteBranch: (root, { name, force }) => git.deleteBranch(root, name, { force }),
     merge: (root, { ref }) => git.merge(root, ref),
     rebase: (root, { ref }) => git.rebase(root, ref),
+    // What git never had goes to the Trash, not away.
+    discard: (root, { paths }) => git.discard(root, Array.isArray(paths) ? paths : [], { remove: (full) => shell.trashItem(full) }),
     abortOperation: (root) => git.abortOperation(root),
     continueOperation: (root) => git.continueOperation(root),
     abortMerge: async (root) => {

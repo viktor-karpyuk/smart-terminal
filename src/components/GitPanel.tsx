@@ -377,6 +377,12 @@ function BranchMenu({
         );
       })}
 
+      {(repo?.files.length ?? 0) > 0 && (
+        <button className="menu-item" onClick={() => run('stash', {}, 'Stashing the changes')}>
+          <span>Stash the changes</span>
+          <kbd>{repo?.files.length} file{repo?.files.length === 1 ? '' : 's'}, set aside</kbd>
+        </button>
+      )}
       {(repo?.stashes.length ?? 0) > 0 && <div className="menu-label">Stashes</div>}
       {repo?.stashes.map((stash) => (
         <button
@@ -1439,6 +1445,10 @@ function FileRow({
 }) {
   const openFile = useStore((s) => s.openFile);
   const patch = useStore((s) => s.patchPanel);
+  const gitDo = useStore((s) => s.gitDo);
+  const root = useStore((s) => (s.panels[panelId] as { gitRoot?: string | null } | undefined)?.gitRoot ?? null);
+  // Pressed twice: what is discarded was never committed, so nothing has a copy of it.
+  const [discarding, setDiscarding] = useState(false);
 
   return (
     <div
@@ -1490,6 +1500,23 @@ function FileRow({
           {file.added ? <i className="is-add">+{file.added}</i> : null}
           {file.removed ? <i className="is-del">−{file.removed}</i> : null}
         </span>
+      )}
+      {!inCommit && root && (
+        <button
+          className={`git-discard${discarding ? ' is-armed' : ''}`}
+          title={file.untracked ? 'Move this file to the Trash' : 'Discard the changes to this file, back to the last commit'}
+          aria-label={`Discard changes to ${file.name}`}
+          onBlur={() => setDiscarding(false)}
+          onDoubleClick={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            if (!discarding) { setDiscarding(true); return; }
+            setDiscarding(false);
+            void gitDo(root, 'discard', { paths: [file.path] }, `Discarding ${file.name}`);
+          }}
+        >
+          {discarding ? 'Discard?' : '↶'}
+        </button>
       )}
     </div>
   );

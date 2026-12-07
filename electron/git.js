@@ -201,6 +201,37 @@ function looksBinary(file) {
 }
 
 /**
+ * Throw away what changed in these files, back to the last commit.
+ *
+ * A file the last commit has is put back as it was there, staged or not. One
+ * it does not have — new, added or not — is taken out of the index and handed
+ * to `remove`, which the app gives as "move to the Trash": the only copy of an
+ * untracked file is the one on the disk, and that is not deleted outright.
+ */
+async function discard(root, paths, { remove = (full) => fs.promises.rm(full, { recursive: true, force: true }) } = {}) {
+  const list = (paths ?? []).filter((one) => typeof one === 'string' && one && !one.startsWith('-') && inside(root, one));
+  if (!list.length) return { ok: false, error: 'Nothing to discard.' };
+  const kept = [];
+  const fresh = [];
+  for (const one of list) {
+    ((await run(root, ['cat-file', '-e', `HEAD:${one}`])).ok ? kept : fresh).push(one);
+  }
+  if (kept.length) {
+    const back = await overPaths(root, ['restore', '--source=HEAD', '--staged', '--worktree', '--'], kept);
+    if (!back.ok) return back;
+  }
+  if (fresh.length) {
+    const out = await overPaths(root, ['rm', '--cached', '--quiet', '--ignore-unmatch', '-r', '--'], fresh);
+    if (!out.ok) return out;
+    for (const one of fresh) {
+      const full = inside(root, one);
+      if (fs.existsSync(full)) await remove(full);
+    }
+  }
+  return { ok: true, stdout: '', stderr: '', discarded: list.length };
+}
+
+/**
  * A rebase, a revert or a cherry-pick that stopped part-way.
  *
  * git leaves each of them standing on a conflict, waiting to be continued or
@@ -798,6 +829,7 @@ module.exports = {
   merge,
   rebase,
   abortMerge,
+  discard,
   operationState,
   abortOperation,
   continueOperation,

@@ -2473,6 +2473,14 @@ input[type='range'] { width: 100%; accent-color: var(--accent); padding: 0; bord
 .git-numstat i { font-style: normal; }
 .git-numstat .is-add { color: var(--ok); }
 .git-numstat .is-del { color: var(--danger); }
+/* Discard: there when the row is pointed at or the button is reached by keyboard, and red only once armed. */
+.git-discard {
+  flex: 0 0 auto; margin-left: 6px; padding: 0 6px; border: 0; border-radius: var(--r-sm);
+  background: transparent; color: var(--text-dim); font: inherit; font-size: var(--fs-sm); cursor: pointer; opacity: 0;
+}
+.git-row:hover .git-discard, .git-discard:focus-visible, .git-discard.is-armed { opacity: 1; }
+.git-discard:hover { color: var(--text); background: var(--hover, rgba(127, 127, 127, 0.15)); }
+.git-discard.is-armed { color: var(--danger); }
 
 /* ── Finding something in the tree ─────────────────────────────────────────
    In the header, which does not scroll, so it is never somewhere you have to

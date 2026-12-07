@@ -55,6 +55,7 @@ const WRITE_VERBS = [
   'merge',
   'rebase',
   'abortMerge',
+  'discard',
   'abortOperation',
   'continueOperation',
   'revert',
@@ -938,6 +939,10 @@ export function needsConsent(name: string, args: Record<string, unknown>): strin
     // What cannot be built is refused where it is run, with the reason; nothing to ask about.
     try { line = addClusterCommand(args as NewCluster); } catch { return null; }
     return `Run this in a terminal?\n\n${line}\n\nIt adds a context to your kubeconfig, using the login that tool already has. Nothing is created in the cloud.`;
+  }
+  if (name === 'discard') {
+    const paths = Array.isArray(args?.paths) ? args.paths.map(String) : [];
+    return `Discard the changes to ${paths.length === 1 ? paths[0] : `${paths.length} files`}?\n\nThey go back to the last commit. A file git does not have yet is moved to the Trash.`;
   }
   if (name === 'push' && args?.force) {
     return 'Force-push, overwriting what is on the remote?';
