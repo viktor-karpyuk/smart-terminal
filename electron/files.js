@@ -215,7 +215,9 @@ async function readTextFile(filePath) {
   }
   const buffer = await fsp.readFile(filePath);
   if (looksBinary(buffer)) return { ok: false, error: 'This is a binary file.', binary: true };
-  return { ok: true, text: buffer.toString('utf8'), mtimeMs: stat.mtimeMs, size: stat.size };
+  const text = buffer.toString('utf8');
+  // Said, so it can be shown and not saved over: read as UTF-8, a Latin-1 file has lost every accent already.
+  return { ok: true, text, mtimeMs: stat.mtimeMs, size: stat.size, lossy: !Buffer.from(text, 'utf8').equals(buffer) };
 }
 
 /**
@@ -227,6 +229,19 @@ async function readTextFile(filePath) {
  * show both. `force` is the answer to that question, never the default.
  */
 async function writeTextFile(filePath, text, { expectedMtimeMs = null, force = false } = {}) {
+  /*
+   * A file in another encoding was read with its accents already replaced by
+   * "unknown character", and saving one typed letter wrote that damage to the
+   * disk for every one of them. Refused unless it is asked for by name.
+   */
+  if (!force) {
+    try {
+      const onDisk = await fsp.readFile(filePath);
+      if (!looksBinary(onDisk) && !Buffer.from(onDisk.toString('utf8'), 'utf8').equals(onDisk)) {
+        return { ok: false, error: 'This file is not UTF-8. Saving it here would replace every character outside ASCII; convert it first.' };
+      }
+    } catch { /* not there yet: a new file */ }
+  }
   if (expectedMtimeMs !== null && !force) {
     let current = null;
     try {
@@ -445,8 +460,12 @@ async function renamePath(fromValue, toValue) {
   if (!(await exists(from))) throw new Error('That is not there any more.');
   if (!(await exists(path.dirname(to)))) throw new Error('The folder to put it in is not there any more.');
   // Case-only renames on a case-insensitive disk are the one time `to` "exists" and the rename is still right.
-  if ((await exists(to)) && from.toLowerCase() !== to.toLowerCase()) {
-    throw new Error(`There is already something called ${path.basename(to)} there.`);
+  if (await exists(to)) {
+    // The same file under its other spelling, and not merely a name that spells alike: where case matters, `readme.md`
+    // and `README.md` are two files, and the rename would put one over the other.
+    const [a, b] = await Promise.all([fsp.lstat(from), fsp.lstat(to)]);
+    const same = from.toLowerCase() === to.toLowerCase() && a.ino === b.ino && a.dev === b.dev;
+    if (!same) throw new Error(`There is already something called ${path.basename(to)} there.`);
   }
   try {
     await fsp.rename(from, to);

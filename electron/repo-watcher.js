@@ -161,12 +161,21 @@ class RepoWatcher {
     // `dist` must not be dressed up as a change git should look at.
     if (RANK[kind] > RANK[entry.kind]) entry.kind = kind;
     if (entry.timer) clearTimeout(entry.timer);
+    /*
+     * Quiet for a moment, or long enough already. Waiting only for quiet, a
+     * log written to five times a second never let the moment come, and
+     * nothing in the repository was reported at all while it ran.
+     */
+    const now = Date.now();
+    entry.since ??= now;
+    const wait = Math.max(0, Math.min(this.settleMs, entry.since + this.settleMs * 5 - now));
     entry.timer = setTimeout(() => {
       const reporting = entry.kind;
       entry.kind = 'noise';
       entry.timer = null;
+      entry.since = null;
       this.emit(root, reporting);
-    }, this.settleMs);
+    }, wait);
     entry.timer.unref?.();
   }
 }

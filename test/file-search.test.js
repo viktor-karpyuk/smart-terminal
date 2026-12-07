@@ -85,3 +85,23 @@ test('replace refuses files outside the folder', async () => {
 test('an empty query is no search at all', () => {
   assert.strictEqual(buildPattern({ query: '' }).pattern, null);
 });
+
+test('replace changes what the search showed, line by line: a pattern for trailing spaces does not eat the blank lines', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-replace-'));
+  const file = path.join(dir, 'a.txt');
+  fs.writeFileSync(file, 'a  \n\nb\t\r\n\nc\n');
+  const out = await replaceInFiles(dir, { query: '\\s+$', regex: true, replacement: '' }, [file]);
+  assert.strictEqual(out.replaced, 2);
+  assert.strictEqual(fs.readFileSync(file, 'utf8'), 'a\n\nb\r\n\nc\n', 'blank lines, both kinds of line ending and the last newline are kept');
+});
+
+test('replace leaves a file that is not UTF-8 as it was, and says so', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-replace-'));
+  const file = path.join(dir, 'latin1.txt');
+  const bytes = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x20, 0x63, 0x6f, 0x73, 0x74, 0x0a]);
+  fs.writeFileSync(file, bytes);
+  const out = await replaceInFiles(dir, { query: 'cost', replacement: 'price' }, [file]);
+  assert.strictEqual(out.replaced, 0);
+  assert.match(out.failed[0].error, /UTF-8/);
+  assert.ok(fs.readFileSync(file).equals(bytes));
+});

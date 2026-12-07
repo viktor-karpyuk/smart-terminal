@@ -217,10 +217,33 @@ async function replaceInFiles(root, options = {}, files = []) {
       const buffer = await fsp.readFile(full);
       if (buffer.length > MAX_BYTES || looksBinary(buffer)) continue;
       const text = buffer.toString('utf8');
-      pattern.lastIndex = 0;
-      const count = (text.match(pattern) ?? []).filter((one) => one.length > 0).length;
-      // Regex mode gets String.replace's own `$1` expansion; plain text is taken as typed.
-      const next = options.regex ? text.replace(pattern, replacement) : text.replace(pattern, () => replacement);
+      /*
+       * A file that is not UTF-8 does not survive being read as it and written
+       * back: every byte that is not one becomes three that say "unknown". It
+       * is left alone and said so, rather than damaged in passing.
+       */
+      if (!Buffer.from(text, 'utf8').equals(buffer)) {
+        failed.push({ path: full, error: 'not UTF-8, so left as it was' });
+        continue;
+      }
+      /*
+       * Line by line, as the search was: what is replaced is what was shown.
+       * Over the whole text, `\s+$` — strip the trailing spaces — also matched
+       * the line endings themselves, and took out every blank line with them.
+       */
+      let count = 0;
+      const pieces = text.split(/(\r?\n)/);
+      for (let index = 0; index < pieces.length; index += 2) {
+        const line = pieces[index];
+        pattern.lastIndex = 0;
+        const hits = (line.match(pattern) ?? []).filter((one) => one.length > 0).length;
+        if (!hits) continue;
+        count += hits;
+        pattern.lastIndex = 0;
+        // Regex mode gets String.replace's own `$1` expansion; plain text is taken as typed.
+        pieces[index] = options.regex ? line.replace(pattern, replacement) : line.replace(pattern, () => replacement);
+      }
+      const next = pieces.join('');
       if (!count || next === text) continue;
       await fsp.writeFile(full, next, 'utf8');
       changed.push(full);

@@ -77,3 +77,23 @@ test("Finder's list of files is written and read back, names and all", () => {
   assert.deepEqual(readFilenamesPlist(filenamesPlist(names)), names);
   assert.deepEqual(readFilenamesPlist('<plist><array><string>relative</string></array></plist>'), []);
 });
+
+test('a file that is not UTF-8 is said to be, and is not saved over', async () => {
+  const { readTextFile, writeTextFile } = require('../electron/files');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-enc-'));
+  const file = path.join(dir, 'latin1.txt');
+  const bytes = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+  fs.writeFileSync(file, bytes);
+  const read = await readTextFile(file);
+  assert.equal(read.lossy, true);
+  const saved = await writeTextFile(file, `${read.text}x`, { expectedMtimeMs: read.mtimeMs });
+  assert.equal(saved.ok, false);
+  assert.match(saved.error, /UTF-8/);
+  assert.ok(fs.readFileSync(file).equals(bytes));
+
+  const plain = path.join(dir, 'plain.txt');
+  fs.writeFileSync(plain, 'café\n');
+  const ok = await readTextFile(plain);
+  assert.equal(ok.lossy, false);
+  assert.equal((await writeTextFile(plain, 'café!\n', { expectedMtimeMs: ok.mtimeMs })).ok, true);
+});

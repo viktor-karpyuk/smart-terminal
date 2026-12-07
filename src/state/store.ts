@@ -2544,6 +2544,10 @@ export const useStore = create<State>((set, get) => ({
    * tells someone what to do next.
    */
   async gitDo(root, name, args, label) {
+    // One at a time in a repository: a second press while the first still ran started a second git, which failed on
+    // the lock and put its failure over the first one's success.
+    const running = get().repos[root]?.busy;
+    if (running) return { ok: false, error: `Still working on: ${running}` };
     set((prev) =>
       prev.repos[root]
         ? { repos: { ...prev.repos, [root]: { ...prev.repos[root], busy: label ?? name, notice: null } } }
