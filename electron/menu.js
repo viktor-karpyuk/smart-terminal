@@ -120,6 +120,13 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         { type: 'separator' },
         { label: 'Next Tab', accelerator: 'Ctrl+Tab', click: action('next-tab') },
         { label: 'Previous Tab', accelerator: 'Ctrl+Shift+Tab', click: action('prev-tab') },
+        // ⌘1…⌘8 for a tab by where it is, ⌘9 for the last, as in a browser. Alt elsewhere: Ctrl+digit is the shell's.
+        ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ({
+          label: n === 9 ? 'Last Tab' : `Tab ${n}`,
+          accelerator: `${process.platform === 'darwin' ? 'Cmd' : 'Alt'}+${n}`,
+          click: action(`tab-${n}`),
+          visible: false,
+        })),
         { type: 'separator' },
         { label: 'Close Pane', accelerator: 'CmdOrCtrl+Alt+W', click: action('close-pane') },
         { label: 'Even Out Splits', accelerator: 'CmdOrCtrl+Alt+0', click: action('even-splits') },

@@ -299,6 +299,9 @@ export function handleMenuAction(id: string) {
     case 'next-tab':
       store.cycleTab(1);
       break;
+    case 'tab-1': case 'tab-2': case 'tab-3': case 'tab-4': case 'tab-5': case 'tab-6': case 'tab-7': case 'tab-8': case 'tab-9':
+      store.goToTab(Number(id.slice(4)));
+      break;
     case 'prev-tab':
       store.cycleTab(-1);
       break;

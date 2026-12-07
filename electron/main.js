@@ -1301,6 +1301,27 @@ function createWindow(windowId = randomUUID(), bounds = null) {
    * When the question was already asked and answered, it is overruled here;
    * when it was not — a reload — it is asked now.
    */
+  /*
+   * A window whose page died showed a blank rectangle until the app was
+   * quit. The shells are not in the page: they are still running, and a
+   * reload puts them back on screen.
+   */
+  win.webContents.on('render-process-gone', (_event, details) => {
+    if (details?.reason === 'clean-exit' || win.isDestroyed()) return;
+    console.error('[window] the page stopped:', details?.reason, details?.exitCode);
+    dialog
+      .showMessageBox(win, {
+        type: 'warning',
+        message: 'This window stopped working.',
+        detail: `Its sessions are still running. Reloading the window brings them back.\n\n(${details?.reason ?? 'unknown'})`,
+        buttons: ['Reload', 'Not now'],
+        defaultId: 0,
+        cancelId: 1,
+      })
+      .then(({ response }) => { if (response === 0 && !win.isDestroyed()) win.webContents.reload(); })
+      .catch(() => {});
+  });
+
   win.webContents.on('will-prevent-unload', (event) => {
     if (discardAll || discardingWindows.has(windowId)) { event.preventDefault(); return; }
     const choice = dialog.showMessageBoxSync(win, {

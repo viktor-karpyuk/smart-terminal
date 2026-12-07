@@ -706,6 +706,8 @@ interface State {
   restoreMinimizedGroup(groupId: string): void;
   focusDirection(direction: 'left' | 'right' | 'up' | 'down'): void;
   cycleTab(delta: number): void;
+  /** The tab at this place in the pane in front, counted from one; nine is the last. */
+  goToTab(place: number): void;
   sendInput(sessionId: string, data: string): void;
   notifyResize(sessionId: string, cols: number, rows: number): void;
   markActivity(sessionId: string): void;
@@ -3027,6 +3029,14 @@ export const useStore = create<State>((set, get) => ({
     const at = leaf.tabs.indexOf(leaf.active ?? leaf.tabs[0]);
     const next = leaf.tabs[(at + delta + leaf.tabs.length) % leaf.tabs.length];
     get().focusSession(next);
+  },
+
+  goToTab(place) {
+    const state = get();
+    const leaf = findLeaf(state.layout, state.activeLeafId);
+    if (!leaf || !leaf.tabs.length) return;
+    const wanted = place >= 9 ? leaf.tabs[leaf.tabs.length - 1] : leaf.tabs[place - 1];
+    if (wanted && wanted !== leaf.active) get().focusSession(wanted);
   },
 
   sendInput(sessionId, data) {
