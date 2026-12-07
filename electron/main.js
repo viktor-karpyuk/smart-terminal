@@ -145,6 +145,18 @@ protocol.registerSchemesAsPrivileged([
 
 const isDev = process.env.SMART_TERMINAL_DEV === '1';
 
+/**
+ * A link handed to the system to open. Only what a browser or a mail program
+ * opens: `file:`, `smb:` and an application's own scheme are opened by the
+ * system as whatever they name, and a link in something the app drew — a
+ * README, a build log, a pull request — is not a reason to do that.
+ */
+function openOutside(url) {
+  const text = String(url ?? '');
+  if (!/^(https?|mailto):/i.test(text)) return Promise.resolve();
+  return shell.openExternal(text);
+}
+
 // A separate profile directory lets a development copy run beside an installed
 // one without the two fighting over the same sessions and database.
 if (process.env.SMART_TERMINAL_USER_DATA) {
@@ -519,7 +531,7 @@ function createPfService() {
       notify: (title, body) => {
         if (Notification.isSupported()) new Notification({ title, body }).show();
       },
-      openUrl: (url) => shell.openExternal(url),
+      openUrl: (url) => openOutside(url),
       pickFile: async () => {
         const owner = BrowserWindow.getFocusedWindow() ?? undefined;
         const picked = await dialog.showOpenDialog(owner, {
@@ -925,7 +937,7 @@ function createReviewService() {
         const picked = await dialog.showOpenDialog(owner, { properties: ['openDirectory'] });
         return picked.canceled ? null : picked.filePaths[0] ?? null;
       },
-      openExternal: (url) => shell.openExternal(url),
+      openExternal: (url) => openOutside(url),
       DatabaseSync,
       /*
        * The Jenkins extension, for a pull request whose build runs there: the
@@ -1304,7 +1316,7 @@ function createWindow(windowId = randomUUID(), bounds = null) {
 
   // Keep navigation inside the app; anything else opens in the real browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    openOutside(url);
     return { action: 'deny' };
   });
   return win;

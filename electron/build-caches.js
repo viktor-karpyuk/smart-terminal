@@ -44,7 +44,9 @@ const KNOWN = Object.freeze([
   { name: '.cache', tool: 'tooling' },
 ]);
 
-const TRASH = /\.trash-\d+$/;
+// Only what this app renamed itself: a known cache's name, and when it was set aside. A folder somebody
+// happened to call `notes.trash-2` is theirs.
+const TRASH = new RegExp(`^(?:${KNOWN.map((known) => known.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})\\.trash-\\d+$`);
 
 function git(cwd, args, { timeout = 10_000 } = {}) {
   return new Promise((resolve) => {

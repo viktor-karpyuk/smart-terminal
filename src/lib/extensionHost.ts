@@ -543,7 +543,22 @@ export function permitted(view: { trusted?: boolean; permissions?: string[] }, n
  * do by asking for a terminal.
  */
 // A shell in a database can do anything a query can, so it needs what a query needs.
-const ALSO_NEEDS: Record<string, string[]> = { 'jenkins.ask': ['jenkins.read'], 'timelogbook.ask': ['timelogbook.read'], 'db.ask': ['db.read'], 'db.shell': ['db.write'], 'pf.signIn': ['pf.write'] };
+// The same for the other doors to a session: each reads from what it is asked about — a pod's description and logs, a
+// pull request, a running application — to write the brief, and a terminal alone is not permission to read those.
+const ALSO_NEEDS: Record<string, string[]> = {
+  'jenkins.ask': ['jenkins.read'],
+  'timelogbook.ask': ['timelogbook.read'],
+  'db.ask': ['db.read'],
+  'db.shell': ['db.write'],
+  'pf.signIn': ['pf.write'],
+  'kube.ask': ['kube.read'],
+  'kube.askPlan': ['kube.read'],
+  'review.ask': ['review'],
+  'review.shell': ['review'],
+  'spring.ask': ['spring'],
+  'spring.shell': ['spring'],
+  'spring.debugger': ['spring'],
+};
 
 export function allowed(name: string): boolean {
   return route(name) !== null;

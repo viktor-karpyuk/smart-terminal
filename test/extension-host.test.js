@@ -781,3 +781,10 @@ test('a cluster is added by the cloud’s own command, built from parts a shell 
   assert.equal(needsConsent('kube.addCluster', { provider: 'eks', name: 'x; id', region: 'r' }), null);
   assert.equal(permissionFor('kube.addCluster'), 'terminal');
 });
+
+test('a door to a session needs what its brief reads, not a terminal alone', () => {
+  for (const [name, extra] of [['kube.ask', 'kube.read'], ['kube.askPlan', 'kube.read'], ['review.ask', 'review'], ['review.shell', 'review'], ['spring.ask', 'spring'], ['spring.debugger', 'spring']]) {
+    assert.equal(H.permitted({ permissions: ['terminal'] }, name), false, `${name} with a terminal alone`);
+    assert.equal(H.permitted({ permissions: ['terminal', extra] }, name), true, `${name} with ${extra} too`);
+  }
+});

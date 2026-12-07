@@ -41,6 +41,9 @@ import { ClusterMenu } from './ClusterMenu';
  * them, including any other page that manages to post at us — so identity of
  * the window object is the only check worth making, and it is exact.
  */
+/** The most one "yes" to a batch covers, whatever number the panel says it is. */
+const BATCH_MAX = 500;
+
 export function ExtensionView({ panelId, showing = true }: { panelId: string; showing?: boolean }) {
   const panel = useStore((s) => {
     const found = s.panels[panelId];
@@ -301,7 +304,7 @@ function Frame({
    */
   const streams = useRef(streamsFor(panelId));
   /** Batches somebody said yes to: how many more calls of that verb and kind the yes still covers. */
-  const approvedBatches = useRef(new Map<string, { verb: string; kind: string; left: number }>());
+  const approvedBatches = useRef(new Map<string, { verb: string; kind: string; where: string; left: number }>());
   /*
    * Questions wait their turn rather than overwrite one another: one promise
    * chain per frame, each link putting its question up and clearing the dialog
@@ -416,7 +419,9 @@ function Frame({
           // A frame in an origin of its own has no clipboard to write to, so it
           // asks. Text only: what goes on the clipboard is a string the person
           // will paste somewhere, not a payload of the panel's choosing.
-          void navigator.clipboard.writeText(message.payload.text);
+          // And only from the panel being used: one that is hidden, or behind another, has nobody pressing Copy in it,
+          // and what it would put on the clipboard is what gets pasted into a terminal next.
+          if (document.hasFocus() && document.activeElement === frame.current) void navigator.clipboard.writeText(message.payload.text.slice(0, 2_000_000));
         }
         return;
       }
@@ -455,7 +460,9 @@ function Frame({
       const batch = typeof args.batch === 'string' && !name.startsWith('jenkins.') ? args.batch : '';
       const covered = batch ? approvedBatches.current.get(batch) : undefined;
       // Only the rest of what was asked about: the same verb, the same kind, and no more of them than were counted.
-      if (question && covered && covered.verb === name && covered.kind === String(args.kind ?? '') && covered.left > 0) {
+      // And in the same cluster: a yes to deleting pods in one is not a yes to deleting them in another.
+      const where = String(args.context ?? '');
+      if (question && covered && covered.verb === name && covered.kind === String(args.kind ?? '') && covered.where === where && covered.left > 0) {
         covered.left -= 1;
       } else if (question) {
         /*
@@ -472,7 +479,8 @@ function Frame({
           return;
         }
         if (batch && Number(args.count) > 1) {
-          approvedBatches.current.set(batch, { verb: name, kind: String(args.kind ?? ''), left: Number(args.count) - 1 });
+          // The count is the panel's own word, so it has a ceiling: no one question covers more than this.
+          approvedBatches.current.set(batch, { verb: name, kind: String(args.kind ?? ''), where, left: Math.min(Number(args.count), BATCH_MAX) - 1 });
           setTimeout(() => approvedBatches.current.delete(batch), 60_000);
         }
       }

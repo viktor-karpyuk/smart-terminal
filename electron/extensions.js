@@ -300,7 +300,7 @@ function panelViews(rows) {
           ? panel.listens
             .map(String)
             .filter((name) => PANEL_LISTENS.includes(name))
-            .filter((name) => row.builtIn === true || (row.permissions ?? []).includes(name))
+            .filter((name) => row.builtIn === true || (row.permissions ?? []).some((held) => held === name || held === `${name}.read`))
           : [],
         /*
          * A button of its own in the activity bar, while the extension is
