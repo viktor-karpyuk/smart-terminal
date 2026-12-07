@@ -75,6 +75,7 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         { label: 'Duplicate Session', accelerator: 'CmdOrCtrl+Shift+K', click: action('duplicate') },
         { type: 'separator' },
         { label: 'Close Session', accelerator: 'CmdOrCtrl+W', click: action('close') },
+        { label: 'Reopen Closed Session', accelerator: 'CmdOrCtrl+Alt+T', click: action('reopen-closed') },
         { label: 'Restart Session', accelerator: 'CmdOrCtrl+R', click: action('restart') },
         { label: 'Run Claude in This Tab', accelerator: 'CmdOrCtrl+Return', click: action('run-claude') },
         { type: 'separator' },

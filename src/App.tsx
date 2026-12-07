@@ -296,6 +296,9 @@ export function handleMenuAction(id: string) {
     case 'focus-down':
       store.focusDirection('down');
       break;
+    case 'reopen-closed':
+      void store.reopenClosed();
+      break;
     case 'next-tab':
       store.cycleTab(1);
       break;

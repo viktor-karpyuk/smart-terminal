@@ -647,6 +647,8 @@ interface State {
   confirmNewSession(name: string, cwd?: string): Promise<string | null>;
   cancelNewSession(): void;
   closeSession(sessionId: string): void;
+  /** Bring back the session closed last in this window, and the one before it when asked again. */
+  reopenClosed(): Promise<void>;
   restartSession(sessionId: string, options?: { fresh?: boolean }): Promise<void>;
   /** Stop it where it is, keeping everything, so it can be picked up later. */
   pauseSession(sessionId: string, by?: 'user' | 'minimize' | 'cap'): Promise<void>;
@@ -941,6 +943,9 @@ export interface CiNotice {
 
 /** More than this and the oldest go: it is a list to glance at, not a log. */
 const CI_NOTICES_MAX = 50;
+
+/** Sessions closed in this window, oldest first: what Reopen Closed Session works back through. */
+const closedLately: string[] = [];
 
 export const useStore = create<State>((set, get) => ({
   ready: false,
@@ -1572,6 +1577,11 @@ export const useStore = create<State>((set, get) => ({
     if (session?.kind === 'login') {
       window.clearInterval(loginPolls.get(session.profileId));
       loginPolls.delete(session.profileId);
+    }
+    // What a slip of ⌘W took can be asked back; a sign-in tab is not something to return to.
+    if (session && session.kind !== 'login') {
+      closedLately.push(sessionId);
+      if (closedLately.length > 20) closedLately.shift();
     }
     // The conversation is kept so the session can be picked up again later.
     window.api.context.release(sessionId);
@@ -4398,6 +4408,14 @@ export const useStore = create<State>((set, get) => ({
    * Continue a session that was closed earlier. It comes back as a new session
    * resuming the same conversation, with a trail back to the one it continues.
    */
+  async reopenClosed() {
+    // One that history no longer has is passed over for the one closed before it.
+    while (closedLately.length) {
+      const id = closedLately.pop() as string;
+      if (await get().reopenSession(id, undefined, { closeHistory: false })) return;
+    }
+  },
+
   async reopenSession(historyId, asProfileId, options) {
     const past = await window.api.history.session(historyId);
     if (!past) return null;
