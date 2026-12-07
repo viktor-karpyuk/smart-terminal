@@ -1102,7 +1102,7 @@
     if (value === null || value === undefined) return '';
     if (engine !== 'mysql') return String(value);
     if (/DEFAULT_GENERATED/i.test(column.extra || '')) return /^CURRENT_TIMESTAMP/i.test(value) ? String(value) : '(' + value + ')';
-    return /^-?\d+(\.\d+)?$/.test(value) ? String(value) : "'" + String(value).replace(/'/g, "''") + "'";
+    return /^-?\d+(\.\d+)?$/.test(value) ? String(value) : "'" + String(value).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'";
   }
 
   /** A table's columns as the designer edits them: each remembers what it was, so what changed can be worked out. */
@@ -1173,7 +1173,7 @@
       var whole = type + (column.notNull ? ' NOT NULL' : ' NULL') + (def ? ' DEFAULT ' + def : '')
         + (/auto_increment/i.test(column.extra) ? ' AUTO_INCREMENT' : '')
         + ((/on update\s+\S+/i.exec(column.extra) || [''])[0] ? ' ' + /on update\s+\S+/i.exec(column.extra)[0].toUpperCase() : '')
-        + (column.comment ? " COMMENT '" + column.comment.replace(/'/g, "''") + "'" : '');
+        + (column.comment ? " COMMENT '" + column.comment.replace(/\\/g, '\\\\').replace(/'/g, "''") + "'" : '');
       if (!column.original) {
         if (engine === 'mysql') clauses.push('ADD COLUMN ' + qi(engine, label) + ' ' + whole);
         else statements.push('ALTER TABLE ' + target + ' ADD COLUMN ' + columnSql(engine, column));
@@ -2823,13 +2823,20 @@
     tab.rowsError = null;
     var page = tab.page;
     var args = Object.assign(tableArgs(tab), { where: page.where, orderBy: page.orderBy, limit: page.limit, offset: page.offset });
+    // What was asked, to tell an answer that is no longer the question: a filter corrected while the first was still being read.
+    var askedFor = function () { return JSON.stringify([tab.page.where, tab.page.orderBy, tab.page.limit, tab.page.offset]); };
+    var asked = askedFor();
+    var stale = false;
     call('rows', args).then(function (data) {
+      if (askedFor() !== asked) { stale = true; return; }
       tab.data = data;
       tab.edits = {}; tab.deleted = {}; tab.added = [];
     }, function (error) {
+      if (askedFor() !== asked) { stale = true; return; }
       tab.rowsError = error.message;
     }).then(function () {
       tab.loading = false;
+      if (stale && state.tabs.indexOf(tab) >= 0) { loadRows(tab); return; }
       if (tab.sub === 'data') drawTable(tab);
       drawTabs();
       markLive();
@@ -3752,11 +3759,16 @@
 
   /** One more reading of the server's counters, kept with the ones before it. */
   function sampleServer(tab) {
+    // One at a time: readings that queued behind a slow one arrived together, and a rate over no time is a spike.
+    if (tab.sampling) return;
+    tab.sampling = true;
     call('metrics', { id: tab.conn, database: tab.database }).then(function (data) {
+      tab.misses = 0;
       if (!data.supported) return;
       tab.samples = (tab.samples || []).concat([data.sample]).slice(-(CHART_SLOTS + 1));
       tab.error = null;
-    }, function (error) { tab.error = error.message; }).then(function () {
+    }, function (error) { tab.error = error.message; tab.misses = (tab.misses || 0) + 1; }).then(function () {
+      tab.sampling = false;
       if (tab.sub === 'dashboard' && tab.body) drawServerBody(tab);
       markLive();
     });
@@ -3780,7 +3792,8 @@
       // Nobody is looking: the server is not asked.
       if (state.showing && state.active === tab.id && state.tabs.indexOf(tab) >= 0) loadServer(tab);
       tickServer(tab);
-    }, tab.sub === 'dashboard' ? 3000 : tab.sub === 'trends' ? 60000 : 5000);
+      // A server that does not answer is asked less and less often, up to once a minute.
+    }, tab.sub === 'dashboard' ? Math.min(60000, 3000 * Math.pow(2, Math.min(tab.misses || 0, 5))) : tab.sub === 'trends' ? 60000 : 5000);
   }
 
   function drawServerBody(tab) {
@@ -4759,6 +4772,8 @@
     var base = Object.assign(where(conn, database), { schema: schema, name: name });
     var form = { header: true, emptyAsNull: true, mapping: [], preview: null, busy: false, error: '' };
     var veil = h('div', { id: 'veil', onmousedown: function (event) { if (event.target === veil && !form.busy) veil.remove(); } });
+    // Escape asks the same thing the click outside does.
+    veil.holds = function () { return form.busy; };
 
     function read(delimiter) {
       form.busy = true;
@@ -4991,7 +5006,7 @@
     if (event.key !== 'Escape') return;
     closeMenu();
     var veil = $('veil');
-    if (veil) veil.remove();
+    if (veil && !(veil.holds && veil.holds())) veil.remove();
   });
   window.addEventListener('blur', closeMenu);
 

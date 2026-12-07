@@ -941,7 +941,15 @@ class RdbService {
     const entry = await this.#entry(args.id, args.database, `q:${String(args.tab ?? 'default')}`);
     const started = Date.now();
 
-    return this.#locked(entry, async (session) => {
+    /*
+     * A read-only connection runs what it is sent inside a read-only
+     * transaction. The session setting alone could be switched off by a
+     * SELECT — `set_config('default_transaction_read_only', 'off', false)`
+     * reads as a read — and after it a function that writes went through.
+     * Inside the transaction the server refuses to go back to read-write.
+     */
+    const guarded = (session, work) => (connection.readOnly ? this.#reading(session, work) : work());
+    return this.#locked(entry, (session) => guarded(session, async () => {
       const results = [];
       let failed = null;
       for (let index = 0; index < statements.length; index += 1) {
@@ -995,7 +1003,7 @@ class RdbService {
         // Something a tree shows may have changed.
         changed: results.some((one) => !one.error && one.kind === 'ddl'),
       };
-    });
+    }));
   }
 
   /**
