@@ -723,7 +723,8 @@ export function Changes({ panelId, compact = false }: { panelId: string; compact
    * its files now belong to the list above: "what will this commit contain" is
    * one question, and it is answered in one place.
    */
-  const head = useHeadCommit(root, panel?.amend ?? false);
+  // Read again whenever the tip moves: the commit shown as "rewriting" has to be the one that would be rewritten.
+  const head = useHeadCommit(root, panel?.amend ?? false, `${repo?.branch ?? ''}:${repo?.commits?.[0]?.sha ?? ''}:${repo?.ahead ?? 0}:${repo?.files.length ?? 0}`);
   const inCommit = useMemo<GitFile[]>(
     () =>
       (head?.files ?? []).map((file) => ({
@@ -751,7 +752,7 @@ export function Changes({ panelId, compact = false }: { panelId: string; compact
   );
   const staged = files.filter((file) => file.staged || file.partial);
   // A commit now would record the conflict markers, or be refused: the merge banner is the way on.
-  const inConflict = Boolean(repo?.merge?.conflicted.length);
+  const inConflict = Boolean(repo?.merge?.conflicted.length || repo?.operation?.conflicted.length);
   const allStaged = files.length > 0 && staged.length === files.length;
   const someStaged = staged.length > 0 && !allStaged;
 
@@ -787,6 +788,27 @@ export function Changes({ panelId, compact = false }: { panelId: string; compact
   return (
     <>
       {repo?.merge && <MergeConflicts root={root} compact={compact} />}
+      {repo?.operation && (
+        <div className="git-merge" role="status">
+          <div className="git-merge-head">
+            <strong>{{ rebase: 'A rebase', revert: 'A revert', 'cherry-pick': 'A cherry-pick' }[repo.operation.kind]} is stopped part-way.</strong>
+          </div>
+          <p className="git-merge-hint">
+            {repo.operation.conflicted.length
+              ? `${repo.operation.conflicted.length} file${repo.operation.conflicted.length === 1 ? ' is' : 's are'} in conflict: ${repo.operation.conflicted.slice(0, 6).join(', ')}${repo.operation.conflicted.length > 6 ? '…' : ''}. Fix ${repo.operation.conflicted.length === 1 ? 'it' : 'them'} and tick ${repo.operation.conflicted.length === 1 ? 'it' : 'them'} as staged, then continue.`
+              : 'Nothing is left in conflict.'}
+          </p>
+          <div className="git-merge-actions">
+            <button className="go-btn" disabled={repo.operation.conflicted.length > 0 || Boolean(repo.busy)} onClick={() => void gitDo(root, 'continueOperation', {}, `Continuing the ${repo.operation!.kind}`)}>
+              Continue
+            </button>
+            <span className="git-merge-spacer" />
+            <button className="ghost-btn is-danger" disabled={Boolean(repo.busy)} onClick={() => void gitDo(root, 'abortOperation', {}, `Aborting the ${repo.operation!.kind}`)}>
+              Abort {repo.operation.kind}
+            </button>
+          </div>
+        </div>
+      )}
       <div className={`git-toolbar${compact ? ' is-compact' : ''}`}>
         {!compact && <span className="git-toolbar-label">Group by</span>}
         <div className="segmented git-grouping" title="Group the changes by">
@@ -907,6 +929,14 @@ export function Changes({ panelId, compact = false }: { panelId: string; compact
           placeholder="What changed, and why"
           value={panel.message}
           onChange={(event) => patch(panelId, { message: event.target.value })}
+          onKeyDown={async (event) => {
+            // ⌘Enter commits, as it does wherever a message is written.
+            if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey)) return;
+            event.preventDefault();
+            if (inConflict || !panel.message.trim() || (!staged.length && !panel.amend)) return;
+            const result = await gitDo(root, 'commit', { message: panel.message, amend: panel.amend, expect: panel.amend ? head?.sha : undefined }, 'Committing');
+            if (result.ok) patch(panelId, { message: '', amend: false });
+          }}
         />
         <div className="git-commit-actions">
           <label className="checkbox">
@@ -923,7 +953,7 @@ export function Changes({ panelId, compact = false }: { panelId: string; compact
             disabled={inConflict || !panel.message.trim() || (!staged.length && !panel.amend)}
             title={inConflict ? 'Files are still in conflict: fix them first' : undefined}
             onClick={async () => {
-              const result = await gitDo(root, 'commit', { message: panel.message, amend: panel.amend }, 'Committing');
+              const result = await gitDo(root, 'commit', { message: panel.message, amend: panel.amend, expect: panel.amend ? head?.sha : undefined }, 'Committing');
               if (result.ok) patch(panelId, { message: '', amend: false });
             }}
           >
@@ -934,7 +964,7 @@ export function Changes({ panelId, compact = false }: { panelId: string; compact
             disabled={inConflict || !panel.message.trim() || (!staged.length && !panel.amend)}
             title={inConflict ? 'Files are still in conflict: fix them first' : undefined}
             onClick={async () => {
-              const result = await gitDo(root, 'commit', { message: panel.message, amend: panel.amend }, 'Committing');
+              const result = await gitDo(root, 'commit', { message: panel.message, amend: panel.amend, expect: panel.amend ? head?.sha : undefined }, 'Committing');
               if (!result.ok) return;
               patch(panelId, { message: '', amend: false });
               await gitDo(root, 'push', repo?.upstream ? {} : { setUpstream: repo?.branch }, 'Pushing');
@@ -1332,7 +1362,7 @@ export function CreatedFiles({ created, run }: { created: string[]; run: (name: 
   );
 }
 
-function useHeadCommit(root: string, wanted: boolean) {
+function useHeadCommit(root: string, wanted: boolean, stamp = '') {
   const [head, setHead] = useState<HeadCommit | null>(null);
   useEffect(() => {
     if (!wanted) {
@@ -1347,7 +1377,7 @@ function useHeadCommit(root: string, wanted: boolean) {
     return () => {
       alive = false;
     };
-  }, [root, wanted]);
+  }, [root, wanted, stamp]);
   return head;
 }
 
@@ -1500,7 +1530,8 @@ function Diff({ root, panelId }: { root: string; panelId: string }) {
     return () => {
       alive = false;
     };
-  }, [root, selected, file?.untracked, file?.index, file?.worktree]);
+  // And its counts: a file edited again keeps its letters, and the patch shown was the one from before.
+  }, [root, selected, file?.untracked, file?.index, file?.worktree, file?.added, file?.removed]);
 
   if (!selected) {
     return (
@@ -1544,7 +1575,10 @@ function Patch({ text }: { text: string }) {
      * under it was one out from there on.
      */
     let inHunk = false;
-    for (const line of text.split('\n')) {
+    const lines = text.split('\n');
+    // A patch ends in a newline, and what follows it is not a line.
+    if (lines[lines.length - 1] === '') lines.pop();
+    for (const line of lines) {
       // `@@ -12,7 +12,9 @@` — where the next run of lines sits in each side.
       const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
       if (hunk) {
@@ -1556,6 +1590,11 @@ function Patch({ text }: { text: string }) {
       }
       // The file headers say nothing the panel is not already showing.
       if (!inHunk && /^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename |old mode|new mode)/.test(line)) {
+        continue;
+      }
+      // Before any hunk, what is left is git saying something — "Binary files a/x and b/x differ" — and not a line of the file.
+      if (!inHunk) {
+        if (line.trim()) out.push({ kind: 'note', text: line, before: null, after: null });
         continue;
       }
       // A new file's headers start again, so the next one's are skipped too.

@@ -127,6 +127,7 @@ async function status(root) {
     }
   }
   out.merge = await mergeState(root, out.files);
+  out.operation = out.merge ? null : await operationState(root, out.files);
   return out;
 }
 
@@ -197,6 +198,37 @@ function looksBinary(file) {
   } catch {
     return false;
   }
+}
+
+/**
+ * A rebase, a revert or a cherry-pick that stopped part-way.
+ *
+ * git leaves each of them standing on a conflict, waiting to be continued or
+ * given up, and says so only in files under `.git`. The panel looked for a
+ * merge alone: a rebase that stopped showed a detached HEAD and some `!` rows,
+ * with no way on and no way back but a terminal.
+ */
+async function operationState(root, files = []) {
+  const dir = (await run(root, ['rev-parse', '--absolute-git-dir'])).stdout.trim();
+  if (!dir) return null;
+  const there = (name) => fs.existsSync(path.join(dir, name));
+  const kind = there('rebase-merge') || there('rebase-apply') ? 'rebase' : there('REVERT_HEAD') ? 'revert' : there('CHERRY_PICK_HEAD') ? 'cherry-pick' : null;
+  if (!kind) return null;
+  return { kind, conflicted: files.filter((file) => file.unmerged).map((file) => file.path) };
+}
+
+/** Give up whichever of them is in progress, back to where it started. */
+async function abortOperation(root) {
+  const state = await operationState(root);
+  if (!state) return { ok: false, error: 'Nothing is in progress.' };
+  return run(root, [state.kind, '--abort']);
+}
+
+/** Go on with it, once nothing is left in conflict. The message it had is kept: nobody is asked for one in an editor. */
+async function continueOperation(root) {
+  const state = await operationState(root);
+  if (!state) return { ok: false, error: 'Nothing is in progress.' };
+  return run(root, ['-c', 'core.editor=true', state.kind, '--continue']);
 }
 
 /**
@@ -618,7 +650,18 @@ const unstage = async (root, paths) =>
  * The message goes through stdin rather than `-m`, so a message containing
  * anything at all — quotes, newlines, a lone backslash — arrives intact.
  */
-function commit(root, message, { amend = false } = {}) {
+async function commit(root, message, { amend = false, expect = null } = {}) {
+  /*
+   * An amend rewrites whatever HEAD is when it runs. The panel shows the
+   * commit it read when Amend was ticked, and a session may have committed
+   * since: the message of one commit would then be written over another.
+   */
+  if (amend && expect) {
+    const now = await run(root, ['rev-parse', 'HEAD']);
+    if (now.ok && now.stdout.trim() !== String(expect)) {
+      return { ok: false, error: 'The last commit changed since Amend was ticked. Look at it again before rewriting it.' };
+    }
+  }
   return new Promise((resolve) => {
     const args = ['-c', 'color.ui=false', 'commit', '--file=-', '--cleanup=strip'];
     if (amend) args.push('--amend');
@@ -755,6 +798,9 @@ module.exports = {
   merge,
   rebase,
   abortMerge,
+  operationState,
+  abortOperation,
+  continueOperation,
   revertCommit,
   stashPush,
   stashPop,

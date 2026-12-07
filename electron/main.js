@@ -2589,7 +2589,7 @@ function registerIpc() {
     diff: (root, options) => git.diff(root, options ?? {}),
     stage: (root, { paths }) => git.stage(root, paths),
     unstage: (root, { paths }) => git.unstage(root, paths),
-    commit: (root, { message, amend }) => git.commit(root, message, { amend }),
+    commit: (root, { message, amend, expect }) => git.commit(root, message, { amend, expect: typeof expect === 'string' ? expect : null }),
     push: (root, options) => git.push(root, options ?? {}),
     pull: (root, options) => git.pull(root, options ?? {}),
     fetch: (root) => git.fetch(root),
@@ -2600,6 +2600,8 @@ function registerIpc() {
     deleteBranch: (root, { name, force }) => git.deleteBranch(root, name, { force }),
     merge: (root, { ref }) => git.merge(root, ref),
     rebase: (root, { ref }) => git.rebase(root, ref),
+    abortOperation: (root) => git.abortOperation(root),
+    continueOperation: (root) => git.continueOperation(root),
     abortMerge: async (root) => {
       const result = await git.abortMerge(root);
       if (result.ok) localConflicts.discard(root);

@@ -928,6 +928,8 @@ function Storage() {
     window.api.analysis
       .dbHealth(deep)
       .then(setHealth)
+      // Said, not left on "Reading the database…" for good.
+      .catch((error) => setSaid(`The database could not be read: ${String(error?.message ?? error)}`))
       .finally(() => setBusy(null));
   };
 
@@ -944,12 +946,14 @@ function Storage() {
       const result = await window.api.analysis.dbMaintain(options);
       setHealth(result.after);
       setSaid(describe(result));
+    } catch (error) {
+      setSaid(`That did not work: ${String((error as Error)?.message ?? error)}`);
     } finally {
       setBusy(null);
     }
   };
 
-  if (!health) return <p className="empty-state">Reading the database…</p>;
+  if (!health) return <p className="empty-state">{said && !busy ? said : 'Reading the database…'}</p>;
 
   const orphans =
     health.orphans.chunks + health.orphans.stats + health.orphans.briefs + health.orphans.messages + health.orphans.history;

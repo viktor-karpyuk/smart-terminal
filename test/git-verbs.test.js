@@ -95,3 +95,48 @@ test('before the first commit a staged file can be read and taken back out', asy
   assert.equal(out.ok, true, out.error);
   assert.match(sh('status', '--short'), /\?\? a\.txt/);
 });
+
+test('a rebase that stops on a conflict is seen, and can be given up or carried on', async () => {
+  const { dir, sh } = repo();
+  sh('checkout', '-q', '-b', 'topic');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'topic\n');
+  sh('commit', '-q', '-am', 'topic change');
+  sh('checkout', '-q', 'main');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'main\n');
+  sh('commit', '-q', '-am', 'main change');
+  sh('checkout', '-q', 'topic');
+
+  assert.equal((await git.status(dir)).operation, null);
+  assert.equal((await git.rebase(dir, 'main')).ok, false);
+  let status = await git.status(dir);
+  assert.equal(status.operation.kind, 'rebase');
+  assert.deepEqual(status.operation.conflicted, ['a.txt']);
+
+  assert.equal((await git.abortOperation(dir)).ok, true);
+  status = await git.status(dir);
+  assert.equal(status.operation, null);
+  assert.equal(status.branch, 'topic');
+
+  await git.rebase(dir, 'main');
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'both\n');
+  sh('add', 'a.txt');
+  assert.deepEqual((await git.status(dir)).operation.conflicted, []);
+  const on = await git.continueOperation(dir);
+  assert.equal(on.ok, true, on.error);
+  assert.equal((await git.status(dir)).operation, null);
+  assert.match(sh('log', '--oneline'), /topic change/);
+  assert.equal((await git.abortOperation(dir)).ok, false, 'nothing is in progress any more');
+});
+
+test('an amend is refused when the last commit is not the one that was shown', async () => {
+  const { dir, sh } = repo();
+  const shown = sh('rev-parse', 'HEAD').trim();
+  fs.writeFileSync(path.join(dir, 'b.txt'), 'two\n');
+  sh('add', '.');
+  sh('commit', '-q', '-m', 'second, by somebody else');
+  const refused = await git.commit(dir, 'first, reworded', { amend: true, expect: shown });
+  assert.equal(refused.ok, false);
+  assert.match(sh('log', '-1', '--format=%s'), /second, by somebody else/);
+  const fine = await git.commit(dir, 'second, reworded', { amend: true, expect: sh('rev-parse', 'HEAD').trim() });
+  assert.equal(fine.ok, true, fine.error);
+});

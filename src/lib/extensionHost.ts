@@ -55,6 +55,8 @@ const WRITE_VERBS = [
   'merge',
   'rebase',
   'abortMerge',
+  'abortOperation',
+  'continueOperation',
   'revert',
   'stash',
   'stashPop',

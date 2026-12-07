@@ -163,6 +163,8 @@ export interface GitResult {
   counted?: boolean;
   /** A merge in progress, and the files still in conflict (unmerged, or with markers left in). */
   merge?: GitMerge | null;
+  /** A rebase, revert or cherry-pick stopped part-way, and the files still in conflict. */
+  operation?: { kind: 'rebase' | 'revert' | 'cherry-pick'; conflicted: string[] } | null;
   /** A conflict fix's progress, from `conflictsJob` and the steps after it. */
   job?: GitConflictJob | null;
   commits?: GitCommit[];

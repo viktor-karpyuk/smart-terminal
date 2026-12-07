@@ -426,6 +426,8 @@ function Badge({ row }: { row: ExtensionRow }) {
 
 function Detail({ row, onReview }: { row: ExtensionRow; onReview(id: string): void }) {
   const act = useStore((s) => s.setExtension);
+  const [arming, setArming] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   const openExtensionView = useStore((s) => s.openExtensionView);
   const previews = row.contributes?.previews ?? [];
   const panels = row.contributes?.panels ?? [];
@@ -566,17 +568,26 @@ function Detail({ row, onReview }: { row: ExtensionRow; onReview(id: string): vo
               {row.enabled ? 'Turn off' : 'Turn on'}
             </button>
             <button
-              className="ghost-btn"
+              className={`ghost-btn${arming ? ' is-danger' : ''}`}
+              onBlur={() => setArming(false)}
               onClick={() => {
                 if (row.builtIn) return act(row.id, 'remove');
-                // Downloaded: off the disk as well, not only out of the record.
-                void window.api.extensions.uninstall(row.id).then((answer) => {
-                  if (answer.ok) useStore.setState({ extensions: answer.state });
-                });
+                // Downloaded: off the disk as well, not only out of the record — so it is pressed twice, like the other things that cannot be taken back.
+                if (!arming) { setArming(true); return; }
+                setArming(false);
+                setFailed(null);
+                window.api.extensions.uninstall(row.id).then(
+                  (answer) => {
+                    if (answer.ok) useStore.setState({ extensions: answer.state });
+                    else setFailed(answer.error ?? 'It could not be uninstalled.');
+                  },
+                  (error) => setFailed(String(error?.message ?? error)),
+                );
               }}
             >
-              Uninstall
+              {arming ? 'Sure? Uninstall' : 'Uninstall'}
             </button>
+            {failed && <span className="muted" role="alert">{failed}</span>}
           </>
         )}
         {row.status === 'gone' && (
