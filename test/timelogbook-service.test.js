@@ -133,6 +133,12 @@ test('Git is asked like the apps, and its pull-request tools reach a session', {
   assert.deepEqual(app.tools.map((t) => t.name), ['git_list_pull_requests', 'git_create_pull_request']);
   assert.equal(app.tools.find((t) => t.name === 'git_create_pull_request').readOnly, false);
   assert.ok(svc.tools().some((t) => t.name === 'git_create_pull_request' && t.app === 'git'));
+  // A session reads with the tool itself that it only proposes, and which tool opens a pull request directly.
+  const offered = svc.tools().find((t) => t.name === 'git_create_pull_request');
+  assert.match(offered.description, /^Proposes a PR /);
+  assert.match(offered.description, /PROPOSAL/);
+  assert.match(offered.description, /mcp__bitbucket__create_pull_request/);
+  assert.equal(svc.tools().find((t) => t.name === 'git_list_pull_requests').description, 'PRs of a repo', 'a tool with nothing to add is as its server described it');
 });
 
 test('Git without access in Cloud Ops says why instead of "0 tools"', { skip }, async () => {

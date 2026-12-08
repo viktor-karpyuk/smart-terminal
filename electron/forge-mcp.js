@@ -50,7 +50,9 @@ class ForgeMcp {
    * @param {() => number} [deps.now]
    * @param {(cwd:string)=>Promise<string[]>} [deps.remotes]
    */
-  constructor({ review, confirm, log = () => {}, now = () => Date.now(), remotes = remotesOf, created = () => {} }) {
+  constructor({ review, confirm, asks = () => true, log = () => {}, now = () => Date.now(), remotes = remotesOf, created = () => {} }) {
+    /** Whether opening a pull request is put to the person first. */
+    this.asks = asks;
     this.review = review;
     /** Told when a pull request was opened, so whatever shows pull requests looks again. */
     this.created = created;
@@ -253,7 +255,12 @@ class ForgeMcp {
     const existing = (await forge.forBranch(source).catch(() => [])).filter((pr) => pr.state === 'OPEN');
     if (existing.length) return `There is already an open pull request from ${source}: ${this.prLine(existing[0])}. Nothing was created.`;
     const who = session.name ? `The session "${session.name}"` : 'A Claude session';
-    const answer = await this.confirm({
+    /*
+     * Opened at once unless the person asked to be asked (Review › Settings).
+     * The session was told to open it, and what it opens is a pull request:
+     * something to read, that changes no branch and can be declined.
+     */
+    const answer = !this.asks() ? 'yes' : await this.confirm({
       title: 'Open a pull request?',
       message: `${who} wants to open a pull request in ${target.name}`,
       detail: `${source} → ${destination}\n\n${title}${description ? `\n\n${description.slice(0, 400)}${description.length > 400 ? '…' : ''}` : ''}`,
