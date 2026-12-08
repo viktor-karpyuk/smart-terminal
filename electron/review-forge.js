@@ -68,6 +68,11 @@ function lenientParse(text) {
 }
 
 /** 250 ms, 500 ms, then doubling from a second up to twenty, with jitter. */
+/** A network failure that asking again soon will not fix: a host that does not exist, a certificate not trusted, an address that is not one. */
+function unreachableForGood(text) {
+  return /ENOTFOUND|ERR_NAME_NOT_RESOLVED|ERR_CERT_|CERT_HAS_EXPIRED|DEPTH_ZERO_SELF_SIGNED|SELF_SIGNED_CERT|UNABLE_TO_VERIFY_LEAF|ERR_TLS_CERT|ERR_INVALID_URL|Invalid URL/i.test(String(text ?? ''));
+}
+
 function retryDelay(attempt, random = Math.random) {
   const base = attempt === 0 ? 250 : attempt === 1 ? 500 : Math.min(20000, 1000 * 2 ** (attempt - 2));
   return base + Math.floor(random() * (base / 2 + 1));
@@ -304,8 +309,12 @@ class Forge {
       } catch (error) {
         // The network itself failed. Safe to retry only when nothing could have happened on the other side.
         lastStatus = 0;
-        lastBody = String(error?.message ?? error);
-        if (!idempotent || attempt === attempts - 1) break;
+        // Node's fetch says only "fetch failed": the reason is in its cause.
+        const code = error?.cause?.code || error?.cause?.message || '';
+        lastBody = `${String(error?.message ?? error)}${code && !String(error?.message ?? '').includes(code) ? ` (${code})` : ''}`;
+        // A name that does not resolve or a certificate that is not trusted does not heal in a minute: one more try, then say so.
+        const lasting = unreachableForGood(lastBody);
+        if (!idempotent || attempt === attempts - 1 || (lasting && attempt >= 1)) break;
         await this.sleep(retryDelay(attempt, this.random));
         continue;
       }
@@ -1932,4 +1941,4 @@ function forgeName(provider) {
 }
 
 module.exports = {
-  globMatches, shapeMergeRules, forgeName, remoteIsRepo, Forge, ForgeError, Forgejo, mergeRefusal, updateRefusal, summarizeChecks, lenientParse, retryDelay, isRetryable, nextLink, parseRemote, parseHostRemote, forkBranch };
+  globMatches, shapeMergeRules, forgeName, remoteIsRepo, Forge, ForgeError, Forgejo, unreachableForGood, mergeRefusal, updateRefusal, summarizeChecks, lenientParse, retryDelay, isRetryable, nextLink, parseRemote, parseHostRemote, forkBranch };
