@@ -477,3 +477,20 @@ test('GitHub updates a branch by merging the target in, onto the head read; its 
   for (const [status, message, reason] of cases) assert.equal(updateRefusal('GITHUB', { status, body: JSON.stringify({ message }) }).reason, reason, message);
   assert.equal(updateRefusal('FORGEJO', { status: 0, message: 'socket hang up' }).reason, 'network');
 });
+
+test('a host that does not resolve is asked twice, not ten times, and the reason is in the error', async () => {
+  const { Forge: F } = require('../electron/review-forge');
+  const rules = require('../electron/review-rules');
+  let calls = 0;
+  const dns = new F({ fetch: async () => { calls++; throw new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo ENOTFOUND git.example.invalid'), { code: 'ENOTFOUND' }) }); }, sleep: async () => {} });
+  await assert.rejects(dns.send('https://git.example.invalid/api/v1/version', { context: 'erp' }), (error) => /fetch failed \(ENOTFOUND\)/.test(error.message));
+  assert.equal(calls, 2);
+  assert.match(rules.readableError('[erp] fetch failed (ENOTFOUND)'), /name does not resolve/);
+  assert.match(rules.readableError('[erp] net::ERR_CERT_AUTHORITY_INVALID'), /certificate is not trusted/);
+
+  // A dropped connection may well work the next time: still retried.
+  calls = 0;
+  const reset = new F({ fetch: async () => { calls++; throw new TypeError('fetch failed', { cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) }); }, sleep: async () => {} });
+  await assert.rejects(reset.send('https://git.example.com/x', { attempts: 4 }));
+  assert.equal(calls, 4);
+});

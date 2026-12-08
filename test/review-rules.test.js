@@ -335,6 +335,7 @@ test('prompts carry the range, the depth and the rules, and schemas are strict a
 
 test('a failed read is said in words a person can act on', () => {
   assert.match(R.readableError('[billing-ms · vkarp/billing-ms] HTTP 404 — {"type":"error"}'), /^Not found: the repository does not exist, or the token cannot see it\.$/);
+  assert.equal(R.readableError('[x] HTTP 404 — {}\nWhy: The repository is there, but its pull requests are turned off: enable them in its Settings → Units.'), 'Not found — The repository is there, but its pull requests are turned off: enable them in its Settings → Units.', 'the reason the forge gave for a 404, when it was asked');
   assert.match(R.readableError('[x] HTTP 401 after 10 attempts — nope'), /rate-limits, so retry before replacing the token/);
   assert.match(R.readableError('[x] HTTP 401 — bad token\n\nThe token was refused'), /wrong, expired or revoked/);
   assert.match(R.readableError('[x] HTTP 403 — API rate limit exceeded'), /Rate limited/);

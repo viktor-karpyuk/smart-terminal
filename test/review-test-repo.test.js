@@ -70,3 +70,28 @@ test('a repository that reads but whose pull requests do not: a mirror, the unit
   const on = server({ '/api/v1/repos/kubrik/erp-be': { full_name: 'kubrik/erp-be', has_pull_requests: true } });
   assert.match(await on.forge.of(repo).notFoundReason(), /token may lack read on issues/);
 });
+
+/* A list read that answers 404 asks the forge why, and keeps the answer with the error, so the repository list can say it. */
+const { ReviewEngine } = require('../electron/review-engine');
+const rules = require('../electron/review-rules');
+
+test('a 404 on reading the pull requests is stored with the forge\'s reason, and shown as it', async () => {
+  const repo = { id: 'r1', name: 'erp', provider: 'FORGEJO', baseUrl: 'https://git.example.com', owner: 'kubrik', slug: 'erp-be', token: 't' };
+  let stored = null;
+  const notFound = Object.assign(new Error('[erp · kubrik/erp-be] HTTP 404 — {"message":"The target couldn\'t be found."}'), { status: 404 });
+  const forge = { listOpen: async () => { throw notFound; }, notFoundReason: async () => 'The repository is there, but its pull requests are turned off: enable them in its Settings → Units.' };
+  const self = {
+    requireRepo: () => repo, leftBehind: () => false, changed() {},
+    forge: { of: () => forge },
+    store: { prMeta: () => null, prs: () => [], repo: () => repo, setReadError: (id, message) => { stored = message; } },
+  };
+  await assert.rejects(ReviewEngine.prototype.refreshPrs.call(self, 'r1', { force: true }), (error) => error === notFound);
+  assert.match(stored, /HTTP 404[\s\S]*\nWhy: The repository is there, but its pull requests are turned off/);
+  assert.equal(rules.readableError(stored), 'Not found — The repository is there, but its pull requests are turned off: enable them in its Settings → Units.');
+
+  // Another failure is stored as it came.
+  const down = Object.assign(new Error('[erp] HTTP 502 — bad gateway'), { status: 502 });
+  forge.listOpen = async () => { throw down; };
+  await assert.rejects(ReviewEngine.prototype.refreshPrs.call(self, 'r1', { force: true }));
+  assert.equal(stored, '[erp] HTTP 502 — bad gateway');
+});

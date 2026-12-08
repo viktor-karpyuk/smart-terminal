@@ -422,12 +422,19 @@ class ReviewEngine {
     const cachedRows = this.store.prs(repoId, { states: ['OPEN'] });
     const needBody = cachedRows.some((pr) => !pr.createdOn);
     let result;
+    const forge = this.forge.of(repo);
     try {
-      result = await this.forge.of(repo).listOpen({ etag: needBody ? null : meta?.etag });
+      result = await forge.listOpen({ etag: needBody ? null : meta?.etag });
     } catch (error) {
       // Failed against a forge it has since left: not this repository's error any more.
       if (this.store.repo(repoId)?.provider !== repo.provider) throw error;
-      this.store.setReadError(repoId, String(error?.message ?? error));
+      let said = String(error?.message ?? error);
+      // A 404 is a missing repository, a token that cannot see it, or pull requests turned off: the forge is asked which, so the list can say it.
+      if (Number(error?.status) === 404 && typeof forge.notFoundReason === 'function') {
+        const why = await forge.notFoundReason().catch(() => null);
+        if (why) said += `\nWhy: ${why}`;
+      }
+      this.store.setReadError(repoId, said);
       this.changed(repoId);
       throw error;
     }

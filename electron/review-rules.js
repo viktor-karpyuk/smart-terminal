@@ -1849,11 +1849,17 @@ function slug(name) {
 function readableError(message) {
   const text = String(message ?? '');
   const status = /HTTP (\d{3})/.exec(text)?.[1];
-  if (status === '404') return 'Not found: the repository does not exist, or the token cannot see it.';
+  if (status === '404') {
+    // The forge's own account of a 404, when it was asked for one (see Forgejo.notFoundReason).
+    const why = /\nWhy: (.+)/.exec(text)?.[1];
+    return why ? `Not found — ${why}` : 'Not found: the repository does not exist, or the token cannot see it.';
+  }
   if (status === '401') return /Bitbucket does not necessarily|after \d+ attempts/.test(text) ? 'Authentication failed. Bitbucket also answers 401 when it rate-limits, so retry before replacing the token.' : 'Authentication failed: the token is wrong, expired or revoked.';
   if (status === '403') return /rate limit/i.test(text) ? 'Rate limited by the provider. Try again in a few minutes.' : 'The token is not allowed to do that.';
   if (status === '429') return 'Rate limited by the provider. Try again in a few minutes.';
   if (status && status.startsWith('5')) return `The provider failed (HTTP ${status}). Usually temporary.`;
+  if (/ENOTFOUND|ERR_NAME_NOT_RESOLVED/i.test(text)) return 'The server\'s name does not resolve: check its address in the repository, or the VPN it needs.';
+  if (/ERR_CERT_|CERT_HAS_EXPIRED|SELF_SIGNED|UNABLE_TO_VERIFY_LEAF|ERR_TLS_CERT/i.test(text)) return 'The server\'s certificate is not trusted (expired, self-signed or for another name): nothing was sent to it.';
   if (/ENOTFOUND|ECONNREFUSED|ETIMEDOUT|fetch failed|network|timeout/i.test(text)) return 'Could not reach the provider. Check the connection.';
   return text.replace(/^\[[^\]]*\]\s*/, '').split('\n')[0].slice(0, 200) || 'It failed without saying why.';
 }
