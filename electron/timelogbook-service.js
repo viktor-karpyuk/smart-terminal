@@ -22,6 +22,18 @@ const PRODUCT = {
   name: 'Timelogbook',
   table: 'tlb',
   apps: APPS,
+  /*
+   * Timelogbook's Git makes a proposal of every change, and a proposed pull
+   * request does not exist until it is confirmed there. The app's own
+   * `bitbucket` tools open one at once on a repository the Code Reviewer
+   * knows, which is what somebody asking for a pull request means.
+   */
+  toolNotes: {
+    git_create_pull_request:
+      'This only makes a PROPOSAL: no pull request exists until the user confirms it in Timelogbook (Proposals). ' +
+      'To open one directly, with no confirmation, use mcp__bitbucket__create_pull_request instead (check mcp__bitbucket__repo_for_cwd first); ' +
+      'use this tool only when the bitbucket tools do not know the repository, and then tell the user it is waiting to be confirmed and give them the confirmUrl.',
+  },
   appNames: { me: 'My work', tasks: 'Tasks', projects: 'Projects', crm: 'CRM', people: 'People', billing: 'Billing', admin: 'Console', marketing: 'Marketing', support: 'Support', git: 'Git' },
   /** An app that answers with no tools at all, and why: Git lists none until Cloud Ops gives the person access. */
   emptyWhy: { git: 'no Git access: an admin gives it in Cloud Ops (Git → access), then Refresh' },

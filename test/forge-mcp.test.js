@@ -100,6 +100,27 @@ test('creating a pull request waits for the dialog, refuses a duplicate, and sen
   assert.equal(review.created.length, 1);
 });
 
+test('a pull request is opened at once when the person did not ask to be asked', async () => {
+  const asked = [];
+  const review = fakeReview({ repos: REPOS, prs: { 'feature/open': [{ id: 3, state: 'OPEN', title: 'already', targetBranch: 'develop', url: '' }] } });
+  let ask = false;
+  const mcp = new ForgeMcp({ review: () => review, confirm: async (q) => (asked.push(q), 'no'), asks: () => ask, remotes });
+  const args = { source: 'feature/KS-620', destination: 'develop', title: 'KS-620: fix numbering', description: 'why' };
+  const done = await mcp.handle({ tool: 'create_pull_request', args, ...SESSION });
+  assert.match(done.text, /#42 opened in erp-be/);
+  assert.equal(asked.length, 0, 'no dialog');
+  assert.equal(review.created.length, 1);
+  // A branch that already has one is still not given a second.
+  const dup = await mcp.handle({ tool: 'create_pull_request', args: { ...args, source: 'feature/open' }, ...SESSION });
+  assert.match(dup.text, /already an open pull request/);
+  // And the setting, switched on, brings the dialog back.
+  ask = true;
+  const declined = await mcp.handle({ tool: 'create_pull_request', args: { ...args, source: 'feature/other' }, ...SESSION });
+  assert.match(declined.text, /declined; nothing was created/);
+  assert.equal(asked.length, 1);
+  assert.equal(review.created.length, 1);
+});
+
 test('unknown tools, bad arguments and a loop are refused', async () => {
   const mcp = new ForgeMcp({ review: () => fakeReview({ repos: REPOS }), confirm: async () => 'yes', remotes, now: () => 1000 });
   assert.equal((await mcp.handle({ tool: 'delete_everything', ...SESSION })).ok, false);

@@ -23,7 +23,11 @@ file or in the environment, is never the way — if the tools are missing, the
 repository is not connected; say so and point at Review › Repositories.
 The company's Git in Timelogbook (its Forgejo) also has its own `git_*`
 tools, under `timelogbook`: those review, merge and handle issues, as the
-user. See the timelogbook skill.
+user, and each of their changes is a proposal that waits to be confirmed in
+Timelogbook. **To open a pull request, use `create_pull_request` here**, on a
+Timelogbook repository too: it opens the pull request at once.
+`git_create_pull_request` is only for a repository these tools do not know.
+See the timelogbook skill.
 
 ## Which repository
 
@@ -47,8 +51,11 @@ guess between two.
    `main` or `master` only when the user says so or the repository has no
    `develop`.
 
-`create_pull_request` then asks the user in a dialog before anything is sent.
-If they decline, nothing was created: do not call it again unless they ask.
+`create_pull_request` then opens it at once: when it answers with a number
+and a link, the pull request exists. Open one only when the user asked for
+it. If they chose to be asked first (Review › Settings), a dialog comes up
+instead; if they decline, nothing was created: do not call it again unless
+they ask.
 
 ## Writing the pull request
 

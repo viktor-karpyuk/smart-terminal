@@ -260,12 +260,16 @@ class KeyMcpService {
    */
   offered(app, tool) {
     const named = tool.name.startsWith(`${app}_`);
+    const name = named ? tool.name : `${app}_${tool.name}`;
+    const described = named ? tool.description : `${this.product.appNames[app] ?? app}: ${tool.description ?? ''}`;
+    // What this app knows about a tool that its server does not say: read with the tool itself, where a skill may never be opened.
+    const note = this.product.toolNotes?.[name];
     return {
       ...tool,
-      name: named ? tool.name : `${app}_${tool.name}`,
+      name,
       real: tool.name,
       app,
-      description: named ? tool.description : `${this.product.appNames[app] ?? app}: ${tool.description ?? ''}`,
+      description: note ? `${described ?? ''} ${note}`.trim() : described,
     };
   }
 

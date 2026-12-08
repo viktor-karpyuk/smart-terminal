@@ -302,6 +302,8 @@ class ReviewService {
       me: prefs['me.author'] ?? '',
       profileId: prefs['claude.profileId'] ?? '',
       notify: prefs['notify.enabled'] !== 'false',
+      // Whether a Claude session opening a pull request is put to the person first. Off unless asked for: the session was told to open it.
+      askBeforePr: prefs['sessions.pr.ask'] === 'true',
       autoEnabled: prefs['auto.enabled'] !== 'false',
       autoInterval: Number(prefs['auto.interval.minutes'] ?? 10),
       autoMax: Number(prefs['auto.max.per.cycle'] ?? 3),
@@ -2316,7 +2318,7 @@ class ReviewService {
       },
       saveSettings: (args) => {
         const input = args.settings ?? {};
-        const map = { language: 'review.language', me: 'me.author', profileId: 'claude.profileId', notify: 'notify.enabled', autoEnabled: 'auto.enabled', autoInterval: 'auto.interval.minutes', autoMax: 'auto.max.per.cycle', autoFixBudget: 'fix.auto.budget.usd', autoFixMax: 'fix.auto.max.per.review', followUpDays: 'followup.days', asideWidth: 'ui.asideWidth', wrapLines: 'ui.wrapLines', diffLayout: 'ui.diffLayout', diffFont: 'ui.diffFont', uiFont: 'ui.font', announceChannel: 'announce.channel', announceEnabled: 'announce.enabled', announcePublished: 'announce.published', escalateChannel: 'escalate.channel', watchEnabled: 'auto.watch', watchSeconds: 'auto.watch.seconds' };
+        const map = { language: 'review.language', me: 'me.author', profileId: 'claude.profileId', notify: 'notify.enabled', askBeforePr: 'sessions.pr.ask', autoEnabled: 'auto.enabled', autoInterval: 'auto.interval.minutes', autoMax: 'auto.max.per.cycle', autoFixBudget: 'fix.auto.budget.usd', autoFixMax: 'fix.auto.max.per.review', followUpDays: 'followup.days', asideWidth: 'ui.asideWidth', wrapLines: 'ui.wrapLines', diffLayout: 'ui.diffLayout', diffFont: 'ui.diffFont', uiFont: 'ui.font', announceChannel: 'announce.channel', announceEnabled: 'announce.enabled', announcePublished: 'announce.published', escalateChannel: 'escalate.channel', watchEnabled: 'auto.watch', watchSeconds: 'auto.watch.seconds' };
         for (const [field, key] of Object.entries(map)) {
           if (!(field in input)) continue;
           const value = input[field];
