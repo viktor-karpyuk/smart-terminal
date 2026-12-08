@@ -448,7 +448,22 @@ function Frame({
         return;
       }
 
-      const args = (message.args ?? {}) as Record<string, unknown>;
+      let args = (message.args ?? {}) as Record<string, unknown>;
+      if (name.startsWith('db.') && typeof args.id === 'string') {
+        /*
+         * What a question says about a connection — what it is called, whether
+         * it is production, which engine reads the SQL — is the app's to say.
+         * A panel that left out `production: true`, or named the wrong engine
+         * so a `#` hid a DROP, would otherwise decide what nobody is asked.
+         */
+        try {
+          const facts = (await window.api.rdb.call('overview', {})) as { connections?: Array<{ id: string; name: string; production: boolean; engine: string }> };
+          const known = facts?.connections?.find((one) => one.id === args.id);
+          if (known) args = { ...args, connectionName: known.name, production: known.production === true, engine: known.engine };
+        } catch {
+          // The call itself will say what is wrong.
+        }
+      }
       const question = needsConsent(name, args);
       /*
        * A batch is asked about once. The panel names the batch; the first call

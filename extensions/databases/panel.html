@@ -115,7 +115,9 @@
   table.grid tr.fresh td { background: color-mix(in srgb, var(--ok) 10%, transparent); }
   table.grid tr.picked td.n { background: var(--accent-soft); color: var(--text); }
   table.grid tr:hover td { background-image: linear-gradient(color-mix(in srgb, var(--text) 4%, transparent), color-mix(in srgb, var(--text) 4%, transparent)); }
-  table.grid td input.cell { width: 100%; min-width: 120px; min-height: 0; padding: 0; border: 0; outline: 0; background: transparent; font: inherit; color: var(--text); }
+  table.grid td textarea.cell { display: block; width: 100%; min-width: 120px; min-height: 0; padding: 0; border: 0; outline: 0; background: transparent; font: inherit; color: var(--text); resize: none; overflow: hidden; white-space: pre; }
+  table.grid td textarea.cell.multi { min-width: 260px; overflow: auto; background: var(--bg-elevated); }
+  .gridbox:focus { outline: none; }
   .peek { flex: none; max-height: 30%; overflow: auto; border-top: 1px solid var(--border); background: var(--bg-panel); padding: 6px 10px; }
   .peek pre { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-family: ui-monospace, Menlo, monospace; }
   .status { display: flex; align-items: center; gap: 12px; padding: 4px 10px; border-top: 1px solid var(--border); color: var(--text-dim); background: var(--bg-panel); flex: none; min-height: 26px; white-space: nowrap; overflow: hidden; }
@@ -803,6 +805,118 @@
     var qualifier = match && match[1] ? match[1] : '';
     if (!word && !qualifier) return { word: '', qualifier: '', start: caret };
     return { word: word, qualifier: qualifier, start: caret - word.length };
+  }
+
+  /**
+   * Where each statement of a script begins and ends, read the way the app
+   * reads it before sending (electron/rdb-sql.js): quotes, comments, MySQL's
+   * backslashes and DELIMITER, PostgreSQL's E'…' and $tag$, and the BEGIN … END
+   * of a routine, whose semicolons end nothing. Not the same as sqlTokens,
+   * which only colours: running "the statement at the caret" from inside a
+   * procedure body would otherwise run one line of it.
+   */
+  function statementBounds(text, engine) {
+    var source = String(text == null ? '' : text);
+    var mysql = engine === 'mysql';
+    var dollars = !mysql && engine !== 'sqlite';
+    var out = [];
+    var bare = '';
+    var from = 0;
+    var i = 0;
+    var delimiter = ';';
+    function inBody() {
+      if (!/^\s*CREATE\b[\s\S]*?\b(TRIGGER|PROCEDURE|FUNCTION|EVENT)\b/i.test(bare)) return false;
+      var opens = (bare.match(/\b(BEGIN|CASE)\b/gi) || []).length;
+      var closes = (bare.match(/\bEND\b(?!\s+(IF|LOOP|WHILE|REPEAT)\b)/gi) || []).length;
+      return opens > closes;
+    }
+    // Each as [from, end, how long its delimiter was], so a `//` that ended it is not run with it.
+    function push(end, cut) { out.push([from, end, cut]); from = end; bare = ''; }
+    while (i < source.length) {
+      var ch = source[i];
+      var two = source.slice(i, i + 2);
+      if (mysql && !bare.trim() && /^DELIMITER[ \t]/i.test(source.slice(i, i + 10))) {
+        var lineEnd = source.indexOf('\n', i);
+        if (lineEnd === -1) lineEnd = source.length;
+        var chosen = source.slice(i + 10, lineEnd).trim().split(/\s+/)[0];
+        if (chosen) delimiter = chosen;
+        i = lineEnd;
+        from = i;
+        bare = '';
+        continue;
+      }
+      if (two === '--' || (ch === '#' && mysql)) { var nl = source.indexOf('\n', i); i = nl === -1 ? source.length : nl; bare += ' '; continue; }
+      if (two === '/*') { var close = source.indexOf('*/', i + 2); i = close === -1 ? source.length : close + 2; bare += ' '; continue; }
+      var escaped = dollars && (ch === 'E' || ch === 'e') && source[i + 1] === "'" && !/[A-Za-z0-9_$]/.test(source[i - 1] || '');
+      if (ch === "'" || ch === '"' || ch === '`' || escaped) {
+        var quote = escaped ? "'" : ch;
+        var back = (mysql && quote !== '`') || escaped;
+        var end = (escaped ? i + 1 : i) + 1;
+        while (end < source.length) {
+          if (back && source[end] === '\\' && end + 1 < source.length) { end += 2; continue; }
+          if (source[end] === quote) { if (source[end + 1] === quote) { end += 2; continue; } break; }
+          end += 1;
+        }
+        i = Math.min(source.length, end + 1);
+        bare += "''";
+        continue;
+      }
+      if (ch === '$' && dollars && !/[A-Za-z0-9_$]/.test(source[i - 1] || '')) {
+        var tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(source.slice(i, i + 64));
+        if (tag) { var shut = source.indexOf(tag[0], i + tag[0].length); i = shut === -1 ? source.length : shut + tag[0].length; bare += "''"; continue; }
+      }
+      if (delimiter !== ';' && source.slice(i, i + delimiter.length) === delimiter) { i += delimiter.length; push(i, delimiter.length); continue; }
+      if (ch === ';' && delimiter === ';') {
+        i += 1;
+        if (inBody()) { bare += ';'; continue; }
+        push(i, 1);
+        continue;
+      }
+      bare += ch;
+      i += 1;
+    }
+    out.push([from, source.length, 0]);
+    return out;
+  }
+
+  /**
+   * The statement the caret is in. A caret in the blank after a statement —
+   * where it is left after typing one — belongs to that statement.
+   */
+  function statementAt(text, caret, engine) {
+    var source = String(text == null ? '' : text);
+    var trimmed = statementBounds(source, engine).map(function (one) {
+      var piece = source.slice(one[0], one[1] - one[2]);
+      // What comes before the statement's first word — blank lines, a comment left after the last one — is not run, and not selected.
+      var lead = /^(?:\s+|--[^\n]*|\/\*[\s\S]*?\*\/)*/.exec(piece)[0].length;
+      var body = piece.slice(lead).replace(/[\s;]+$/, '');
+      return { from: one[0] + lead, to: one[0] + lead + body.length, end: one[1], blank: !body.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, '').trim() };
+    });
+    var at = -1;
+    trimmed.forEach(function (one, index) { if (at < 0 && caret <= one.end) at = index; });
+    if (at < 0) at = trimmed.length - 1;
+    var found = trimmed[at];
+    if (found.blank) {
+      while (at > 0 && trimmed[at].blank) at -= 1;
+      found = trimmed[at];
+    } else if (caret < found.from && at > 0 && !trimmed[at - 1].blank && source.slice(trimmed[at - 1].to, caret).indexOf('\n\n') < 0) {
+      // Just after a semicolon, on the same stretch of lines: still the statement it ended.
+      found = trimmed[at - 1];
+    }
+    if (!found || found.blank) return null;
+    return { from: found.from, to: found.to, sql: source.slice(found.from, found.to) };
+  }
+
+  /** Lines commented out with `--`, or back in when every one of them already is. */
+  function toggleComment(lines) {
+    var filled = lines.filter(function (line) { return line.trim(); });
+    var all = filled.length > 0 && filled.every(function (line) { return /^\s*--/.test(line); });
+    var indent = Math.min.apply(null, filled.map(function (line) { return line.length - line.replace(/^\s+/, '').length; }).concat([1e9]));
+    return lines.map(function (line) {
+      if (!line.trim()) return line;
+      if (all) return line.replace(/^(\s*)-- ?/, '$1');
+      return line.slice(0, indent) + '-- ' + line.slice(indent);
+    });
   }
 
   /**
@@ -1694,6 +1808,21 @@
     return { d: 'M' + x1 + ' ' + y1 + ' C' + (x1 + bend) + ' ' + y1 + ' ' + (x2 + bend) + ' ' + y2 + ' ' + x2 + ' ' + y2, x: x2, y: y2, fx: x1, fy: y1 };
   }
 
+  /**
+   * The statement that drops one constraint, as its engine says it — or
+   * nothing, where it cannot be said: a primary key is the designer's, and a
+   * SQLite constraint is part of the table's definition and goes only with it.
+   */
+  function dropConstraintFor(engine, target, constraint) {
+    var type = String(constraint.type || '').toUpperCase();
+    if (engine === 'postgres') return 'ALTER TABLE ' + target + ' DROP CONSTRAINT ' + qi(engine, constraint.name);
+    if (engine !== 'mysql' || type === 'PRIMARY KEY') return '';
+    if (type === 'FOREIGN KEY') return 'ALTER TABLE ' + target + ' DROP FOREIGN KEY ' + qi(engine, constraint.name);
+    if (type === 'UNIQUE') return 'ALTER TABLE ' + target + ' DROP INDEX ' + qi(engine, constraint.name);
+    if (type === 'CHECK') return 'ALTER TABLE ' + target + ' DROP CHECK ' + qi(engine, constraint.name);
+    return '';
+  }
+
   /** What the terminal entry of a menu is called, by engine. */
   function shellLabel(engine) {
     return engine === 'postgres' ? 'Open psql here' : engine === 'mysql' ? 'Open a mysql shell here' : 'Open sqlite3 on this file';
@@ -1954,7 +2083,7 @@
             menu: function () {
               return [
                 { label: 'Open', run: function () { openSaved(saved); } },
-                { label: 'Delete', danger: true, run: function () { call('deleteQuery', { id: saved.id }).then(function (data) { state.saved = data.saved || []; drawTree(); }, fail); } }
+                { label: 'Delete…', danger: true, run: function () { call('deleteQuery', { id: saved.id, name: saved.name }).then(function (data) { state.saved = data.saved || []; drawTree(); }, fail); } }
               ];
             }
           }));
@@ -2078,6 +2207,8 @@
       { label: 'Refresh', run: function () { forget(conn.id); state.open['c:' + conn.id] = true; drawTree(); } },
       { sep: true },
       { label: 'Edit connection…', run: function () { openForm(conn); } },
+      // Everything but the password, which this panel never had: it is typed again, or the copy goes without one.
+      { label: 'Duplicate…', run: function () { openForm(Object.assign({}, conn, { id: null, copyOf: conn.id, name: conn.name + ' (copy)' }), true); } },
       { label: 'Disconnect', run: function () { call('disconnect', { id: conn.id }).then(function () { forget(conn.id); delete state.open['c:' + conn.id]; drawTree(); markLive(); }, fail); } },
       { label: 'Forget connection…', danger: true, run: function () {
         call('deleteConnection', { id: conn.id, connectionName: conn.name }).then(function () {
@@ -2273,6 +2404,7 @@
     // A routine frozen on a line is holding two connections on the server: closing the tab lets it go.
     if (tab.kind === 'debug' && tab.token) host.call('db.debugStop', { id: tab.conn, token: tab.token }).then(function () {}, function () {});
     clearTimeout(tab.timer);
+    clearInterval(tab.ticking);
     if (tab.el) tab.el.remove();
     var index = state.tabs.indexOf(tab);
     state.tabs.splice(index, 1);
@@ -2300,7 +2432,8 @@
         class: 'tab' + (tab.id === state.active ? ' on' : ''),
         title: (conn ? conn.name + (tab.database ? ' · ' + tab.database : '') + ' · ' : '') + tab.title,
         onclick: function () { show(tab.id); },
-        onauxclick: function (event) { if (event.button === 1) closeTab(tab); }
+        onauxclick: function (event) { if (event.button === 1) closeTab(tab); },
+        oncontextmenu: tab.kind === 'home' ? null : function (event) { event.preventDefault(); openMenu(event.clientX, event.clientY, tabMenu(tab, event)); }
       },
         conn ? h('span', { class: 'eng ' + conn.engine, text: ENGINES[conn.engine].short }) : null,
         h('span', { class: 'nm', text: (dirty ? '● ' : '') + tab.title }),
@@ -2314,6 +2447,28 @@
       if (!conn) { openForm(null); return; }
       openQuery(conn, tab && tab.conn === conn.id && tab.database ? tab.database : conn.engine === 'sqlite' ? 'main' : conn.database, '');
     } }));
+  }
+
+  /** What a tab's own menu offers: closing it, the others, the ones after it — and naming a query tab. */
+  function tabMenu(tab, event) {
+    var index = state.tabs.indexOf(tab);
+    var others = state.tabs.filter(function (one) { return one !== tab; });
+    var after = state.tabs.slice(index + 1);
+    // A table with unsaved changes stays: closing it from here would lose them without a word.
+    var closeAll = function (list) { list.slice().forEach(function (one) { if (state.tabs.indexOf(one) >= 0) closeTab(one); }); };
+    var items = [
+      { label: 'Close', run: function () { closeTab(tab); } },
+      others.length ? { label: 'Close the others', run: function () { closeAll(others); } } : null,
+      after.length ? { label: 'Close the ones to the right', run: function () { closeAll(after); } } : null
+    ];
+    if (tab.kind === 'query') {
+      var input = h('input', { type: 'text', value: tab.title, placeholder: 'A name for this tab', onkeydown: function (event2) {
+        if (event2.key === 'Enter' && input.value.trim()) { tab.title = input.value.trim().slice(0, 60); closeMenu(); drawTabs(); rememberSoon(); }
+      } });
+      items.push({ sep: true }, { head: 'Rename' }, { el: input });
+      setTimeout(function () { input.focus(); input.select(); }, 0);
+    }
+    return items;
   }
 
   function addHome() {
@@ -2568,15 +2723,23 @@
     var peek = h('div', { class: 'peek', hidden: true });
     var head = h('tr', {}, h('th', { class: 'n', text: '#' }));
     columns.forEach(function (column, c) {
-      var sort = opts.sort && opts.sort.column === c ? (opts.sort.desc ? ' ▼' : ' ▲') : '';
+      var sort = opts.sort && opts.sort.column === c ? (opts.sort.desc ? ' ▼' : ' ▲') : opts.sortMore && opts.sortMore[c] ? ' ' + opts.sortMore[c] : '';
       head.appendChild(h('th', {
         class: opts.onSort ? 'sortable' : '',
-        title: column.name + (column.type ? ' · ' + column.type : ''),
-        onclick: opts.onSort ? function () { opts.onSort(c); } : null
+        title: column.name + (column.type ? ' · ' + column.type : '') + (opts.onSort && opts.multiSort ? '\nClick to sort; shift-click to sort by it as well' : ''),
+        onclick: opts.onSort ? function (event) { opts.onSort(c, event); } : null
       }, (opts.keys && opts.keys[column.name] ? h('span', { class: 'key', text: '⚷ ' }) : null), column.name + sort, h('span', { class: 'ty', text: column.type || ' ' })));
     });
     var table = h('table', { class: 'grid' }, h('thead', {}, head), body);
-    var box = h('div', { class: 'gridbox' }, table);
+    // Focusable, so the arrows move the selected cell and ⌘C copies it.
+    var box = h('div', { class: 'gridbox', tabindex: '0' }, table);
+
+    function rowAt(position) { return opts.order ? opts.order[position] : position; }
+    function positionOf(r) {
+      if (!opts.order) return r;
+      for (var i = 0; i < opts.order.length; i += 1) if (opts.order[i] === r) return i;
+      return -1;
+    }
 
     function paintCell(td, r, c) {
       var value = opts.value(r, c);
@@ -2608,7 +2771,7 @@
     function more() {
       var until = Math.min(total, shown + CHUNK);
       var fragment = document.createDocumentFragment();
-      for (; shown < until; shown += 1) fragment.appendChild(rowEl(opts.order ? opts.order[shown] : shown, shown));
+      for (; shown < until; shown += 1) fragment.appendChild(rowEl(rowAt(shown), shown));
       body.appendChild(fragment);
     }
 
@@ -2635,25 +2798,56 @@
       if (opts.onSelect) opts.onSelect(r, c);
     }
 
+    /** Move the selected cell by rows and columns, drawing more rows when it walks past the ones drawn. */
+    function step(dr, dc) {
+      if (!total || !columns.length) return;
+      var position = selected ? positionOf(selected.r) : -1;
+      var c = selected ? selected.c : 0;
+      position = Math.max(0, Math.min(total - 1, position < 0 ? 0 : position + dr));
+      c = Math.max(0, Math.min(columns.length - 1, c + dc));
+      while (shown <= position) more();
+      var r = rowAt(position);
+      select(r, c);
+      var td = cellOf(r, c);
+      if (td && td.scrollIntoView) td.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+
+    /**
+     * A cell, changed in place. A text area rather than an input: a value with a
+     * line break in it would lose the break to an input just by being opened
+     * and left. Enter keeps it, ⇧↵ or ⌥↵ starts a new line, Esc lets it be, and
+     * ⌘⌫ makes it NULL.
+     */
     function edit(td, r, c) {
-      if (!opts.canEdit || !opts.canEdit(r, c) || td.querySelector('input')) return;
+      if (!opts.canEdit || !opts.canEdit(r, c) || td.querySelector('textarea')) return;
       var value = opts.value(r, c);
-      var input = h('input', { class: 'cell', type: 'text', value: value === null || value === undefined ? '' : value, spellcheck: 'false' });
+      // A text area keeps line breaks as \n alone: what it shows is compared with that, or a CRLF would count as a change.
+      var start = value === null || value === undefined ? '' : String(value).replace(/\r\n/g, '\n');
+      var lines = String(start).split('\n').length;
+      var input = h('textarea', { class: 'cell' + (lines > 1 ? ' multi' : ''), rows: String(Math.min(8, lines)), spellcheck: 'false', wrap: 'off' });
+      input.value = start;
       var done = false;
-      function finish(next, keep) {
+      function finish(next, keep, leaving) {
         if (done) return;
         done = true;
         if (keep) opts.onEdit(r, c, next);
         paintCell(td, r, c);
+        // Back to the grid after a key; after a click elsewhere, focus stays where it went.
+        if (!leaving) box.focus();
       }
       input.addEventListener('keydown', function (event) {
         event.stopPropagation();
-        if (event.key === 'Enter') { event.preventDefault(); finish(input.value, true); }
+        if (event.key === 'Enter' && (event.shiftKey || event.altKey)) {
+          event.preventDefault();
+          input.setRangeText('\n', input.selectionStart, input.selectionEnd, 'end');
+          input.rows = Math.min(8, input.value.split('\n').length);
+          input.classList.add('multi');
+        } else if (event.key === 'Enter') { event.preventDefault(); finish(input.value, true); }
         else if (event.key === 'Escape') { event.preventDefault(); finish(null, false); }
         // An empty cell is an empty string. NULL has to be said: ⌘⌫ or Ctrl+Backspace.
         else if (event.key === 'Backspace' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); finish(null, true); }
       });
-      input.addEventListener('blur', function () { finish(input.value, input.value !== (value === null || value === undefined ? '' : value)); });
+      input.addEventListener('blur', function () { finish(input.value, input.value !== start, true); });
       td.textContent = '';
       td.appendChild(input);
       input.focus();
@@ -2662,14 +2856,15 @@
 
     body.addEventListener('click', function (event) {
       var td = event.target.closest ? event.target.closest('td') : null;
-      if (!td) return;
+      if (!td || td.querySelector('textarea')) return;
       var r = Number(td.parentNode.getAttribute('data-r'));
       if (td.classList.contains('n')) {
         if (!opts.onPick) return;
         if (event.shiftKey && lastPicked !== null) {
-          var from = Math.min(lastPicked, r);
-          var to = Math.max(lastPicked, r);
-          for (var i = from; i <= to; i += 1) picked[i] = true;
+          // A range is a range of what is on the screen, in the order it is on the screen.
+          var from = Math.min(positionOf(lastPicked), positionOf(r));
+          var to = Math.max(positionOf(lastPicked), positionOf(r));
+          for (var i = from; i <= to; i += 1) picked[rowAt(i)] = true;
         } else if (picked[r]) delete picked[r];
         else picked[r] = true;
         lastPicked = r;
@@ -2684,6 +2879,40 @@
       var td = event.target.closest ? event.target.closest('td') : null;
       if (!td || td.classList.contains('n')) return;
       edit(td, Number(td.parentNode.getAttribute('data-r')), Number(td.getAttribute('data-c')));
+    });
+    body.addEventListener('contextmenu', function (event) {
+      var td = event.target.closest ? event.target.closest('td') : null;
+      if (!td || td.classList.contains('n') || td.querySelector('textarea') || !opts.cellMenu) return;
+      event.preventDefault();
+      var r = Number(td.parentNode.getAttribute('data-r'));
+      var c = Number(td.getAttribute('data-c'));
+      select(r, c);
+      openMenu(event.clientX, event.clientY, opts.cellMenu(r, c, Object.keys(picked).map(Number)));
+    });
+    box.addEventListener('keydown', function (event) {
+      if (event.target !== box) return;
+      var mod = event.metaKey || event.ctrlKey;
+      if (event.key === 'ArrowDown') { event.preventDefault(); step(1, 0); }
+      else if (event.key === 'ArrowUp') { event.preventDefault(); step(-1, 0); }
+      else if (event.key === 'ArrowRight' || (event.key === 'Tab' && !event.shiftKey)) { event.preventDefault(); step(0, 1); }
+      else if (event.key === 'ArrowLeft' || (event.key === 'Tab' && event.shiftKey)) { event.preventDefault(); step(0, -1); }
+      else if (event.key === 'PageDown') { event.preventDefault(); step(20, 0); }
+      else if (event.key === 'PageUp') { event.preventDefault(); step(-20, 0); }
+      else if (event.key === 'Escape' && Object.keys(picked).length) {
+        // Unpicking is the one thing Escape does here; the panel's own Escape (closing a menu) still runs.
+        picked = {};
+        lastPicked = null;
+        var drawn = body.children;
+        for (var d = 0; d < drawn.length; d += 1) paintRow(drawn[d], Number(drawn[d].getAttribute('data-r')));
+        if (opts.onPick) opts.onPick([]);
+      }
+      else if ((event.key === 'Enter' || event.key === 'F2') && selected) { event.preventDefault(); var td = cellOf(selected.r, selected.c); if (td) edit(td, selected.r, selected.c); }
+      else if (mod && (event.key === 'c' || event.key === 'C') && !event.shiftKey) {
+        // Rows picked by their number are copied whole, as lines of tab-separated cells; otherwise the one cell.
+        var rows = Object.keys(picked).map(Number);
+        if (rows.length) { event.preventDefault(); copy(rowsAsText('tsv', columns, rows.sort(function (a, b) { return positionOf(a) - positionOf(b); }).map(function (r) { return columns.map(function (_, c) { return opts.value(r, c); }); }))); }
+        else if (selected) { var value = opts.value(selected.r, selected.c); if (value !== undefined) { event.preventDefault(); copy(value === null ? '' : value); } }
+      }
     });
     box.addEventListener('scroll', function () {
       if (shown < total && box.scrollTop + box.clientHeight > box.scrollHeight - 400) more();
@@ -2712,18 +2941,86 @@
     };
   }
 
+  /**
+   * Rows as text to paste somewhere else: tab-separated for a spreadsheet, CSV,
+   * a Markdown table for a ticket, or JSON. NULL is nothing in the first two,
+   * the word in Markdown, and null in JSON.
+   */
+  function rowsAsText(format, columns, rows) {
+    var names = columns.map(function (column) { return column.name; });
+    if (format === 'json') {
+      return JSON.stringify(rows.map(function (row) { var out = {}; names.forEach(function (name, i) { out[name] = row[i] === undefined ? null : row[i]; }); return out; }), null, 2);
+    }
+    if (format === 'markdown') {
+      var esc = function (value) { return value === null || value === undefined ? 'NULL' : String(value).replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>'); };
+      return ['| ' + names.map(esc).join(' | ') + ' |', '|' + names.map(function () { return ' --- |'; }).join('')]
+        .concat(rows.map(function (row) { return '| ' + row.map(esc).join(' | ') + ' |'; })).join('\n');
+    }
+    if (format === 'csv') {
+      var cell = function (value) {
+        if (value === null || value === undefined) return '';
+        var text = String(value);
+        return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+      };
+      return [names.map(cell).join(',')].concat(rows.map(function (row) { return row.map(cell).join(','); })).join('\n');
+    }
+    // A tab or a line break inside a value would start a new cell or row, so those are written as spaces.
+    var flat = function (value) { return value === null || value === undefined ? '' : String(value).replace(/[\t\r\n]+/g, ' '); };
+    return [names.map(flat).join('\t')].concat(rows.map(function (row) { return row.map(flat).join('\t'); })).join('\n');
+  }
+
+  /** A condition that finds rows with this value in this column, typed the way a filter is typed. */
+  function filterFor(engine, column, value, not) {
+    var name = qi(engine, column);
+    if (value === null || value === undefined) return name + (not ? ' IS NOT NULL' : ' IS NULL');
+    var text = String(value);
+    var lit = engine === 'mysql' ? "'" + text.replace(/\\/g, '\\\\').replace(/'/g, "''") + "'" : "'" + text.replace(/'/g, "''") + "'";
+    return name + (not ? ' <> ' : ' = ') + lit;
+  }
+
   // ──────────────────────────────────────────────────────────────── tables ──
 
-  function openTable(conn, database, schema, name, sub) {
+  function openTable(conn, database, schema, name, sub, filter) {
     var key = tableKey(conn.id, database, schema, name);
     var found = null;
     state.tabs.forEach(function (tab) { if (tab.key === key) found = tab; });
     if (found) {
-      if (sub && found.sub !== sub) { found.sub = sub; if (found.mounted) drawTable(found); }
+      var refilter = filter !== undefined && found.page && found.page.where !== filter && !changeCount(pending(found));
+      if (refilter) { found.page.where = filter; found.page.draft = filter; found.page.offset = 0; found.data = null; }
+      if ((sub && found.sub !== sub) || refilter) { found.sub = sub || found.sub; if (found.mounted) drawTable(found); }
       show(found.id);
       return;
     }
-    addTab({ kind: 'table', key: key, title: name, conn: conn.id, database: database, schema: schema, name: name, sub: sub || 'data' });
+    var tab = { kind: 'table', key: key, title: name, conn: conn.id, database: database, schema: schema, name: name, sub: sub || 'data' };
+    if (filter) tab.page = { limit: 200, offset: 0, where: filter, draft: filter, orderBy: [] };
+    addTab(tab);
+  }
+
+  /** The order a header click asks for: one column, its way flipped, then none — or, with shift, that column added to or turned in the order already there. */
+  function nextOrder(orderBy, column, adding) {
+    var list = (orderBy || []).slice();
+    var at = -1;
+    list.forEach(function (one, index) { if (one.column === column) at = index; });
+    if (!adding) {
+      var current = list.length === 1 ? list[0] : null;
+      return current && current.column === column ? (current.desc ? [] : [{ column: column, desc: true }]) : [{ column: column, desc: false }];
+    }
+    if (at < 0) return list.concat([{ column: column, desc: false }]);
+    if (!list[at].desc) { list[at] = { column: column, desc: true }; return list; }
+    list.splice(at, 1);
+    return list;
+  }
+
+  /** Rows as INSERT statements for this engine, to paste into a script. */
+  function insertsFor(engine, schema, name, columns, rows) {
+    var target = qname(engine, schema, name);
+    var cols = columns.map(function (column) { return qi(engine, column.name); }).join(', ');
+    var lit = function (value) {
+      if (value === null || value === undefined) return 'NULL';
+      var text = String(value);
+      return engine === 'mysql' ? "'" + text.replace(/\\/g, '\\\\').replace(/'/g, "''") + "'" : "'" + text.replace(/'/g, "''") + "'";
+    };
+    return rows.map(function (row) { return 'INSERT INTO ' + target + ' (' + cols + ') VALUES (' + row.map(lit).join(', ') + ');'; }).join('\n');
   }
 
   var TABLE_REPORTS = { stats: 'tableStats', deps: 'dependencies', privs: 'privileges' };
@@ -2822,7 +3119,9 @@
     tab.loading = true;
     tab.rowsError = null;
     var page = tab.page;
-    var args = Object.assign(tableArgs(tab), { where: page.where, orderBy: page.orderBy, limit: page.limit, offset: page.offset });
+    // With no order asked for, pages are read in the order of the key: without one, the server may hand the same row to two pages and none to another.
+    var order = page.orderBy.length ? page.orderBy : (tab.meta && tab.meta.kind === 'table' ? tab.meta.key : []).map(function (column) { return { column: column, desc: false }; });
+    var args = Object.assign(tableArgs(tab), { where: page.where, orderBy: order, limit: page.limit, offset: page.offset, rowid: Boolean(tab.meta && tab.meta.keyFrom === 'rowid') });
     // What was asked, to tell an answer that is no longer the question: a filter corrected while the first was still being read.
     var askedFor = function () { return JSON.stringify([tab.page.where, tab.page.orderBy, tab.page.limit, tab.page.offset]); };
     var asked = askedFor();
@@ -2899,7 +3198,10 @@
     (data.clipped || []).forEach(function (key) { clipped[key] = true; });
     var keys = {};
     meta.key.forEach(function (column) { keys[column] = true; });
-    var sort = page.orderBy[0] ? { column: names.indexOf(page.orderBy[0].column), desc: page.orderBy[0].desc } : null;
+    var sort = page.orderBy.length === 1 ? { column: names.indexOf(page.orderBy[0].column), desc: page.orderBy[0].desc } : null;
+    // Sorted by several: each column says where it stands in the order, and which way.
+    var sortMore = {};
+    if (page.orderBy.length > 1) page.orderBy.forEach(function (one, index) { var c = names.indexOf(one.column); if (c >= 0) sortMore[c] = (index + 1) + (one.desc ? '▼' : '▲'); });
     var saveBtn = h('button', { class: 'btn primary', text: 'Save', onclick: save });
     var discardBtn = h('button', { class: 'btn', text: 'Discard', onclick: function () { tab.edits = {}; tab.deleted = {}; tab.added = []; drawTable(tab); drawTabs(); } });
     var deleteBtn = h('button', { class: 'btn danger', text: 'Delete rows', disabled: true, onclick: function () {
@@ -2951,7 +3253,8 @@
       },
       rowClass: function (r) { return r >= data.rows.length ? 'fresh' : tab.deleted[r] ? 'gone' : ''; },
       isClipped: function (r, c) { return Boolean(clipped[r + ':' + c]); },
-      canEdit: function (r, c) { return editable && !clipped[r + ':' + c] && !tab.deleted[r]; },
+      // SQLite's rowid is how a row is found here, not something to change.
+      canEdit: function (r, c) { return editable && !clipped[r + ':' + c] && !tab.deleted[r] && !(meta.keyFrom === 'rowid' && names[c] === 'rowid'); },
       onEdit: function (r, c, value) {
         if (r >= data.rows.length) tab.added[r - data.rows.length][names[c]] = value;
         else {
@@ -2960,16 +3263,56 @@
         }
         changed();
       },
-      onPick: editable ? function (rows) { deleteBtn.disabled = rows.length === 0; } : null,
-      onSort: function (c) {
+      onPick: function (rows) { deleteBtn.disabled = rows.length === 0; },
+      sortMore: sortMore,
+      multiSort: true,
+      onSort: function (c, event) {
         if (changeCount(pending(tab))) { say('Save or discard the changes first.', true); return; }
-        var current = page.orderBy[0];
-        page.orderBy = current && current.column === names[c] ? (current.desc ? [] : [{ column: names[c], desc: true }]) : [{ column: names[c], desc: false }];
+        page.orderBy = nextOrder(page.orderBy, names[c], Boolean(event && event.shiftKey));
         page.offset = 0;
         tab.data = null;
         drawTable(tab);
+      },
+      cellMenu: function (r, c, pickedRows) {
+        var value = r >= data.rows.length ? tab.added[r - data.rows.length][names[c]] : valueAt(r, c);
+        var items = [{ label: 'Copy value', run: function () { copy(value === null || value === undefined ? '' : value); } }];
+        var rows = pickedRows.length ? pickedRows : [r];
+        var rowValues = rows.map(function (one) { return names.map(function (_, k) { return valueAt(one, k); }); });
+        var noun = rows.length === 1 ? 'row' : rows.length + ' picked rows';
+        items.push({ label: 'Copy ' + noun + ' as tab-separated', run: function () { copy(rowsAsText('tsv', data.columns, rowValues)); } });
+        items.push({ label: 'Copy ' + noun + ' as JSON', run: function () { copy(rowsAsText('json', data.columns, rowValues)); } });
+        items.push({ label: 'Copy ' + noun + ' as INSERT', run: function () { copy(insertsFor(conn.engine, tab.schema, tab.name, data.columns, rowValues)); } });
+        if (r < data.rows.length && value !== undefined) {
+          items.push({ sep: true }, { head: 'Filter' });
+          [false, true].forEach(function (not) {
+            var condition = filterFor(conn.engine, names[c], value, not);
+            items.push({ label: condition.length > 70 ? condition.slice(0, 69) + '…' : condition, run: function () {
+              if (changeCount(pending(tab))) { say('Save or discard the changes first.', true); return; }
+              page.draft = page.where ? '(' + page.where + ') AND ' + condition : condition;
+              applyFilter();
+            } });
+          });
+        }
+        // A foreign key of one column leads to one row: open it, in its own table.
+        var fk = (meta.foreignKeys || []).filter(function (one) { return one.columns.length === 1 && one.columns[0] === names[c] && one.refColumns && one.refColumns.length === 1; })[0];
+        if (fk && value !== null && value !== undefined) {
+          items.push({ sep: true }, { label: 'Open the row it refers to in ' + fk.refTable, run: function () {
+            var refSchema = conn.engine === 'sqlite' ? null : fk.refSchema || tab.schema;
+            openTable(conn, conn.engine === 'mysql' && fk.refSchema ? fk.refSchema : tab.database, refSchema, fk.refTable, 'data', filterFor(conn.engine, fk.refColumns[0], value, false));
+          } });
+        }
+        if (editable && r < data.rows.length && !tab.deleted[r] && !clipped[r + ':' + c] && value !== null && columnOf(names[c]).nullable && !(meta.keyFrom === 'rowid' && names[c] === 'rowid')) {
+          items.push({ sep: true }, { label: 'Set to NULL', run: function () { tab.edits[r] = tab.edits[r] || {}; tab.edits[r][names[c]] = null; grid.repaint(r); changed(); } });
+        }
+        return items;
       }
     });
+    function valueAt(r, k) {
+      if (r >= data.rows.length) { var fresh = tab.added[r - data.rows.length][names[k]]; return fresh === undefined ? null : fresh; }
+      var edit = tab.edits[r];
+      return edit && Object.prototype.hasOwnProperty.call(edit, names[k]) ? edit[names[k]] : data.rows[r][k];
+    }
+    function columnOf(name) { return meta.columns.filter(function (one) { return one.name === name; })[0] || { nullable: true }; }
     box.appendChild(grid.el);
 
     var from = data.rows.length ? data.offset + 1 : 0;
@@ -2983,9 +3326,11 @@
       h('span', { class: 'spacer' }),
       editable
         ? [h('button', { class: 'btn', text: '+ Row', onclick: function () { tab.added.push({}); grid.addRow(); changed(); } }), deleteBtn, discardBtn, saveBtn]
-        : h('span', { class: 'faint', text: conn.readOnly ? 'Read-only connection' : meta.kind !== 'table' ? 'A ' + meta.kind + ' is not edited here' : 'No primary key: rows cannot be edited here' }),
+        : h('span', { class: 'faint', text: conn.readOnly ? 'Read-only connection' : meta.kind !== 'table' ? 'A ' + meta.kind + ' is not edited here' : 'No primary key, nor a unique key over NOT NULL columns: rows cannot be told apart, so they are not edited here' }),
       h('button', { class: 'btn quiet', text: 'Export', onclick: function () {
-        var sql = 'SELECT * FROM ' + qname(conn.engine, tab.schema, tab.name) + (page.where ? ' WHERE ' + page.where : '') + (page.orderBy[0] ? ' ORDER BY ' + qi(conn.engine, page.orderBy[0].column) + (page.orderBy[0].desc ? ' DESC' : '') : '');
+        // The filter on lines of its own, as the page has it: a `--` at its end must not take the ORDER BY with it.
+        var sql = 'SELECT * FROM ' + qname(conn.engine, tab.schema, tab.name) + (page.where ? ' WHERE (\n' + page.where + '\n)' : '')
+          + (page.orderBy.length ? ' ORDER BY ' + page.orderBy.map(function (one) { return qi(conn.engine, one.column) + (one.desc ? ' DESC' : ''); }).join(', ') : '');
         exportRows(conn, tab.database, sql, tab.name, tab.schema, tab.name);
       } })
     ));
@@ -3014,7 +3359,7 @@
     fact('Owner', meta.stats.owner);
     fact('Engine', meta.stats.engine);
     fact('Collation', meta.stats.collation);
-    fact('Primary key', meta.key.join(', '));
+    fact(meta.keyFrom && meta.keyFrom !== 'primary' ? 'Rows found by' : 'Primary key', meta.key.join(', ') + (meta.keyFrom === 'rowid' ? ' (no primary key: SQLite\'s own row number)' : meta.keyFrom && meta.keyFrom !== 'primary' ? ' (no primary key: the unique ' + meta.keyFrom + ')' : ''));
     fact('Comment', meta.stats.comment);
     page.appendChild(facts);
 
@@ -3048,8 +3393,9 @@
     }), can ? h('span', { class: 'link', text: '+ Add index', onclick: function () { openQuery(conn, tab.database, scriptFor('addIndex', engine, tab.schema, tab.name)); } }) : null);
 
     section('Constraints', ['Name', 'Type', 'Definition', ''], meta.constraints.map(function (constraint) {
+      var sql = dropConstraintFor(engine, target, constraint);
       return h('tr', {}, h('td', { class: 'm', text: constraint.name }), h('td', { class: 'dim', text: constraint.type }), h('td', { class: 'm dim', text: constraint.definition }),
-        engine === 'postgres' ? drop('Drop…', 'ALTER TABLE ' + target + ' DROP CONSTRAINT ' + qi(engine, constraint.name)) : h('td', { class: 'act' }));
+        sql ? drop('Drop…', sql) : h('td', { class: 'act' }));
     }));
 
     section('Foreign keys', ['Name', 'Columns', 'References', ''], meta.foreignKeys.map(function (fk) {
@@ -3170,7 +3516,17 @@
         if (!dbs || !dbs.data) load('dbs:' + conn.id, function () { return call('databases', { id: conn.id }); });
       } }, names.map(function (name) { return h('option', { value: name, text: name, selected: name === tab.database }); }));
     }
+    clearInterval(tab.ticking);
+    if (tab.running) {
+      // How long it has been running, so a slow query is told from a stuck one.
+      tab.ticking = setInterval(function () {
+        var button = tab.bar && tab.bar.querySelector('.btn.primary');
+        if (!tab.running || !button) { clearInterval(tab.ticking); return; }
+        button.textContent = 'Running… ' + fmtMs(Math.round((Date.now() - tab.started) / 1000) * 1000);
+      }, 1000);
+    }
     bar.appendChild(h('button', { class: 'btn primary', text: tab.running ? 'Running…' : '▶ Run', title: 'Run what is selected, or everything (⌘↵)', disabled: tab.running, onclick: function () { runQuery(tab); } }));
+    bar.appendChild(h('button', { class: 'btn', text: '▶ Statement', title: 'Run only the statement the caret is in (⌥↵)', disabled: tab.running, onclick: function () { runQuery(tab, 'statement'); } }));
     if (tab.running) bar.appendChild(h('button', { class: 'btn danger', text: '■ Stop', disabled: conn.engine === 'sqlite', onclick: function () { call('cancel', { id: tab.conn, database: tab.database, tab: tab.id }).then(function (data) { if (!data.cancelled) say('There was nothing to stop.', true); }, fail); } }));
     bar.appendChild(h('button', { class: 'btn', text: 'Explain', title: 'The plan, without running it', disabled: tab.running, onclick: function () { runQuery(tab, 'explain'); } }));
     if (conn.engine !== 'sqlite') bar.appendChild(h('button', { class: 'btn quiet', text: 'Analyze', title: 'EXPLAIN ANALYZE: runs the statement and says what it really cost', disabled: tab.running, onclick: function () { runQuery(tab, 'analyze'); } }));
@@ -3191,7 +3547,7 @@
         { label: 'Open a .sql file…', run: function () {
           call('openScript').then(function (data) {
             if (String(tab.sql || '').trim()) openQuery(conn, tab.database, data.text, data.name);
-            else { tab.title = data.name; tab.editor.set(data.text); drawTabs(); rememberSoon(); }
+            else { tab.title = data.name; tab.editor.replace(data.text); drawTabs(); rememberSoon(); }
           }, fail);
         } },
         { label: 'Save to a file…', run: function () {
@@ -3238,7 +3594,7 @@
         clear(list);
         if (!data.history.length) list.appendChild(h('div', { class: 'hd', text: 'Nothing yet.' }));
         data.history.forEach(function (entry) {
-          list.appendChild(h('button', { class: 'hist', onclick: function () { closeMenu(); tab.editor.set(entry.sql); } },
+          list.appendChild(h('button', { class: 'hist', title: 'Puts it in this tab; ⌘Z brings back what was there', onclick: function () { closeMenu(); tab.editor.replace(entry.sql); } },
             h('span', { class: 'q', text: entry.sql.slice(0, 300) }),
             h('span', { class: 'w' + (entry.ok ? '' : ' bad'), text: ago(entry.at) + ' · ' + (entry.database || '') + ' · ' + fmtMs(entry.ms) + ' · ' + entry.note })));
         });
@@ -3251,7 +3607,7 @@
   }
 
   function makeEditor(tab, onRun) {
-    var area = h('textarea', { class: 'ed-area', spellcheck: 'false', wrap: 'off', autocapitalize: 'off', autocomplete: 'off', placeholder: 'SELECT …      ⌘↵ runs what is selected, or all of it' });
+    var area = h('textarea', { class: 'ed-area', spellcheck: 'false', wrap: 'off', autocapitalize: 'off', autocomplete: 'off', placeholder: 'SELECT …      ⌘↵ runs what is selected, or all of it · ⌥↵ the statement the caret is in · ⌘/ comments lines' });
     var paint = h('pre', { class: 'ed-paint', 'aria-hidden': 'true' });
     var gutter = h('div', { class: 'ed-gutter' });
     var pop = h('div', { class: 'ed-pop', hidden: true });
@@ -3326,8 +3682,29 @@
     area.addEventListener('scroll', function () { sync(); hide(); });
     area.addEventListener('blur', function () { setTimeout(hide, 120); });
     area.addEventListener('click', hide);
+    /** Text put in through the browser's own editing, so ⌘Z takes it back. */
+    function typeIn(text, from, to) {
+      area.focus();
+      area.setSelectionRange(from, to);
+      if (!document.execCommand || !document.execCommand('insertText', false, text)) area.setRangeText(text, from, to, 'end');
+      changed();
+    }
     area.addEventListener('keydown', function (event) {
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); hide(); onRun(event.shiftKey ? 'explain' : null); return; }
+      if (event.key === 'Enter' && event.altKey) { event.preventDefault(); hide(); onRun('statement'); return; }
+      if ((event.key === '/' || event.code === 'Slash') && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        hide();
+        var value = area.value;
+        var first = value.lastIndexOf('\n', area.selectionStart - 1) + 1;
+        var lastEnd = area.selectionEnd > area.selectionStart && value[area.selectionEnd - 1] === '\n' ? area.selectionEnd - 1 : area.selectionEnd;
+        var last = value.indexOf('\n', lastEnd);
+        if (last < 0) last = value.length;
+        var swapped = toggleComment(value.slice(first, last).split('\n')).join('\n');
+        typeIn(swapped, first, last);
+        area.setSelectionRange(first, first + swapped.length);
+        return;
+      }
       if (event.key === ' ' && event.ctrlKey) { event.preventDefault(); complete(true); return; }
       if ((event.key === 'F' || event.key === 'f' || event.code === 'KeyF') && event.shiftKey && event.altKey) { event.preventDefault(); hide(); onRun('format'); return; }
       if (!pop.hidden) {
@@ -3342,8 +3719,14 @@
       }
       if (event.key === 'Tab') {
         event.preventDefault();
-        area.setRangeText('  ', area.selectionStart, area.selectionEnd, 'end');
-        changed();
+        typeIn('  ', area.selectionStart, area.selectionEnd);
+        return;
+      }
+      // A new line starts where the one before it did.
+      if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && !event.isComposing) {
+        var lineStart = area.value.lastIndexOf('\n', area.selectionStart - 1) + 1;
+        var indent = /^[ \t]*/.exec(area.value.slice(lineStart, area.selectionStart))[0];
+        if (indent) { event.preventDefault(); typeIn('\n' + indent, area.selectionStart, area.selectionEnd); }
       }
     });
     repaint();
@@ -3352,6 +3735,17 @@
       el: el,
       focus: function () { area.focus(); },
       set: function (text) { area.value = text; changed(); area.focus(); },
+      /** Everything replaced, as an edit ⌘Z can take back — what a history entry or an opened file does to a tab somebody was typing in. */
+      replace: function (text) { typeIn(text, 0, area.value.length); area.setSelectionRange(0, 0); area.scrollTop = 0; repaint(); },
+      /** The statement the caret is in, and the line it starts on. */
+      statement: function () {
+        var conn = connOf(tab.conn);
+        var found = statementAt(area.value, area.selectionStart, conn ? conn.engine : '');
+        if (!found) return null;
+        // Shown, so what ran is not a guess.
+        area.setSelectionRange(found.from, found.to);
+        return { sql: found.sql, line: area.value.slice(0, found.from).split('\n').length - 1 };
+      },
       /** Lay out what is selected, or all of it. Through the editor's own edit, so Undo takes it back. */
       format: function () {
         var from = area.selectionStart;
@@ -3382,7 +3776,9 @@
     var conn = connOf(tab.conn);
     if (mode === 'format') { if (tab.editor && !tab.editor.format()) say('It is already laid out.'); return; }
     if (!conn || tab.running) return;
-    var chosen = direct ? { sql: direct, line: 0 } : tab.editor.chosen();
+    var chosen = direct ? { sql: direct, line: 0 } : mode === 'statement' ? tab.editor.statement() : tab.editor.chosen();
+    if (!chosen) { say('There is no statement where the caret is.', true); return; }
+    if (mode === 'statement') mode = null;
     var sql = chosen.sql;
     if (!sql.trim()) { say('There is nothing to run.', true); return; }
     if (mode === 'explain' || mode === 'analyze') sql = explainOf(conn.engine, sql, mode === 'analyze');
@@ -3484,9 +3880,21 @@
       rowCount: function () { return result.rows.length; },
       value: function (r, c) { return result.rows[r][c]; },
       isClipped: function (r, c) { return Boolean(clipped[r + ':' + c]); },
+      onPick: function () {},
       onSort: function (c) {
         result.sort = result.sort && result.sort.column === c ? (result.sort.desc ? null : { column: c, desc: true }) : { column: c, desc: false };
         drawResults(tab);
+      },
+      cellMenu: function (r, c, pickedRows) {
+        var value = result.rows[r][c];
+        var rows = (pickedRows.length ? pickedRows : [r]).map(function (one) { return result.rows[one]; });
+        var noun = rows.length === 1 ? 'row' : rows.length + ' picked rows';
+        return [
+          { label: 'Copy value', run: function () { copy(value === null ? '' : value); } },
+          { label: 'Copy ' + noun + ' as tab-separated', run: function () { copy(rowsAsText('tsv', result.columns, rows)); } },
+          { label: 'Copy ' + noun + ' as JSON', run: function () { copy(rowsAsText('json', result.columns, rows)); } },
+          { label: 'Copy ' + noun + ' as INSERT', run: function () { copy(insertsFor(conn.engine, null, 'table_name', result.columns, rows)); } }
+        ];
       }
     });
     box.appendChild(grid.el);
@@ -3495,6 +3903,13 @@
       result.truncated ? h('span', { class: 'bad', text: 'Stopped at the first ' + fmtCount(result.rows.length) + ' rows — there are more. Raise the limit, or Export for all of it.' }) : null,
       h('span', { class: 'faint', text: fmtMs(result.ms) }),
       h('span', { class: 'spacer' }),
+      h('button', { class: 'btn quiet', text: 'Copy as…', title: 'What is on screen, to paste somewhere else', onclick: function (event) {
+        var at = event.currentTarget.getBoundingClientRect();
+        var shownRows = order ? order.map(function (r) { return result.rows[r]; }) : result.rows;
+        openMenu(at.left - 80, at.top - 150, [{ head: 'Copy ' + fmtCount(shownRows.length) + ' rows as' }].concat([['tsv', 'Tab-separated, for a spreadsheet'], ['csv', 'CSV'], ['markdown', 'A Markdown table'], ['json', 'JSON']].map(function (one) {
+          return { label: one[1], run: function () { copy(rowsAsText(one[0], result.columns, shownRows)); } };
+        })));
+      } }),
       result.kind === 'read' && result.at ? h('button', { class: 'btn quiet', text: 'Export', title: 'Run this statement again and write the whole answer to a file', onclick: function () {
         exportRows(conn, tab.database, String(tab.sent || '').slice(result.at[0], result.at[1]).replace(/;\s*$/, ''), tab.title, null, '');
       } }) : null
@@ -4775,10 +5190,13 @@
     // Escape asks the same thing the click outside does.
     veil.holds = function () { return form.busy; };
 
-    function read(delimiter) {
+    function read(delimiter, encoding) {
       form.busy = true;
       form.error = '';
-      return call('importPreview', Object.assign({}, base, delimiter ? { delimiter: delimiter } : {})).then(function (data) {
+      var asked = {};
+      if (delimiter) asked.delimiter = delimiter;
+      if (encoding) asked.encoding = encoding;
+      return call('importPreview', Object.assign({}, base, asked)).then(function (data) {
         form.preview = data;
         form.mapping = guessMapping(data.sample[0] || [], data.columns, form.header);
         form.busy = false;
@@ -4800,8 +5218,10 @@
       box.appendChild(h('h2', { text: 'Import into ' + name }));
       box.appendChild(h('div', { class: 'dim', text: data.file + ' · ' + fmtBytes(data.size) + ' · on ' + conn.name + (conn.engine === 'sqlite' ? '' : ', database ' + database) }));
       box.appendChild(h('div', { class: 'two', style: 'align-items:flex-end;flex-wrap:wrap' },
-        h('label', { class: 'field', style: 'flex:0 0 170px' }, h('span', { text: 'Separated by' }), h('select', { onchange: function (event) { read(event.target.value); } },
+        h('label', { class: 'field', style: 'flex:0 0 170px' }, h('span', { text: 'Separated by' }), h('select', { onchange: function (event) { read(event.target.value, data.encoding); } },
           [['comma', 'Comma'], ['semicolon', 'Semicolon'], ['tab', 'Tab'], ['pipe', 'Pipe |']].map(function (one) { return h('option', { value: one[0], text: one[1], selected: data.delimiter === one[0] }); }))),
+        h('label', { class: 'field', style: 'flex:0 0 190px' }, h('span', { text: 'Written in' }), h('select', { title: 'If the accents in the examples look wrong, it is the other one', onchange: function (event) { read(data.delimiter, event.target.value); } },
+          [['utf8', 'UTF-8'], ['latin1', 'Latin-1 (Windows, Excel)']].map(function (one) { return h('option', { value: one[0], text: one[1], selected: (data.encoding || 'utf8') === one[0] }); }))),
         h('label', { class: 'check', style: 'flex:1' }, h('input', { type: 'checkbox', checked: form.header, onchange: function (event) { form.header = event.target.checked; form.mapping = guessMapping(head, data.columns, form.header); draw(); } }),
           h('span', {}, 'The first line is the names of the columns', h('small', { text: 'It is matched to the table by name, and not imported.' }))),
         h('label', { class: 'check', style: 'flex:1' }, h('input', { type: 'checkbox', checked: form.emptyAsNull, onchange: function (event) { form.emptyAsNull = event.target.checked; } }),
@@ -4864,9 +5284,9 @@
 
   // ───────────────────────────────────────────────────── the connection form ──
 
-  function openForm(conn) {
+  function openForm(conn, copying) {
     var form = conn
-      ? { id: conn.id, engine: conn.engine, name: conn.name, host: conn.host, port: conn.port, user: conn.user, database: conn.database, file: conn.file, ssl: conn.ssl, sshHost: conn.sshHost || '', sshPort: conn.sshPort || '', sshUser: conn.sshUser || '', sshKey: conn.sshKey || '', readOnly: conn.readOnly, production: conn.production, password: '', hasPassword: conn.hasPassword }
+      ? { copyOf: conn.copyOf, id: conn.id || undefined, engine: conn.engine, name: conn.name, host: conn.host, port: conn.port, user: conn.user, database: conn.database, file: conn.file, ssl: conn.ssl, sshHost: conn.sshHost || '', sshPort: conn.sshPort || '', sshUser: conn.sshUser || '', sshKey: conn.sshKey || '', readOnly: conn.readOnly, production: conn.production, password: '', hasPassword: conn.hasPassword }
       : { engine: 'postgres', name: '', host: 'localhost', port: '', user: '', database: '', file: '', ssl: 'off', sshHost: '', sshPort: '', sshUser: '', sshKey: '', readOnly: false, production: false, password: '', hasPassword: false };
     var veil = h('div', { id: 'veil', onmousedown: function (event) { if (event.target === veil) veil.remove(); } });
     var result = { text: '', bad: false };
@@ -4876,12 +5296,13 @@
       return h('label', { class: 'field' }, h('span', { text: label }), h('input', Object.assign({ type: 'text', value: form[key] === null || form[key] === undefined ? '' : form[key], spellcheck: 'false', oninput: function (event) { form[key] = event.target.value; } }, attrs || {})));
     }
     function payload() {
-      return { id: form.id, engine: form.engine, name: form.name, host: form.host, port: form.port, user: form.user, database: form.database, file: form.file, ssl: form.ssl, sshHost: form.viaSsh === false ? '' : form.sshHost, sshPort: form.sshPort, sshUser: form.sshUser, sshKey: form.sshKey, readOnly: form.readOnly, production: form.production, password: form.password };
+      return { id: form.id, copyPasswordFrom: form.copyOf, engine: form.engine, name: form.name, host: form.host, port: form.port, user: form.user, database: form.database, file: form.file, ssl: form.ssl, sshHost: form.viaSsh === false ? '' : form.sshHost, sshPort: form.sshPort, sshUser: form.sshUser, sshKey: form.sshKey, readOnly: form.readOnly, production: form.production, password: form.password };
     }
     function draw() {
       clear(veil);
       var box = h('div', { class: 'form' });
-      box.appendChild(h('h2', { text: conn ? 'Edit ' + conn.name : 'Add a connection' }));
+      box.appendChild(h('h2', { text: copying ? 'A copy of ' + conn.name.replace(/ \(copy\)$/, '') : conn ? 'Edit ' + conn.name : 'Add a connection' }));
+      if (copying && conn.hasPassword && form.engine !== 'sqlite') box.appendChild(h('div', { class: 'dim', text: 'The password goes with the copy unless you type another.' }));
       box.appendChild(h('div', { class: 'seg' }, Object.keys(ENGINES).map(function (engine) {
         return h('button', { class: form.engine === engine ? 'on' : '', text: ENGINES[engine].label, onclick: function () { form.engine = engine; result.text = ''; draw(); } });
       })));

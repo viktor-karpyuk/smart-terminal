@@ -20,6 +20,25 @@ const H = require('../.test-build/lib/extensionHost');
 
 const CORPUS = [
   ['SELECT 1; SELECT 2', 'postgres'],
+  ['UPDATE t SET a = (SELECT b FROM c WHERE c.id = t.id)', 'postgres'],
+  ['DELETE t1 FROM t1 JOIN t2 ON t1.a = t2.a', 'mysql'],
+  ['DELETE t1 FROM t1 JOIN t2 ON t1.a = t2.a WHERE t2.b = 1', 'mysql'],
+  ['INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1', 'postgres'],
+  ['INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 1', 'mysql'],
+  ['SELECT * FROM t FOR UPDATE', 'postgres'],
+  ['CREATE TABLE a (id int REFERENCES b ON DELETE CASCADE ON UPDATE SET NULL)', 'postgres'],
+  ['GRANT DELETE, UPDATE ON t TO bob', 'postgres'],
+  ['DELIMITER //\nCREATE PROCEDURE p() BEGIN DELETE FROM x; SELECT 1; END //\nDELIMITER ;\nCALL p();', 'mysql'],
+  ['DELIMITER $$\nCREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN SET NEW.x = 1; END$$\nDELIMITER ;', 'mysql'],
+  ["SELECT E'it\\'s'; DROP TABLE x", 'postgres'],
+  ['SELECT $fn1$ a; b $fn1$; DROP TABLE x', 'postgres'],
+  ['SELECT a$$b FROM t; DELETE FROM t', 'mysql'],
+  ['SELECT * FROM t INTO OUTFILE \'/tmp/x\'', 'mysql'],
+  ['PRAGMA table_info(t); PRAGMA journal_mode = wal', 'sqlite'],
+  ['PRAGMA user_version(7)', 'sqlite'],
+  ["TABLE t INTO OUTFILE '/tmp/x'", 'mysql'],
+  ['REVOKE INSERT, DELETE ON t FROM bob', 'postgres'],
+  ['GRANT UPDATE, DELETE ON t TO bob', 'mysql'],
   ["SELECT 'a;b' AS x; SELECT \"semi;colon\" FROM t", 'postgres'],
   ['SELECT 1 -- trailing; comment\n; SELECT 2', 'postgres'],
   ['/* DROP TABLE x; */ SELECT 1', 'postgres'],
@@ -88,6 +107,40 @@ test('the body of a trigger or a routine is one statement, whatever semicolons a
   assert.equal(S.scan('CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql; SELECT f()').length, 2);
 });
 
+test('MySQL scripts that choose their own delimiter are cut where they say', () => {
+  const script = 'DELIMITER //\nCREATE PROCEDURE p()\nBEGIN\n  DELETE FROM x WHERE a = 1;\n  SELECT 1;\nEND //\nDELIMITER ;\nCALL p();\nSELECT 2;';
+  const parts = S.scan(script, 'mysql');
+  assert.deepEqual(parts.map((one) => one.text), ['CREATE PROCEDURE p()\nBEGIN\n  DELETE FROM x WHERE a = 1;\n  SELECT 1;\nEND', 'CALL p()', 'SELECT 2']);
+  // The DELIMITER lines are the client's, and are never sent.
+  assert.ok(parts.every((one) => !/DELIMITER/i.test(one.text)));
+  // Anywhere else DELIMITER is only a word.
+  assert.equal(S.scan('DELIMITER //\nSELECT 1 //', 'postgres').length, 1);
+});
+
+test('PostgreSQL strings and dollar quotes are read the way PostgreSQL reads them', () => {
+  // E'…' escapes with a backslash: the quote after it is inside the string.
+  assert.deepEqual(S.risks("SELECT E'it\\'s; DROP TABLE x'", 'postgres'), []);
+  assert.deepEqual(S.risks("SELECT E'a\\\\'; DROP TABLE x", 'postgres'), ['DROP TABLE']);
+  // A tag may hold digits; a `$` inside a name starts nothing.
+  assert.equal(S.scan('SELECT $f1$ ; $f1$; SELECT 2', 'postgres').length, 2);
+  assert.equal(S.scan('SELECT a$$b FROM t; SELECT 2', 'mysql').length, 2);
+  assert.equal(S.scan('SELECT $$ ; $$', 'sqlite').length, 2, 'SQLite has no dollar quoting');
+});
+
+test('a WHERE of the statement itself is what guards it', () => {
+  assert.deepEqual(S.risks('UPDATE t SET a = (SELECT b FROM c WHERE c.id = 1)'), ['UPDATE with no WHERE']);
+  assert.deepEqual(S.risks('UPDATE t SET a = (SELECT b FROM c WHERE c.id = t.id) WHERE t.x = 1'), []);
+  assert.deepEqual(S.risks('DELETE t1 FROM t1 JOIN t2 ON t1.a = t2.a', 'mysql'), ['DELETE with no WHERE']);
+  assert.deepEqual(S.risks('DELETE LOW_PRIORITY FROM t', 'mysql'), ['DELETE with no WHERE']);
+  assert.deepEqual(S.risks('UPDATE t1 JOIN t2 ON t1.a = t2.a SET t1.b = 1', 'mysql'), ['UPDATE with no WHERE']);
+  // Naming the verb is not doing it.
+  for (const sql of ['INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 1', 'SELECT * FROM t FOR UPDATE', 'CREATE TABLE a (b int REFERENCES c ON DELETE CASCADE ON UPDATE SET NULL)', 'GRANT DELETE, UPDATE ON t TO bob', 'CREATE TRIGGER t AFTER DELETE ON a BEGIN DELETE FROM b WHERE id = old.id; END']) {
+    assert.deepEqual(S.risks(sql), [], sql);
+  }
+  assert.deepEqual(S.risks('INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 1', 'mysql'), []);
+  assert.deepEqual(S.risks('REVOKE INSERT, DELETE ON t FROM bob'), []);
+});
+
 test('a backslash escapes a quote in MySQL and is only a backslash anywhere else', () => {
   const sql = "SELECT 'back\\' ; DROP TABLE t; --'";
   assert.equal(S.scan(sql, 'mysql').length, 1, 'in MySQL the string runs to the last quote');
@@ -120,6 +173,19 @@ test('only what is plainly a read is called a read', () => {
   assert.equal(kind('BEGIN'), 'tx');
   assert.equal(kind('SET default_transaction_read_only = off'), 'session');
   assert.equal(kind('PRAGMA writable_schema = 1'), 'other');
+  // A pragma that only says something is a read; one that is set, or not known to be harmless, is not.
+  assert.equal(kind('PRAGMA table_info(t)'), 'read');
+  assert.equal(kind('PRAGMA main.index_list(t)'), 'read');
+  assert.equal(kind('PRAGMA journal_mode = delete'), 'other');
+  assert.equal(kind('PRAGMA optimize'), 'other');
+  // An argument sets as surely as an `=`, except where it names what to describe.
+  assert.equal(kind('PRAGMA user_version(7)'), 'other');
+  assert.equal(kind('PRAGMA journal_mode(OFF)'), 'other');
+  assert.equal(kind('PRAGMA integrity_check(10)'), 'read');
+  // INTO OUTFILE writes a file on the server's own disk; a read-only transaction does not stop it.
+  assert.equal(S.classify(S.scan("SELECT * FROM t INTO OUTFILE '/tmp/x'", 'mysql')[0].bare).kind, 'write');
+  assert.equal(S.classify(S.scan("SELECT * INTO DUMPFILE '/tmp/x' FROM t", 'mysql')[0].bare).kind, 'write');
+  assert.equal(S.classify(S.scan('SELECT a INTO @x FROM t', 'mysql')[0].bare).kind, 'read');
   assert.equal(S.readsOnly('SELECT 1; SELECT 2'), true);
   assert.equal(S.readsOnly('SELECT 1; SET x = 1'), false);
   assert.equal(S.readsOnly(''), false, 'nothing is not a read');
@@ -170,14 +236,19 @@ test('names are quoted the way each engine quotes them', () => {
 test('a page of a table is built from quoted names and one typed condition', () => {
   assert.equal(
     S.selectPage({ engine: 'postgres', schema: 'public', table: 'customer', where: "name <> 'x'", orderBy: [{ column: 'id', desc: true }], limit: 50, offset: 100 }),
-    `SELECT * FROM "public"."customer" WHERE (name <> 'x'\n) ORDER BY "id" DESC LIMIT 50 OFFSET 100`,
+    `SELECT * FROM "public"."customer" WHERE (\nname <> 'x'\n) ORDER BY "id" DESC LIMIT 50 OFFSET 100`,
   );
   assert.equal(S.selectPage({ engine: 'mysql', schema: 'shop', table: 't' }), 'SELECT * FROM `shop`.`t` LIMIT 200');
   assert.equal(S.selectPage({ engine: 'sqlite', table: 't', limit: 999999 }), `SELECT * FROM "t" LIMIT ${S.PAGE_MAX}`);
   assert.throws(() => S.selectPage({ engine: 'postgres', schema: 'public', table: 't', where: 'id = 1; DELETE FROM t' }), /one condition/);
   assert.throws(() => S.countRows({ engine: 'postgres', schema: 'public', table: 't', where: '1=1; DROP TABLE t' }), /one condition/);
   // A semicolon in a string is not a second statement, and a trailing one is only a habit.
-  assert.match(S.selectPage({ engine: 'postgres', schema: 'p', table: 't', where: "note = 'a;b';" }), /WHERE \(note = 'a;b'\n\) LIMIT/);
+  assert.match(S.selectPage({ engine: 'postgres', schema: 'p', table: 't', where: "note = 'a;b';" }), /WHERE \(\nnote = 'a;b'\n\) LIMIT/);
+  // A comment at the end of a filter ends the filter, not the LIMIT after it; one left open is refused.
+  assert.match(S.selectPage({ engine: 'postgres', schema: 'p', table: 't', where: 'a = 1 -- only mine', limit: 10 }), /-- only mine\n\) LIMIT 10$/);
+  assert.throws(() => S.selectPage({ engine: 'postgres', schema: 'p', table: 't', where: 'a = 1 /* open' }), /never closed/);
+  // `a OR b` stays one condition.
+  assert.match(S.countRows({ engine: 'mysql', schema: 's', table: 't', where: 'a = 1 OR b = 2' }), /WHERE \(\na = 1 OR b = 2\n\)$/);
 });
 
 test('what the grid changed becomes parameters, never text in the statement', () => {
@@ -221,7 +292,9 @@ test('rows leave as CSV, JSON and INSERTs without losing what was in them', () =
   assert.equal(
     S.toInserts('postgres', 'public', 't', columns, [['1', "it's"], ['2', null]]),
     `INSERT INTO "public"."t" ("id", "note") VALUES ('1', 'it''s');\nINSERT INTO "public"."t" ("id", "note") VALUES ('2', NULL);\n`,
-  );
+  );  // MySQL reads a backslash in a string as an escape: written for MySQL it is doubled, so it arrives as one.
+  assert.equal(S.toInserts('mysql', 's', 't', [{ name: 'p' }], [['C:\\temp\\']]), "INSERT INTO `s`.`t` (`p`) VALUES ('C:\\\\temp\\\\');\n");
+  assert.equal(S.toInserts('postgres', null, 't', [{ name: 'p' }], [['C:\\temp']]), `INSERT INTO "t" ("p") VALUES ('C:\\temp');\n`);
 });
 
 test('a pasted URL fills in a connection', () => {
@@ -233,6 +306,11 @@ test('a pasted URL fills in a connection', () => {
   assert.equal(S.parseUrl('mariadb://u@h/d').engine, 'mysql');
   assert.equal(S.parseUrl('postgres://h/d?sslmode=verify-full').ssl, 'verify');
   assert.deepEqual(S.parseUrl('sqlite:///Users/me/app.db'), { engine: 'sqlite', file: '/Users/me/app.db' });
+  // SQLAlchemy's driver suffix, an IPv6 address, and a file with spaces in it.
+  assert.equal(S.parseUrl('postgresql+psycopg2://u:p@h/d').engine, 'postgres');
+  assert.equal(S.parseUrl('mysql+pymysql://u:p@h:3307/d').port, 3307);
+  assert.equal(S.parseUrl('postgres://u@[::1]:5432/d').host, '::1');
+  assert.deepEqual(S.parseUrl('sqlite:////tmp/my%20app.db'), { engine: 'sqlite', file: '/tmp/my app.db' });
   assert.equal(S.parseUrl('https://example.com'), null);
   assert.equal(S.parseUrl('not a url'), null);
 });

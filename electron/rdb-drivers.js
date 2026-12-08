@@ -1052,7 +1052,12 @@ const postgres = {
       `SELECT c.oid, c.relkind AS kind, c.reltuples::bigint AS rows, pg_catalog.pg_get_userbyid(c.relowner) AS owner,
               CASE WHEN c.relkind IN ('r', 'p', 'm') THEN pg_catalog.pg_total_relation_size(c.oid) END AS size,
               CASE WHEN c.relkind IN ('r', 'p', 'm') THEN pg_catalog.pg_indexes_size(c.oid) END AS index_size,
-              pg_catalog.obj_description(c.oid, 'pg_class') AS comment
+              pg_catalog.obj_description(c.oid, 'pg_class') AS comment, c.relpersistence AS persistence,
+              CASE WHEN c.relkind = 'p' THEN pg_catalog.pg_get_partkeydef(c.oid) END AS partition_key,
+              CASE WHEN c.relispartition THEN pg_catalog.pg_get_expr(c.relpartbound, c.oid) END AS partition_bound,
+              CASE WHEN c.relispartition THEN (SELECT pg_catalog.quote_ident(pn.nspname) || '.' || pg_catalog.quote_ident(p.relname)
+                                                 FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
+                                                 JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace WHERE i.inhrelid = c.oid LIMIT 1) END AS partition_of
          FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relname = $2`,
       [schema, name],
@@ -1118,17 +1123,25 @@ const postgres = {
     ]);
 
     const primary = constraints.find((one) => one.type === 'p');
-    const key = primary ? list(primary.columns) : [];
+    let key = primary ? list(primary.columns) : [];
+    // With no primary key, a UNIQUE over columns that cannot be NULL tells one row from another just as well.
+    let keyFrom = primary ? 'primary' : '';
+    if (!key.length) {
+      const required = new Set(columns.filter((row) => !yes(row.nullable)).map((row) => row.name));
+      const unique = constraints.find((one) => one.type === 'u' && list(one.columns).length && list(one.columns).every((column) => required.has(column)));
+      if (unique) { key = list(unique.columns); keyFrom = unique.name; }
+    }
     const out = {
       kind,
       key,
+      keyFrom,
       columns: columns.map((row) => ({
         name: row.name,
         type: row.type,
         nullable: yes(row.nullable),
         default: row.default,
         comment: row.comment ?? '',
-        pk: key.includes(row.name),
+        pk: keyFrom === 'primary' && key.includes(row.name),
         extra: row.identity === 'a' ? 'identity (always)' : row.identity === 'd' ? 'identity' : row.generated === 's' ? 'generated' : '',
       })),
       indexes: indexes.map((row) => ({
@@ -1163,12 +1176,22 @@ const postgres = {
     const target = qualified('postgres', schema, name);
     if (kind === 'view' || kind === 'matview') {
       const [view] = await session.all('SELECT pg_catalog.pg_get_viewdef($1::oid, true) AS definition', [oid]);
-      out.ddl = `CREATE ${kind === 'matview' ? 'MATERIALIZED VIEW' : 'OR REPLACE VIEW'} ${target} AS\n${view?.definition ?? ''}`;
+      out.ddl = `CREATE ${kind === 'matview' ? 'MATERIALIZED VIEW' : 'OR REPLACE VIEW'} ${target} AS\n${String(view?.definition ?? '').trim().replace(/;$/, '')};`;
+      // A materialized view's indexes are part of what makes it the same one again.
+      const own = out.indexes.map((index) => `${index.definition};`);
+      if (own.length) out.ddl += `\n\n${own.join('\n')}`;
     } else if (kind === 'sequence') {
-      out.ddl = `CREATE SEQUENCE ${target};`;
+      out.ddl = await pgSequenceDdl(session, schema, name, target);
     } else {
-      out.ddl = pgTableDdl(target, out, constraints);
+      out.ddl = pgTableDdl(target, out, constraints, {
+        unlogged: head.persistence === 'u',
+        partitionKey: head.partition_key,
+        partitionOf: head.partition_of,
+        partitionBound: head.partition_bound,
+      });
     }
+    if (head.partition_key) out.stats.partitionKey = head.partition_key;
+    if (head.partition_of) out.stats.partitionOf = `${head.partition_of} ${head.partition_bound ?? ''}`.trim();
     return out;
   },
 
@@ -1279,8 +1302,42 @@ const postgres = {
   begin: (readOnly) => (readOnly ? 'BEGIN READ ONLY' : 'BEGIN'),
 };
 
+/** A sequence as the statement that makes it again: its numbers, and the column that owns it. */
+async function pgSequenceDdl(session, schema, name, target) {
+  let row = null;
+  try {
+    [row] = await session.all(
+      `SELECT data_type::text AS type, start_value, increment_by, min_value, max_value, cache_size, cycle, last_value
+         FROM pg_catalog.pg_sequences WHERE schemaname = $1 AND sequencename = $2`,
+      [schema, name],
+    );
+  } catch { /* before PostgreSQL 10 there is no pg_sequences, and the plain statement has to do */ }
+  if (!row) return `CREATE SEQUENCE ${target};`;
+  const lines = [`CREATE SEQUENCE ${target}`, `    AS ${row.type}`, `    START WITH ${row.start_value}`, `    INCREMENT BY ${row.increment_by}`,
+    `    MINVALUE ${row.min_value}`, `    MAXVALUE ${row.max_value}`, `    CACHE ${row.cache_size}`, `    ${yes(row.cycle) ? 'CYCLE' : 'NO CYCLE'};`];
+  const [owner] = await session.all(
+    `SELECT pg_catalog.quote_ident(tn.nspname) || '.' || pg_catalog.quote_ident(t.relname) || '.' || pg_catalog.quote_ident(a.attname) AS owned_by
+       FROM pg_catalog.pg_depend d
+       JOIN pg_catalog.pg_class t ON t.oid = d.refobjid
+       JOIN pg_catalog.pg_namespace tn ON tn.oid = t.relnamespace
+       JOIN pg_catalog.pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+      WHERE d.classid = 'pg_catalog.pg_class'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass
+        AND d.objid = (SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2)
+        AND d.deptype IN ('a', 'i') LIMIT 1`,
+    [schema, name],
+  ).catch(() => []);
+  const parts = [lines.join('\n')];
+  if (owner?.owned_by) parts.push(`ALTER SEQUENCE ${target} OWNED BY ${owner.owned_by};`);
+  // Where it has got to, so a copy made from this carries on rather than starting again.
+  if (row.last_value !== null && row.last_value !== undefined) parts.push(`SELECT pg_catalog.setval('${target.replace(/'/g, "''")}', ${row.last_value}, true);`);
+  return parts.join('\n\n');
+}
+
 /** A table's CREATE statement, put back together from what the catalog says about it. */
-function pgTableDdl(target, table, rawConstraints) {
+function pgTableDdl(target, table, rawConstraints, shape = {}) {
+  // A partition is made from its parent: its columns and its keys come from there.
+  // Its indexes too: the parent's are made on every partition of it, so writing them again would make them twice.
+  if (shape.partitionOf) return `CREATE TABLE ${target} PARTITION OF ${shape.partitionOf}\n    ${shape.partitionBound || 'DEFAULT'};`;
   const lines = table.columns.map((column) => {
     let line = `    ${quoteIdent('postgres', column.name)} ${column.type}`;
     if (column.extra.startsWith('identity')) line += ` GENERATED ${column.extra.includes('always') ? 'ALWAYS' : 'BY DEFAULT'} AS IDENTITY`;
@@ -1294,7 +1351,7 @@ function pgTableDdl(target, table, rawConstraints) {
     lines.push(`    CONSTRAINT ${quoteIdent('postgres', constraint.name)} ${constraint.definition}`);
   }
   const backing = new Set(rawConstraints.map((constraint) => constraint.name));
-  const parts = [`CREATE TABLE ${target} (\n${lines.join(',\n')}\n);`];
+  const parts = [`CREATE ${shape.unlogged ? 'UNLOGGED ' : ''}TABLE ${target} (\n${lines.join(',\n')}\n)${shape.partitionKey ? ` PARTITION BY ${shape.partitionKey}` : ''};`];
   const indexes = table.indexes.filter((index) => !backing.has(index.name)).map((index) => `${index.definition};`);
   if (indexes.length) parts.push(indexes.join('\n'));
   const comments = [];
@@ -1310,10 +1367,20 @@ function pgTableDdl(target, table, rawConstraints) {
 // ────────────────────────────────────────────────────────── MySQL, MariaDB ──
 
 /** Everything as text; bytes as bytes, to be read as text only if that is what they are. */
+const UTF8 = new TextDecoder('utf-8', { fatal: true });
+
 function mysqlCast(field, next) {
   const type = String(field.type ?? '');
   if (/BLOB|BINARY|GEOMETRY|BIT/.test(type)) return field.buffer();
   if (type === 'NULL') return next();
+  // The driver does not say a string's character set here, and x'00ff' or b'101' arrive as strings of bytes.
+  // So they are read as bytes, and shown as text when the bytes are text — this connection's text is UTF-8 — and as hex when not.
+  if (type === 'STRING' || type === 'VAR_STRING') {
+    const bytes = field.buffer();
+    if (bytes === null) return null;
+    // Text when the bytes are UTF-8 — control characters and all, as a VARCHAR may hold them — and bytes only when they cannot be.
+    try { return UTF8.decode(bytes); } catch { return bytes; }
+  }
   return field.string();
 }
 
@@ -1770,6 +1837,17 @@ const mysql = {
         [schema],
       ),
     ]);
+    // What each routine takes, so two that differ only in it can be told apart and a call can be written.
+    const params = new Map();
+    if (routines.length) {
+      const rows = await session.all(
+        `SELECT ROUTINE_TYPE AS kind, SPECIFIC_NAME AS name,
+                GROUP_CONCAT(CONCAT_WS(' ', IF(ROUTINE_TYPE = 'PROCEDURE', PARAMETER_MODE, NULL), PARAMETER_NAME, DTD_IDENTIFIER) ORDER BY ORDINAL_POSITION SEPARATOR ', ') AS args
+           FROM information_schema.PARAMETERS WHERE SPECIFIC_SCHEMA = ? AND ORDINAL_POSITION > 0 GROUP BY ROUTINE_TYPE, SPECIFIC_NAME`,
+        [schema],
+      ).catch(() => []);
+      for (const row of rows) params.set(`${String(row.kind).toUpperCase()}:${row.name}`, row.args ?? '');
+    }
     return {
       relations: relations.map((row) => ({
         name: row.name,
@@ -1783,7 +1861,7 @@ const mysql = {
       routines: routines.map((row) => ({
         id: `${String(row.kind).toUpperCase()}:${row.name}`,
         name: row.name,
-        args: '',
+        args: params.get(`${String(row.kind).toUpperCase()}:${row.name}`) ?? '',
         returns: row.returns ?? '',
         kind: /PROCEDURE/i.test(row.kind ?? '') ? 'procedure' : 'function',
       })),
@@ -1840,6 +1918,18 @@ const mysql = {
         [schema, name],
       ),
     ]);
+    // A CHECK says what it checks only in a table of its own, from MySQL 8.0.16 and MariaDB 10.2; before those there is none to say.
+    const clauses = new Map();
+    if (checks.some((row) => row.type === 'CHECK')) {
+      const rows = await session.all(
+        `SELECT c.CONSTRAINT_NAME AS name, c.CHECK_CLAUSE AS clause
+           FROM information_schema.CHECK_CONSTRAINTS c
+           JOIN information_schema.TABLE_CONSTRAINTS t ON t.CONSTRAINT_SCHEMA = c.CONSTRAINT_SCHEMA AND t.CONSTRAINT_NAME = c.CONSTRAINT_NAME
+          WHERE c.CONSTRAINT_SCHEMA = ? AND t.TABLE_NAME = ? AND t.CONSTRAINT_TYPE = 'CHECK'`,
+        [schema, name],
+      ).catch(() => []);
+      for (const row of rows) clauses.set(row.name, row.clause ?? '');
+    }
 
     const byIndex = new Map();
     for (const row of statistics) {
@@ -1848,7 +1938,14 @@ const mysql = {
       byIndex.set(row.name, index);
     }
     const indexes = [...byIndex.values()].map((index) => ({ ...index, columns: index.columns.join(', ') }));
-    const key = byIndex.get('PRIMARY')?.columns ?? [];
+    let key = byIndex.get('PRIMARY')?.columns ?? [];
+    let keyFrom = key.length ? 'primary' : '';
+    if (!key.length) {
+      // InnoDB itself uses the first UNIQUE over NOT NULL columns as the key when there is no primary one.
+      const required = new Set(columns.filter((row) => !yes(row.nullable)).map((row) => row.name));
+      const unique = [...byIndex.values()].find((index) => index.unique && index.columns.length && index.columns.every((column) => required.has(column)));
+      if (unique) { key = unique.columns; keyFrom = unique.name; }
+    }
     const byKey = new Map();
     for (const row of keys) {
       const fk = byKey.get(row.name) ?? { name: row.name, columns: [], refSchema: row.ref_schema, refTable: row.ref_table, refColumns: [], onUpdate: row.on_update, onDelete: row.on_delete };
@@ -1872,13 +1969,14 @@ const mysql = {
     return {
       kind,
       key: kind === 'view' ? [] : key,
+      keyFrom: kind === 'view' ? '' : keyFrom,
       columns: columns.map((row) => ({
         name: row.name,
         type: row.type,
         nullable: yes(row.nullable),
         default: row.default,
         comment: row.comment ?? '',
-        pk: row.key === 'PRI',
+        pk: row.key === 'PRI' && keyFrom === 'primary',
         extra: row.extra ?? '',
       })),
       indexes,
@@ -1888,7 +1986,7 @@ const mysql = {
         return {
           name: row.name,
           type: row.type,
-          definition: fk ? foreignKeys.find((one) => one.name === row.name).definition : index ? `(${index.columns.join(', ')})` : '',
+          definition: fk ? foreignKeys.find((one) => one.name === row.name).definition : index ? `(${index.columns.join(', ')})` : clauses.has(row.name) ? `CHECK (${clauses.get(row.name)})` : '',
         };
       }),
       foreignKeys,
@@ -1994,6 +2092,9 @@ class SqliteSession {
       const db = new DatabaseSync(file, { readOnly: Boolean(config.readOnly) });
       // Not a database at all is only found out by asking it something.
       db.prepare('SELECT count(*) FROM sqlite_master').get();
+      // SQLite leaves foreign keys unchecked unless each connection asks, and an edit from a grid should meet the rules the schema wrote.
+      // And another program writing the file is waited for a moment, not answered with "database is locked".
+      db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000');
       return new SqliteSession(config, db);
     } catch (error) {
       throw explain(error, config);
@@ -2133,10 +2234,14 @@ const sqlite = {
         definition: others.find((other) => other.name === row.name)?.sql ?? '',
       });
     }
-    const key = columns
+    let key = columns
       .filter((column) => Number(column.pk) > 0)
       .sort((a, b) => Number(a.pk) - Number(b.pk))
       .map((column) => column.name);
+    // A table with no key of its own still has its rowid — unless it was made WITHOUT ROWID, or a column has taken the name.
+    let keyFrom = key.length ? 'primary' : '';
+    const named = new Set(columns.map((column) => String(column.name).toLowerCase()));
+    if (!key.length && head.kind === 'table' && !/\bWITHOUT\s+ROWID\b/i.test(String(head.sql ?? '')) && !named.has('rowid')) { key = ['rowid']; keyFrom = 'rowid'; }
     const byKey = new Map();
     for (const row of keys) {
       const fk = byKey.get(row.id) ?? { name: `fk_${row.id}`, columns: [], refSchema: null, refTable: row.ref_table, refColumns: [], onUpdate: row.on_update, onDelete: row.on_delete };
@@ -2154,6 +2259,7 @@ const sqlite = {
     return {
       kind,
       key: kind === 'view' ? [] : key,
+      keyFrom: kind === 'view' ? '' : keyFrom,
       columns: columns.map((row) => ({
         name: row.name,
         type: row.type ?? '',
