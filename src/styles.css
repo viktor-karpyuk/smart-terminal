@@ -4309,6 +4309,36 @@ button.ci-toast-main { cursor: pointer; }
 .titlebar-vital small { font-size: 9px; letter-spacing: 0.06em; opacity: 0.7; margin-right: 2px; }
 .titlebar-vital.is-attention { color: #c9a227; }
 .titlebar-vital.is-limit { color: var(--danger, #d9534f); }
+/* What the sessions take, live: a line of the last minutes, then the numbers against their limits. */
+.titlebar-perf { gap: 8px; }
+.titlebar-perf .titlebar-vital em { font-style: normal; opacity: 0.6; }
+.perf-spark { display: block; flex: 0 0 auto; }
+.perf-spark polyline { fill: none; stroke: var(--accent); stroke-width: 1.3; stroke-linejoin: round; stroke-linecap: round; }
+.perf-spark .perf-limit { stroke: var(--text-faint); stroke-width: 1; stroke-dasharray: 2 2; opacity: 0.6; }
+.titlebar-perf.is-limit .perf-spark polyline { stroke: var(--danger, #d9534f); }
+/* Wider than a menu: three columns of numbers beside a name. */
+.popover:has(> .perf-panel) { width: min(400px, calc(100vw - 16px)); }
+.perf-panel { min-width: 0; padding: 2px 2px 0; display: grid; gap: 10px; }
+.perf-head { display: flex; align-items: baseline; justify-content: space-between; font-size: var(--fs-md); }
+.perf-head span { font-size: var(--fs-sm); color: var(--text-faint); }
+.perf-bar { display: grid; gap: 4px; }
+.perf-bar-text { display: flex; justify-content: space-between; font-size: var(--fs-sm); color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.perf-bar-track { position: relative; height: 6px; border-radius: 3px; background: var(--bg-input); border: 1px solid var(--border); }
+.perf-bar-track > div { height: 100%; border-radius: 3px; background: var(--accent); }
+.perf-bar-track.is-over > div { background: var(--danger, #d9534f); }
+.perf-bar-track > i { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--text); border-radius: 1px; }
+.perf-list { max-height: 260px; overflow-y: auto; margin: 0 -6px; scrollbar-width: thin; }
+.perf-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) 78px 70px; gap: 8px; align-items: baseline; width: 100%;
+  padding: 4px 6px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text);
+  font: inherit; font-size: var(--fs-md); text-align: left; cursor: pointer;
+}
+.perf-row:hover, .perf-row:focus-visible { background: var(--bg-hover); outline: none; }
+.perf-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.perf-name i { margin-left: 8px; font-style: normal; font-size: var(--fs-xs); color: #c9a227; }
+.perf-num { text-align: right; font-variant-numeric: tabular-nums; color: var(--text-dim); }
+.perf-num small { color: var(--text-faint); font-size: var(--fs-xs); }
+.perf-settings { justify-self: start; font-size: var(--fs-sm); }
 .housekeeping-job.is-paused, .housekeeping-job.is-interrupted { border-color: #c9a227; }
 .housekeeping-job.is-cancelled, .housekeeping-job.is-failed { border-color: var(--danger, #d9534f); }
 .housekeeping-job .housekeeping-progress-bar { position: relative; height: 6px; }

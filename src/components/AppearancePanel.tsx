@@ -58,6 +58,12 @@ const SECTIONS: Array<[Section, string, string]> = [
 /** The section last looked at, so reopening the window goes back to it. */
 let lastSection: Section = 'look';
 
+/** Open Settings on a section, from somewhere that is about it. */
+export function openSettingsOn(section: Section) {
+  lastSection = section;
+  useStore.getState().setAppearanceOpen(true);
+}
+
 /** Settings: how the app looks and how it behaves, one section at a time. */
 export function AppearancePanel() {
   const [section, setSection] = useState<Section>(lastSection);

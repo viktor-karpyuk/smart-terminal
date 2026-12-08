@@ -96,14 +96,17 @@ class ResourceGovernor {
 
   setLimits(limits) {
     this.limits = cleanLimits(limits, this.machine);
-    const on = Boolean(this.limits.cores || this.limits.memoryBytes);
-    if (on && !this.timer) {
-      this.timer = setInterval(() => this.tick().catch(() => {}), this.intervalMs);
-      this.timer.unref?.();
-      this.tick().catch(() => {});
-    }
-    if (!on) this.stop();
+    // With no limit there is nothing to hold anybody to; the measuring goes on, for the monitor in the title bar.
+    if (!this.limits.cores && !this.limits.memoryBytes) this.release();
     return { ...this.limits, machine: this.machine };
+  }
+
+  /** Measure on a clock: the limits are held against it, and the title bar draws it. */
+  start() {
+    if (this.timer) return;
+    this.timer = setInterval(() => this.tick().catch(() => {}), this.intervalMs);
+    this.timer.unref?.();
+    this.tick().catch(() => {});
   }
 
   /** Which of a window's terminals are to be held in the background; an empty list lets them all go. */
@@ -184,6 +187,11 @@ class ResourceGovernor {
   stop() {
     clearInterval(this.timer);
     this.timer = null;
+    this.release();
+  }
+
+  /** Let go of everything that is held. */
+  release() {
     this.asked.clear();
     // Nothing is left behind in the background class when the limit is taken off, or the app is quit.
     const left = [...this.demoted];

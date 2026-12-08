@@ -578,6 +578,8 @@ interface State {
   historyOpen: boolean;
   /** What the sessions take of the machine, as last measured; null until a limit is set. */
   resourceUsage: ResourceUsage | null;
+  /** The last few minutes of it, oldest first: what the title bar draws. */
+  resourceHistory: { cores: number; memoryBytes: number }[];
   /** The list of every group and what is in it, from the Groups menu. */
   groupsOpen: boolean;
   setGroupsOpen(open: boolean): void;
@@ -990,6 +992,7 @@ export const useStore = create<State>((set, get) => ({
   groups: [],
   historyOpen: false,
   resourceUsage: null,
+  resourceHistory: [],
   groupsOpen: false,
   housekeepingStatus: 'fine',
   remote: { enabled: false, running: false, error: null, viewers: [] },
@@ -1496,7 +1499,7 @@ export const useStore = create<State>((set, get) => ({
     }
     window.api.resources.onUsage((usage) => {
       const state = get();
-      set({ resourceUsage: usage });
+      set({ resourceUsage: usage, resourceHistory: [...state.resourceHistory.slice(-59), usage.used] });
       const away = new Set([...state.minimized.map((m) => m.sessionId), ...state.minimizedSections.flatMap((m) => m.tabs)]);
       const front = new Set(allLeaves(state.layout).map((leaf) => leaf.active).filter(Boolean) as string[]);
       const decided = governResources(
@@ -3209,7 +3212,6 @@ export const useStore = create<State>((set, get) => ({
     }
     if (after.limitCores !== before.limitCores || after.limitMemoryGb !== before.limitMemoryGb) {
       void window.api.resources.limits({ cores: Math.max(0, after.limitCores), memoryGb: Math.max(0, after.limitMemoryGb) });
-      if (after.limitCores <= 0 && after.limitMemoryGb <= 0) set({ resourceUsage: null });
     }
 
     if (after.terminalFeaturesOff !== before.terminalFeaturesOff) syncTerminalExtension(after, get().extensions);

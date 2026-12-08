@@ -3516,6 +3516,7 @@ if (isPrimaryInstance) app.whenReady().then(() => {
     ptys: () => (ptys?.list() ?? []).map((one) => ({ id: one.id, pid: one.proc?.pid ?? one.pid })),
     emit: (payload) => send('resources:usage', payload),
   });
+  resourceGovernor.start();
   ptys = new PtyManager((channel, payload) => {
     // Every chunk a session prints resets its quiet clock, which is how autopilot
     // tells a session that is still thinking from one that has stopped.
