@@ -1472,6 +1472,27 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .segmented.is-compact button { flex: none; padding: 2px 6px; font-size: var(--fs-sm); border-radius: var(--r-sm); }
 .menu-field { padding: 4px 8px; }
 
+/* The groups of the session menu: a heading that folds them, a search, and a list that scrolls inside its own height. */
+.menu-fold {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; border: 0; background: transparent; cursor: pointer; border-radius: var(--r-sm);
+}
+.menu-fold:hover, .menu-fold:focus-visible { color: var(--text-dim); background: var(--bg-hover, rgba(127, 127, 127, 0.1)); }
+.menu-fold > span:last-child { text-transform: none; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60%; }
+.menu-fold-mark { display: inline-block; width: 10px; margin-right: 4px; font-style: normal; transition: transform 0.12s ease; }
+.menu-fold-mark.is-open { transform: rotate(90deg); }
+.menu-search {
+  display: block; width: calc(100% - 16px); margin: 2px 8px 4px; padding: 3px 7px;
+  font: inherit; font-size: var(--fs-sm); color: var(--text);
+  background: var(--bg-input, rgba(127, 127, 127, 0.1)); border: 1px solid var(--border); border-radius: var(--r-sm);
+}
+.menu-search:focus { outline: none; border-color: var(--accent); }
+.menu-groups { max-height: 174px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.menu-groups::-webkit-scrollbar { width: 6px; }
+.menu-groups::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+.menu-empty { padding: 6px 8px; font-size: var(--fs-sm); color: var(--text-faint); }
+@media (prefers-reduced-motion: reduce) { .menu-fold-mark { transition: none; } }
+
 /* ---------- usage-limit handoff ---------- */
 
 .handoff-banner {

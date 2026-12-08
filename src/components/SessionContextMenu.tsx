@@ -5,6 +5,10 @@ import { Popover } from './Popover';
 import { leafOfTab } from '../state/layout';
 import { legible } from '../lib/looks';
 
+/** Where the fold of the menu's groups is remembered, and from how many groups a search is worth its row. */
+const GROUPS_FOLDED = 'st.menu.groups.folded';
+const GROUPS_SEARCH_FROM = 6;
+
 /** Right-click menu for a session, wherever it is listed. */
 export function SessionContextMenu() {
   const menu = useStore((s) => s.contextMenu);
@@ -462,9 +466,21 @@ function GroupSection({
   const requestCloseGroup = useStore((s) => s.requestCloseGroup);
   const removeGroupOnly = useStore((s) => s.removeGroupOnly);
   const [naming, setNaming] = useState(false);
+  // Folded or not is remembered: somebody who never files sessions should not scroll past thirty groups each time.
+  const [folded, setFolded] = useState(() => {
+    try { return localStorage.getItem(GROUPS_FOLDED) === '1'; } catch { return false; }
+  });
+  const [query, setQuery] = useState('');
 
   const current = groups.find((group) => group.id === session.groupId);
   const others = groups.filter((group) => group.id !== session.groupId);
+  const wanted = query.trim().toLowerCase();
+  const shown = wanted ? others.filter((group) => group.name.toLowerCase().includes(wanted)) : others;
+  const fold = () => {
+    const next = !folded;
+    setFolded(next);
+    try { localStorage.setItem(GROUPS_FOLDED, next ? '1' : '0'); } catch { /* remembered for this menu only */ }
+  };
 
   if (naming) {
     return (
@@ -489,8 +505,19 @@ function GroupSection({
   return (
     <>
       <div className="menu-separator" />
-      <div className="menu-label">Group</div>
-      {current && (
+      <button
+        className="menu-label menu-fold"
+        aria-expanded={!folded}
+        title={folded ? 'Show the groups' : 'Hide the groups'}
+        onClick={fold}
+      >
+        <span>
+          <i className={`menu-fold-mark${folded ? '' : ' is-open'}`} aria-hidden="true">›</i>
+          Group
+        </span>
+        <span>{current ? current.name : others.length ? others.length : ''}</span>
+      </button>
+      {!folded && current && (
         <>
           <button
             className="menu-item"
@@ -534,7 +561,28 @@ function GroupSection({
         made — and groups outlive the work they were made for. The × is how one
         stops being offered, without touching anything that is in it.
       */}
-      {others.map((group) => (
+      {!folded && others.length > GROUPS_SEARCH_FROM && (
+        <input
+          className="menu-search"
+          type="search"
+          value={query}
+          placeholder="Find a group…"
+          aria-label="Find a group"
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            // Escape clears what was typed first, and closes the menu only when there is nothing to clear.
+            if (event.key === 'Escape' && query) { event.stopPropagation(); setQuery(''); return; }
+            if (event.key !== 'Enter' || !wanted || !shown.length) return;
+            onClose();
+            addToGroup(session.id, shown[0].id);
+          }}
+        />
+      )}
+      {/* A box of its own height: the menu is as long with forty groups as with four. */}
+      {!folded && others.length > 0 && (
+      <div className="menu-groups" role="group" aria-label="Groups">
+      {shown.length === 0 && <div className="menu-empty">No group is called that.</div>}
+      {shown.map((group) => (
         <div className="menu-item menu-item-pair" key={group.id}>
           <button
             className="menu-item-main"
@@ -561,6 +609,8 @@ function GroupSection({
           </button>
         </div>
       ))}
+      </div>
+      )}
       <button className="menu-item" onClick={() => setNaming(true)}>
         <span>New group…</span>
       </button>
