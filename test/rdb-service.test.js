@@ -216,7 +216,8 @@ test('a row somebody else changed is noticed, not overwritten', { skip }, async 
 test('a grid cannot write to a column that is not there, a table with no key, or a view', { skip }, async () => {
   const { call, service } = await make();
   assert.match((await call('applyChanges', { name: 'customer', changes: { inserts: [{ 'name") VALUES (1); --': 'x' }] } })).error, /no column/);
-  assert.match((await call('applyChanges', { name: 'log', changes: { deletes: [{ at: 'x' }] } })).error, /no primary key/);
+  // A table with no key is found by its rowid, and a row named by anything else is not found at all.
+  assert.match((await call('applyChanges', { name: 'log', changes: { deletes: [{ at: 'x' }] } })).error, /key \(rowid\) is missing/);
   assert.match((await call('applyChanges', { name: 'rich', changes: { deletes: [{ id: '1' }] } })).error, /no primary key/);
   await service.stop();
 });
@@ -571,4 +572,150 @@ test('a page about something that is not installed says so, and asks nothing mor
   // What is not there was never queried: the only thing said about pgagent is the question whether it exists.
   assert.equal(asked.some(([text]) => /FROM pgagent\./.test(text)), false);
   await far.stop();
+});
+
+test('a backup is never written over the database it is a backup of', { skip }, async () => {
+  let target = null;
+  const { call, service, file } = await make({ pickSavePath: async () => target });
+  // Spelled another way, it is still the same file: VACUUM INTO would have removed the database first.
+  target = path.join(path.dirname(file), '.', path.basename(file));
+  const refused = await call('backup');
+  assert.equal(refused.ok, false);
+  assert.match(refused.error, /database file itself/);
+  const db = new sqlite.DatabaseSync(file);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM customer').get().n, 3);
+  db.close();
+  await service.stop();
+});
+
+test('a connection that is busy is not let go as idle, however long it takes', { skip }, async (t) => {
+  let release;
+  const slow = new Promise((resolve) => { release = resolve; });
+  const closed = [];
+  const fake = () => ({ engine: 'postgres', txn: 'idle', closed: false, all: async () => [], run: async () => { await slow; return { columns: [], rows: [], rowCount: 0 }; }, close: async function close() { this.closed = true; closed.push(this); } });
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() });
+  const service = new RdbService({ db: new sqlite.DatabaseSync(':memory:'), secrets, open: async () => fake() });
+  const pg = (await service.call('saveConnection', { connection: { engine: 'postgres', host: 'db' } })).connection;
+  service.start();
+  const running = service.call('query', { id: pg.id, database: 'app', tab: 'long', sql: 'SELECT pg_sleep(7200)' });
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  // Two hours of sweeps while the statement is still running.
+  for (let minute = 0; minute < 120; minute += 1) t.mock.timers.tick(60_000);
+  assert.equal(closed.length, 0, 'the long query kept its connection');
+  release();
+  const done = await running;
+  assert.equal(done.ok, true, done.error);
+  // Done and then left alone, it is let go like any other.
+  for (let minute = 0; minute < 12; minute += 1) t.mock.timers.tick(60_000);
+  assert.equal(closed.length, 1);
+  await service.stop();
+});
+
+test('a read-only connection does not end anybody\'s session', { skip }, async () => {
+  const service = new RdbService({ db: new sqlite.DatabaseSync(':memory:'), secrets, open: async () => { throw new Error('nothing is opened'); } });
+  const ro = (await service.call('saveConnection', { connection: { engine: 'postgres', host: 'db', readOnly: true } })).connection;
+  const answer = await service.call('kill', { id: ro.id, pid: 42, hard: true });
+  assert.equal(answer.ok, false);
+  assert.match(answer.error, /read-only/);
+});
+
+test('a copy of a connection keeps its password without the form ever holding it', { skip }, async () => {
+  const opened = [];
+  const service = new RdbService({ db: new sqlite.DatabaseSync(':memory:'), secrets, open: async (config) => { opened.push(config); return { engine: 'postgres', txn: 'idle', all: async () => [{ version: 'PostgreSQL 17' }], close: async () => {} }; } });
+  const first = (await service.call('saveConnection', { connection: { engine: 'postgres', host: 'db', user: 'ana', password: 'hunter2' } })).connection;
+  const tested = await service.call('testConnection', { connection: { engine: 'postgres', host: 'db2', user: 'ana', copyPasswordFrom: first.id } });
+  assert.equal(tested.ok, true, tested.error);
+  assert.equal(opened[0].password, 'hunter2');
+  const copy = (await service.call('saveConnection', { connection: { engine: 'postgres', host: 'db2', user: 'ana', copyPasswordFrom: first.id } })).connection;
+  assert.equal(copy.hasPassword, true);
+  assert.equal(service.store.secret(copy.id).password, 'hunter2');
+  // A password typed into the copy is the one it keeps.
+  const other = (await service.call('saveConnection', { connection: { engine: 'postgres', host: 'db3', copyPasswordFrom: first.id, password: 'new-one' } })).connection;
+  assert.equal(service.store.secret(other.id).password, 'new-one');
+});
+
+test('dropping a database first lets go of the connections this app holds to it', { skip }, async () => {
+  const sessions = [];
+  const service = new RdbService({
+    db: new sqlite.DatabaseSync(':memory:'),
+    secrets,
+    open: async (config) => {
+      const session = { engine: 'postgres', database: config.database, txn: 'idle', closed: false, all: async () => [], run: async () => ({ columns: [], rows: [], rowCount: 0 }), close: async function close() { this.closed = true; } };
+      sessions.push(session);
+      return session;
+    },
+  });
+  const pg = (await service.call('saveConnection', { connection: { engine: 'postgres', host: 'db', database: 'postgres' } })).connection;
+  await service.call('query', { id: pg.id, database: 'scratch', tab: 'a', sql: 'SELECT 1' });
+  await service.call('query', { id: pg.id, database: 'keep', tab: 'b', sql: 'SELECT 1' });
+  const dropped = await service.call('query', { id: pg.id, database: 'postgres', tab: 'tree', sql: 'DROP DATABASE "scratch"' });
+  assert.equal(dropped.ok, true, dropped.error);
+  assert.deepEqual(sessions.filter((one) => one.closed).map((one) => one.database), ['scratch']);
+  // In PostgreSQL a schema is not a database: dropping one called "keep" lets go of nothing.
+  await service.call('query', { id: pg.id, database: 'keep', tab: 'c', sql: 'DROP SCHEMA keep CASCADE' });
+  assert.deepEqual(sessions.filter((one) => one.closed).map((one) => one.database), ['scratch']);
+  await service.stop();
+});
+
+test('a SQLite table with no primary key is edited by its rowid', { skip }, async () => {
+  const { call, service, file } = await make();
+  const db = new sqlite.DatabaseSync(file);
+  db.exec("INSERT INTO log VALUES ('mon', 'one'), ('mon', 'one'); CREATE TABLE odd (rowid text, v text); INSERT INTO odd VALUES ('a', 'b');");
+  db.close();
+  const meta = await call('table', { name: 'log' });
+  assert.deepEqual(meta.table.key, ['rowid']);
+  assert.equal(meta.table.keyFrom, 'rowid');
+  const page = await call('rows', { name: 'log', rowid: true, orderBy: [{ column: 'rowid' }] });
+  assert.deepEqual(page.columns.map((one) => one.name), ['rowid', 'at', 'what']);
+  // Two rows that look the same are still two rows: the second is changed, and only the second.
+  const second = page.rows[1][0];
+  const saved = await call('applyChanges', { name: 'log', changes: { updates: [{ key: { rowid: second }, set: { what: 'two' } }] } });
+  assert.equal(saved.ok, true, saved.error);
+  const after = await call('rows', { name: 'log', rowid: true, orderBy: [{ column: 'rowid' }] });
+  assert.deepEqual(after.rows.map((row) => row[2]), ['one', 'two']);
+  // The rowid itself is not a column to write.
+  assert.match((await call('applyChanges', { name: 'log', changes: { updates: [{ key: { rowid: second }, set: { rowid: '99' } }] } })).error, /no column/);
+  // A column that took the name leaves the table with nothing to find its rows by.
+  assert.deepEqual((await call('table', { name: 'odd' })).table.key, []);
+  await service.stop();
+});
+
+test('a file written in Latin-1 is read as Latin-1, so its accents arrive as accents', { skip }, async () => {
+  let chosen = null;
+  const { call, service, dir } = await make({ pickCsv: async () => chosen });
+  chosen = path.join(dir, 'excel.csv');
+  fs.writeFileSync(chosen, Buffer.from('name;email\nJosé Núñez;jn@x.io\n', 'latin1'));
+  const preview = await call('importPreview', { name: 'customer' });
+  assert.equal(preview.ok, true, preview.error);
+  assert.equal(preview.encoding, 'latin1');
+  assert.equal(preview.sample[1][0], 'José Núñez');
+  const done = await call('importRun', { token: preview.token, mapping: [{ from: 0, to: 'name' }, { from: 1, to: 'email' }] });
+  assert.equal(done.ok, true, done.error);
+  const found = await call('rows', { name: 'customer', where: "email = 'jn@x.io'" });
+  assert.equal(found.rows[0][1], 'José Núñez');
+  // The same file in UTF-8 is read as UTF-8, and a person who knows better can say so.
+  fs.writeFileSync(chosen, 'name;email\nJosé;j@x.io\n');
+  assert.equal((await call('importPreview', { name: 'customer' })).encoding, 'utf8');
+  assert.equal((await call('importPreview', { name: 'customer', encoding: 'latin1' })).sample[1][0], 'JosÃ©');
+  await service.stop();
+});
+
+test('what only a terminal client can do is refused before it is sent, not left to take the app down', { skip }, async () => {
+  const sent = [];
+  const service = new RdbService({
+    db: new sqlite.DatabaseSync(':memory:'),
+    secrets,
+    open: async (config) => ({ engine: config.engine, txn: 'idle', all: async () => [], run: async (text) => { sent.push(text); return { columns: [], rows: [], rowCount: 0 }; }, close: async () => {} }),
+  });
+  const pg = (await service.call('saveConnection', { connection: { engine: 'postgres', host: 'db' } })).connection;
+  const my = (await service.call('saveConnection', { connection: { engine: 'mysql', host: 'db' } })).connection;
+  for (const text of ['COPY (SELECT 1) TO STDOUT', 'SELECT 1; copy t from stdin with csv', '\\dt public.*']) {
+    const answer = await service.call('query', { id: pg.id, database: 'app', tab: 'x', sql: text });
+    assert.equal(answer.ok, false, text);
+  }
+  assert.match((await service.call('query', { id: my.id, database: 'shop', tab: 'x', sql: "LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE t" })).error, /LOAD DATA LOCAL/);
+  assert.deepEqual(sent, [], 'nothing reached the server, not even the SELECT before it');
+  // COPY to a file the server writes is the server's business.
+  assert.equal((await service.call('query', { id: pg.id, database: 'app', tab: 'x', sql: "COPY t TO '/tmp/t.csv'" })).ok, true);
+  await service.stop();
 });

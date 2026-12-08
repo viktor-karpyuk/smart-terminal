@@ -52,6 +52,7 @@ const P = fromPanel([
   'FORMAT_CLAUSES', 'FORMAT_STARTS', 'JOIN_WORDS', 'formatSql', 'flowSql',
   'PRIVILEGES', 'grantKind', 'granteeSql', 'grantSql', 'roleFromRow', 'membershipChange',
   'TYPE_HINTS', 'defaultSql', 'designColumns', 'designProblems', 'columnSql', 'createTableSql', 'alterTableSql', 'designScript',
+  'statementBounds', 'statementAt', 'toggleComment', 'rowsAsText', 'filterFor', 'nextOrder', 'insertsFor', 'dropConstraintFor',
 ]);
 /** Out of the panel's context and into this one, so deepEqual compares values and not realms. */
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -941,4 +942,79 @@ test('the charts and the table of a watched window say what they plot', () => {
   assert.deepEqual(table.rows[0], ['6.0', '1200', '5.00', '2.00', '8.00', '×4.0', 'SELECT 1', 'a']);
   assert.deepEqual(table.rows[1], ['0.9', '3', '300', null, null, null, 'SELECT 2', 'b']);
   assert.equal(table.columns.at(-1).name, '_qid');
+});
+
+test('the statement the caret is in is the one that runs, wherever the semicolons hide', () => {
+  const script = "SELECT 1;\nSELECT 'a;b'\nFROM t; -- done\n\nUPDATE x SET y = 1;\n\n";
+  const at = (text) => P.statementAt(script, script.indexOf(text))?.sql;
+  assert.equal(at('SELECT 1'), 'SELECT 1');
+  assert.equal(at("'a;b'"), "SELECT 'a;b'\nFROM t");
+  assert.equal(at('y = 1'), 'UPDATE x SET y = 1');
+  // Left at the end of what was just typed, or on the blank lines after it, the caret still means it.
+  assert.equal(P.statementAt(script, script.length)?.sql, 'UPDATE x SET y = 1');
+  assert.equal(P.statementAt(script, script.indexOf('; -- done') + 1)?.sql, "SELECT 'a;b'\nFROM t");
+  assert.equal(P.statementAt('  \n ', 1), null);
+  assert.equal(P.statementAt('-- only a comment', 3), null);
+});
+
+test('lines are commented out, and back in only when every one of them is', () => {
+  assert.deepEqual(plain(P.toggleComment(['  SELECT 1', '    FROM t', ''])), ['  -- SELECT 1', '  --   FROM t', '']);
+  assert.deepEqual(plain(P.toggleComment(['-- a', '--b'])), ['a', 'b']);
+  assert.deepEqual(plain(P.toggleComment(['-- a', 'b'])), ['-- -- a', '-- b'], 'a mix is commented as a block');
+});
+
+test('rows are copied in the shape the place they go to reads', () => {
+  const columns = [{ name: 'id' }, { name: 'note' }];
+  const rows = [['1', 'tab\there'], ['2', null]];
+  assert.equal(P.rowsAsText('tsv', columns, rows), 'id\tnote\n1\ttab here\n2\t');
+  assert.equal(P.rowsAsText('csv', columns, [['1', 'a,"b"']]), 'id,note\n1,"a,""b"""');
+  assert.equal(P.rowsAsText('markdown', columns, [['1', 'a|b\nc'], ['2', null]]), '| id | note |\n| --- | --- |\n| 1 | a\\|b<br>c |\n| 2 | NULL |');
+  assert.deepEqual(JSON.parse(P.rowsAsText('json', columns, rows)), [{ id: '1', note: 'tab\there' }, { id: '2', note: null }]);
+  assert.equal(P.insertsFor('mysql', 's', 't', [{ name: 'p' }], [['C:\\x'], [null]]), "INSERT INTO `s`.`t` (`p`) VALUES ('C:\\\\x');\nINSERT INTO `s`.`t` (`p`) VALUES (NULL);");
+});
+
+test('a filter from a cell is the condition somebody would have typed', () => {
+  assert.equal(P.filterFor('postgres', 'note', "it's"), `"note" = 'it''s'`);
+  assert.equal(P.filterFor('mysql', 'path', 'C:\\x'), "`path` = 'C:\\\\x'");
+  assert.equal(P.filterFor('sqlite', 'x', null), '"x" IS NULL');
+  assert.equal(P.filterFor('postgres', 'x', null, true), '"x" IS NOT NULL');
+  assert.equal(P.filterFor('postgres', 'x', '5', true), `"x" <> '5'`);
+});
+
+test('a header click sorts by one column; with shift, by several', () => {
+  assert.deepEqual(plain(P.nextOrder([], 'a', false)), [{ column: 'a', desc: false }]);
+  assert.deepEqual(plain(P.nextOrder([{ column: 'a', desc: false }], 'a', false)), [{ column: 'a', desc: true }]);
+  assert.deepEqual(plain(P.nextOrder([{ column: 'a', desc: true }], 'a', false)), []);
+  const two = P.nextOrder([{ column: 'a', desc: false }], 'b', true);
+  assert.deepEqual(plain(two), [{ column: 'a', desc: false }, { column: 'b', desc: false }]);
+  assert.deepEqual(plain(P.nextOrder(two, 'b', true)), [{ column: 'a', desc: false }, { column: 'b', desc: true }]);
+  assert.deepEqual(plain(P.nextOrder(P.nextOrder(two, 'b', true), 'b', true)), [{ column: 'a', desc: false }]);
+  // A plain click after several starts again from that one column.
+  assert.deepEqual(plain(P.nextOrder(two, 'b', false)), [{ column: 'b', desc: false }]);
+});
+
+test('a constraint is dropped the way its engine drops that kind of constraint', () => {
+  const target = '`s`.`t`';
+  assert.equal(P.dropConstraintFor('mysql', target, { name: 'fk_a', type: 'FOREIGN KEY' }), 'ALTER TABLE `s`.`t` DROP FOREIGN KEY `fk_a`');
+  assert.equal(P.dropConstraintFor('mysql', target, { name: 'u', type: 'UNIQUE' }), 'ALTER TABLE `s`.`t` DROP INDEX `u`');
+  assert.equal(P.dropConstraintFor('mysql', target, { name: 'pos', type: 'CHECK' }), 'ALTER TABLE `s`.`t` DROP CHECK `pos`');
+  assert.equal(P.dropConstraintFor('mysql', target, { name: 'PRIMARY', type: 'PRIMARY KEY' }), '');
+  assert.equal(P.dropConstraintFor('postgres', '"t"', { name: 'c', type: 'CHECK' }), 'ALTER TABLE "t" DROP CONSTRAINT "c"');
+  assert.equal(P.dropConstraintFor('sqlite', '"t"', { name: 'c', type: 'CHECK' }), '');
+});
+
+test('the statement at the caret is cut where the app cuts, not at every semicolon', () => {
+  const proc = 'CREATE PROCEDURE purge() BEGIN\n DELETE FROM a WHERE x < 1;\n DELETE FROM sessions WHERE expires < NOW();\nEND;\nSELECT 1;';
+  assert.match(P.statementAt(proc, proc.indexOf('sessions'), 'mysql').sql, /^CREATE PROCEDURE purge\(\)[\s\S]*END$/);
+  assert.equal(P.statementAt("SELECT 'it\\'s; ok'; SELECT 2", 3, 'mysql').sql, "SELECT 'it\\'s; ok'");
+  assert.equal(P.statementAt('SELECT $b1$ ; $b1$; SELECT 2', 3, 'postgres').sql, 'SELECT $b1$ ; $b1$');
+  const script = 'DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END //\nDELIMITER ;\nCALL p();';
+  assert.equal(P.statementAt(script, script.indexOf('SELECT'), 'mysql').sql, 'CREATE PROCEDURE p() BEGIN SELECT 1; END');
+  assert.equal(P.statementAt(script, script.indexOf('CALL'), 'mysql').sql, 'CALL p()');
+  // The same pieces the app sends.
+  const S = require('../electron/rdb-sql');
+  for (const [sql, engine] of [[proc, 'mysql'], [script, 'mysql'], ["SELECT E'a\\';b'; SELECT 2", 'postgres']]) {
+    const mine = P.statementBounds(sql, engine).map((one) => sql.slice(one[0], one[1] - one[2]).trim()).filter(Boolean);
+    assert.deepEqual(plain(mine), S.scan(sql, engine).map((one) => one.text), sql);
+  }
 });
