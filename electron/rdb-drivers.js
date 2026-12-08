@@ -106,7 +106,7 @@ function explain(error, config = {}) {
   const message = String(error?.sqlMessage ?? error?.message ?? error ?? 'It did not say why');
   if (code === 'ECONNREFUSED') return new RdbError(`Nothing is listening at ${where}. Is the server running, and is that the port?`, { code });
   if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return new RdbError(`The host "${config.host}" could not be found.`, { code });
-  if (code === 'ETIMEDOUT' || /timeout/i.test(message) && !error?.severity) return new RdbError(`${where} did not answer in time. A firewall or a VPN that is off does this.`, { code: code || 'ETIMEDOUT' });
+  if (code === 'ETIMEDOUT' || /timeout/i.test(message) && !error?.severity && !error?.sqlState && !error?.errno) return new RdbError(`${where} did not answer in time. A firewall or a VPN that is off does this.`, { code: code || 'ETIMEDOUT' });
   if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'PROTOCOL_CONNECTION_LOST') return new RdbError(`The connection to ${where} was closed by the other side.`, { code });
   if (/does not support SSL|SSL connection is required|no pg_hba.conf entry.*(SSL|encryption)/i.test(message)) {
     return new RdbError(`${message}. Change the SSL setting of this connection.`, { code });

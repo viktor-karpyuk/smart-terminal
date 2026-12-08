@@ -705,7 +705,7 @@ class RdbService {
       query: (args) => this.#query(args),
 
       cancel: async (args) => {
-        const entry = this.sessions.get(this.#key(args.id, args.database, `q:${String(args.tab ?? '')}`));
+        const entry = this.sessions.get(this.#key(args.id, args.database, `q:${String(args.tab ?? 'default')}`));
         if (!entry?.session) return { ok: true, cancelled: false };
         // Not through the lock: the lock is held by the very statement being cancelled.
         return { ok: true, cancelled: await entry.session.cancel() };
@@ -1021,7 +1021,15 @@ class RdbService {
       if (dropped) await this.#closeDatabase(connection.id, dropped, entry);
     }
 
-    return this.#locked(entry, async (session) => {
+    /*
+     * A read-only connection runs what it is sent inside a read-only
+     * transaction. The session setting alone could be switched off by a
+     * SELECT — `set_config('default_transaction_read_only', 'off', false)`
+     * reads as a read — and after it a function that writes went through.
+     * Inside the transaction the server refuses to go back to read-write.
+     */
+    const guarded = (session, work) => (connection.readOnly ? this.#reading(session, work) : work());
+    return this.#locked(entry, (session) => guarded(session, async () => {
       const results = [];
       let failed = null;
       for (let index = 0; index < statements.length; index += 1) {
@@ -1075,7 +1083,7 @@ class RdbService {
         // Something a tree shows may have changed.
         changed: results.some((one) => !one.error && one.kind === 'ddl'),
       };
-    });
+    }));
   }
 
   /**

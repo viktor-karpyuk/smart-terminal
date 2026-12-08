@@ -121,8 +121,11 @@ test('a pull request whose branch cannot be fetched is not fetched again on ever
  * ten minutes. Answers carry the two commits they are about and when those
  * were read; one read before the target moved is kept as a guess, unstamped.
  */
+let sqlite;
+try { sqlite = require('node:sqlite'); } catch { sqlite = null; }
+const skip = sqlite ? false : 'node:sqlite needs Node 22 or newer';
+
 function storeWithPr() {
-  const sqlite = require('node:sqlite');
   const { ReviewStore } = require('../electron/review-store');
   const store = new ReviewStore(new sqlite.DatabaseSync(':memory:'), { encrypt: (t) => t, decrypt: (t) => t });
   const repo = store.saveRepo({ name: 'Demo', provider: 'GITHUB', owner: 'me', slug: 'demo', localPath: '/clone', token: 't' });
@@ -130,7 +133,7 @@ function storeWithPr() {
   return { store, repo };
 }
 
-test('an answer worked out from refs read before the target moved is not stamped', () => {
+test('an answer worked out from refs read before the target moved is not stamped', { skip }, () => {
   const { store, repo } = storeWithPr();
   const askedAt = Date.now() - 1000;
   store.staleConflictsInto(repo.id, 'main', 2);
@@ -154,7 +157,7 @@ test('a head past the commit the answer is about asks again, even when updatedOn
   assert.strictEqual(conflictsWantChecking({ ...pr, headSha: 'c'.repeat(12) }, at), false, 'a short hash of the same head is the same head');
 });
 
-test('a sweep caught by a merge into the target does not stamp, and is followed by one that does', async () => {
+test('a sweep caught by a merge into the target does not stamp, and is followed by one that does', { skip }, async () => {
   const { ReviewEngine } = require('../electron/review-engine');
   const { store, repo } = storeWithPr();
   const engine = Object.create(ReviewEngine.prototype);
@@ -199,7 +202,7 @@ test('a sweep caught by a merge into the target does not stamp, and is followed 
  * the answer was worked out on, the next list read asks again — once per tip,
  * since Bitbucket's tip can lag the one fetched.
  */
-test('Bitbucket: a target that moved is asked about on the next list read, once per tip', async () => {
+test('Bitbucket: a target that moved is asked about on the next list read, once per tip', { skip }, async () => {
   const { ReviewEngine } = require('../electron/review-engine');
   const { Forge } = require('../electron/review-forge');
   const { store, repo } = storeWithPr();

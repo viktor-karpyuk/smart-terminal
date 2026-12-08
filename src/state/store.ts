@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { pickToPause } from '../lib/housekeeping';
+import { defaultLimits, governResources, pickToPause, type ResourceUsage } from '../lib/housekeeping';
 import { FOLLOW_APP, resolveTerminalTheme, setExtensionPalettes, type TerminalPalette } from '../terminals/themes';
 import { featureOn, setTerminalFeatures } from '../terminals/features';
 import { revealLine } from '../lib/editorReveal';
@@ -129,6 +129,8 @@ const DEFAULT_SETTINGS: Settings = {
   sidebarShowMonitor: true,
   pauseOnMinimize: false,
   maxRunningClaude: 0,
+  limitCores: -1,
+  limitMemoryGb: -1,
   sidebarShowClusters: true,
   sidebarShowReviewer: true,
   sidebarShowJenkins: true,
@@ -412,6 +414,8 @@ interface RepoState {
   files: GitFile[];
   /** A merge in progress and what is still in conflict; null when there is none. */
   merge: GitMerge | null;
+  /** A rebase, revert or cherry-pick stopped part-way; null when there is none. */
+  operation: { kind: 'rebase' | 'revert' | 'cherry-pick'; conflicted: string[] } | null;
   /**
    * Whether the line counts beside each file were read.
    *
@@ -572,6 +576,15 @@ interface State {
   /** Named sets of sessions that belong to the same piece of work, shared by every window. */
   groups: SessionGroup[];
   historyOpen: boolean;
+  /** What the sessions take of the machine, as last measured; null until a limit is set. */
+  resourceUsage: ResourceUsage | null;
+  /** The last few minutes of it, oldest first: what the title bar draws. */
+  resourceHistory: { cores: number; memoryBytes: number }[];
+  /** The list of every group and what is in it, from the Groups menu. */
+  groupsOpen: boolean;
+  setGroupsOpen(open: boolean): void;
+  /** Show a session wherever it is: brought back if it was set aside, then put in front. */
+  goToSession(sessionId: string): void;
   /** What the health job last said: shown as a dot beside the housekeeping button. */
   housekeepingStatus: 'fine' | 'attention' | 'limit';
   /** Remote, the phone's server: on or failed, and which sessions a phone has open — and sized. */
@@ -645,6 +658,8 @@ interface State {
   confirmNewSession(name: string, cwd?: string): Promise<string | null>;
   cancelNewSession(): void;
   closeSession(sessionId: string): void;
+  /** Bring back the session closed last in this window, and the one before it when asked again. */
+  reopenClosed(): Promise<void>;
   restartSession(sessionId: string, options?: { fresh?: boolean }): Promise<void>;
   /** Stop it where it is, keeping everything, so it can be picked up later. */
   pauseSession(sessionId: string, by?: 'user' | 'minimize' | 'cap'): Promise<void>;
@@ -704,6 +719,8 @@ interface State {
   restoreMinimizedGroup(groupId: string): void;
   focusDirection(direction: 'left' | 'right' | 'up' | 'down'): void;
   cycleTab(delta: number): void;
+  /** The tab at this place in the pane in front, counted from one; nine is the last. */
+  goToTab(place: number): void;
   sendInput(sessionId: string, data: string): void;
   notifyResize(sessionId: string, cols: number, rows: number): void;
   markActivity(sessionId: string): void;
@@ -938,6 +955,9 @@ export interface CiNotice {
 /** More than this and the oldest go: it is a list to glance at, not a log. */
 const CI_NOTICES_MAX = 50;
 
+/** Sessions closed in this window, oldest first: what Reopen Closed Session works back through. */
+const closedLately: string[] = [];
+
 export const useStore = create<State>((set, get) => ({
   ready: false,
   profiles: [],
@@ -971,6 +991,9 @@ export const useStore = create<State>((set, get) => ({
   sessionSizes: {},
   groups: [],
   historyOpen: false,
+  resourceUsage: null,
+  resourceHistory: [],
+  groupsOpen: false,
   housekeepingStatus: 'fine',
   remote: { enabled: false, running: false, error: null, viewers: [] },
   housekeepingTab: null,
@@ -1438,6 +1461,91 @@ export const useStore = create<State>((set, get) => ({
       event.preventDefault();
       event.returnValue = '';
     });
+    /*
+     * And the main process is told how many, as it changes. Electron shows no
+     * dialog for a refused unload: a quit went through ending every session
+     * and closing the database, and only then met the refusal — a window left
+     * standing over an app that was already gone. Knowing the count, the quit
+     * asks first.
+     */
+    let saidUnsaved = 0;
+    useStore.subscribe((state) => {
+      let count = 0;
+      for (const buffer of Object.values(state.buffers)) if (buffer.text !== buffer.savedText) count += 1;
+      if (count === saidUnsaved) return;
+      saidUnsaved = count;
+      window.api.system.unsaved(count);
+    });
+
+    /*
+     * The limits on what the sessions take of the machine. The main process
+     * measures; this window decides about its own sessions, because only it
+     * knows which of them are on screen.
+     */
+    let holdingCpu = false;
+    let saidStuck = 0;
+    if ((settings.limitCores ?? -1) < 0 || (settings.limitMemoryGb ?? -1) < 0) {
+      // Never chosen: the default share of this machine, from here on a setting like any other.
+      void window.api.resources.machine().then((machine) => {
+        const share = defaultLimits(machine);
+        const now = get().settings;
+        get().updateSettings({
+          limitCores: (now.limitCores ?? -1) < 0 ? share.limitCores : now.limitCores,
+          limitMemoryGb: (now.limitMemoryGb ?? -1) < 0 ? share.limitMemoryGb : now.limitMemoryGb,
+        });
+      });
+    } else {
+      void window.api.resources.limits({ cores: settings.limitCores, memoryGb: settings.limitMemoryGb });
+    }
+    window.api.resources.onUsage((usage) => {
+      const state = get();
+      set({ resourceUsage: usage, resourceHistory: [...state.resourceHistory.slice(-59), usage.used] });
+      const away = new Set([...state.minimized.map((m) => m.sessionId), ...state.minimizedSections.flatMap((m) => m.tabs)]);
+      const front = new Set(allLeaves(state.layout).map((leaf) => leaf.active).filter(Boolean) as string[]);
+      const decided = governResources(
+        usage,
+        Object.values(state.sessions).map((s) => ({
+          id: s.id,
+          ptyId: s.ptyId,
+          kind: s.kind,
+          running: s.status === 'running',
+          visible: front.has(s.id) && !away.has(s.id),
+          busy: s.busy,
+        })),
+        holdingCpu,
+      );
+      holdingCpu = decided.holding;
+      window.api.resources.hold(decided.hold);
+      for (const id of decided.pause) void get().pauseSession(id, 'cap');
+      // Said once in a while, where it will be read: nothing more can be given back without touching what is on screen.
+      if (decided.stuck && Date.now() - saidStuck > 10 * 60_000 && state.activeSessionId) {
+        saidStuck = Date.now();
+        const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+        announce(state.activeSessionId, `\r\n\x1b[38;5;244m── the sessions hold ${gb(usage.used.memoryBytes)} GB, over your limit of ${gb(usage.limits.memoryBytes)} GB; what is left is on screen or mid-turn, so nothing more was paused ──\x1b[0m\r\n`);
+      }
+    });
+
+    /*
+     * The Groups menu is the app's own menu bar, which the main process draws:
+     * it is told the groups and what each holds, when that changes and not
+     * for every keystroke that moves anything else in the store.
+     */
+    let saidGroups = '';
+    const sayGroups = (state: State) => {
+      const list = state.groups.map((group) => ({
+        id: group.id,
+        name: group.name,
+        sessions: Object.values(state.sessions)
+          .filter((session) => session.groupId === group.id)
+          .map((session) => ({ id: session.id, name: sessionLabel(session, state.homedir), front: session.id === state.activeSessionId })),
+      }));
+      const text = JSON.stringify(list);
+      if (text === saidGroups) return;
+      saidGroups = text;
+      window.api.system.groups(list);
+    };
+    useStore.subscribe(sayGroups);
+    sayGroups(get());
 
     window.api.history.setRecordDefault(settings.recordConversations);
     get().refreshAllAuth();
@@ -1554,6 +1662,11 @@ export const useStore = create<State>((set, get) => ({
       window.clearInterval(loginPolls.get(session.profileId));
       loginPolls.delete(session.profileId);
     }
+    // What a slip of ⌘W took can be asked back; a sign-in tab is not something to return to.
+    if (session && session.kind !== 'login') {
+      closedLately.push(sessionId);
+      if (closedLately.length > 20) closedLately.shift();
+    }
     // The conversation is kept so the session can be picked up again later.
     window.api.context.release(sessionId);
     window.api.history.endSession(sessionId, session?.exitCode ?? null);
@@ -1626,6 +1739,15 @@ export const useStore = create<State>((set, get) => ({
       cwd: session.cwd || session.startCwd,
       customTitle: session.customTitle,
       startCwd: session.startCwd,
+      // What the tab was given stays the tab's: a restart rebuilt the record from nothing, and the group, the colour,
+      // the text size and autopilot went with it — then were saved that way.
+      groupId: session.groupId,
+      color: session.color,
+      fontSize: session.fontSize,
+      autopilot: session.autopilot,
+      lastCommand: session.lastCommand,
+      resumeCommand: session.resumeCommand,
+      record: session.recording,
       // Pick the conversation back up instead of throwing it away — unless the
       // whole point of this restart was to leave it behind.
       ...(!fresh && session.claudeSessionId && session.kind === 'claude'
@@ -2461,7 +2583,7 @@ export const useStore = create<State>((set, get) => ({
     async function readRepo(wanted: RepoRead) {
       const base: RepoState = get().repos[root] ?? {
         loading: false, error: null, branch: null, upstream: null, ahead: 0, behind: 0,
-        detached: false, files: [], merge: null, counted: true, commits: [], graphWidth: 1, current: null,
+        detached: false, files: [], merge: null, operation: null, counted: true, commits: [], graphWidth: 1, current: null,
         local: [], remote: [], tags: [], stashes: [], busy: null, notice: null,
       };
       set((prev) => ({ repos: { ...prev.repos, [root]: { ...base, loading: true } } }));
@@ -2492,6 +2614,7 @@ export const useStore = create<State>((set, get) => ({
                     detached: status.detached ?? false,
                     files: status.files ?? [],
                     merge: status.merge ?? null,
+                    operation: status.operation ?? null,
                     counted: status.counted !== false,
                   }
                 : {}),
@@ -2520,6 +2643,10 @@ export const useStore = create<State>((set, get) => ({
    * tells someone what to do next.
    */
   async gitDo(root, name, args, label) {
+    // One at a time in a repository: a second press while the first still ran started a second git, which failed on
+    // the lock and put its failure over the first one's success.
+    const running = get().repos[root]?.busy;
+    if (running) return { ok: false, error: `Still working on: ${running}` };
     set((prev) =>
       prev.repos[root]
         ? { repos: { ...prev.repos, [root]: { ...prev.repos[root], busy: label ?? name, notice: null } } }
@@ -2998,6 +3125,14 @@ export const useStore = create<State>((set, get) => ({
     get().focusSession(next);
   },
 
+  goToTab(place) {
+    const state = get();
+    const leaf = findLeaf(state.layout, state.activeLeafId);
+    if (!leaf || !leaf.tabs.length) return;
+    const wanted = place >= 9 ? leaf.tabs[leaf.tabs.length - 1] : leaf.tabs[place - 1];
+    if (wanted && wanted !== leaf.active) get().focusSession(wanted);
+  },
+
   sendInput(sessionId, data) {
     const session = get().sessions[sessionId];
     if (session?.ptyId) window.api.pty.write(session.ptyId, data);
@@ -3074,6 +3209,9 @@ export const useStore = create<State>((set, get) => ({
     }
     if (after.recordConversations !== before.recordConversations) {
       window.api.history.setRecordDefault(after.recordConversations);
+    }
+    if (after.limitCores !== before.limitCores || after.limitMemoryGb !== before.limitMemoryGb) {
+      void window.api.resources.limits({ cores: Math.max(0, after.limitCores), memoryGb: Math.max(0, after.limitMemoryGb) });
     }
 
     if (after.terminalFeaturesOff !== before.terminalFeaturesOff) syncTerminalExtension(after, get().extensions);
@@ -3236,6 +3374,8 @@ export const useStore = create<State>((set, get) => ({
       title: session.customTitle ?? undefined,
       resumeSessionId: moved.claudeSessionId,
       handoffFrom: { profileId: session.profileId, at: Date.now() },
+      // The same work under another account is still in the group it was in.
+      groupId: session.groupId ?? undefined,
     });
 
     if (newId) {
@@ -3992,6 +4132,16 @@ export const useStore = create<State>((set, get) => ({
     set({ historyOpen: open });
   },
 
+  setGroupsOpen(open) {
+    set({ groupsOpen: open });
+  },
+
+  goToSession(sessionId) {
+    if (!get().sessions[sessionId]) return;
+    get().restoreMinimized(sessionId);
+    get().focusSession(sessionId);
+  },
+
   /**
    * Turn the stored copy of a conversation on or off. Turning it off deletes what
    * was kept — the point of the switch is that nothing is retained against your
@@ -4355,6 +4505,14 @@ export const useStore = create<State>((set, get) => ({
    * Continue a session that was closed earlier. It comes back as a new session
    * resuming the same conversation, with a trail back to the one it continues.
    */
+  async reopenClosed() {
+    // One that history no longer has is passed over for the one closed before it.
+    while (closedLately.length) {
+      const id = closedLately.pop() as string;
+      if (await get().reopenSession(id, undefined, { closeHistory: false })) return;
+    }
+  },
+
   async reopenSession(historyId, asProfileId, options) {
     const past = await window.api.history.session(historyId);
     if (!past) return null;

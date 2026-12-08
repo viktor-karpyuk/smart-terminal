@@ -55,6 +55,9 @@ const WRITE_VERBS = [
   'merge',
   'rebase',
   'abortMerge',
+  'discard',
+  'abortOperation',
+  'continueOperation',
   'revert',
   'stash',
   'stashPop',
@@ -543,7 +546,22 @@ export function permitted(view: { trusted?: boolean; permissions?: string[] }, n
  * do by asking for a terminal.
  */
 // A shell in a database can do anything a query can, so it needs what a query needs.
-const ALSO_NEEDS: Record<string, string[]> = { 'jenkins.ask': ['jenkins.read'], 'timelogbook.ask': ['timelogbook.read'], 'db.ask': ['db.read'], 'db.shell': ['db.write'], 'pf.signIn': ['pf.write'] };
+// The same for the other doors to a session: each reads from what it is asked about — a pod's description and logs, a
+// pull request, a running application — to write the brief, and a terminal alone is not permission to read those.
+const ALSO_NEEDS: Record<string, string[]> = {
+  'jenkins.ask': ['jenkins.read'],
+  'timelogbook.ask': ['timelogbook.read'],
+  'db.ask': ['db.read'],
+  'db.shell': ['db.write'],
+  'pf.signIn': ['pf.write'],
+  'kube.ask': ['kube.read'],
+  'kube.askPlan': ['kube.read'],
+  'review.ask': ['review'],
+  'review.shell': ['review'],
+  'spring.ask': ['spring'],
+  'spring.shell': ['spring'],
+  'spring.debugger': ['spring'],
+};
 
 export function allowed(name: string): boolean {
   return route(name) !== null;
@@ -716,8 +734,11 @@ export function sqlStatements(sql: string, engine?: string): string[] {
     }
     if (two === '/*') {
       const end = source.indexOf('*/', i + 2);
-      bare += ' ';
-      i = end === -1 ? source.length : end + 2;
+      const stop = end === -1 ? source.length : end + 2;
+      // MySQL runs what is inside `/*! … */`; the same reading as electron/rdb-sql.js.
+      const versioned = mysql && source[i + 2] === '!';
+      bare += versioned ? ` ${source.slice(i + 3, stop).replace(/\*\/$/, '').replace(/^\d{5}/, '')} ` : ' ';
+      i = stop;
       continue;
     }
     const escaped = dollars && (ch === 'E' || ch === 'e') && source[i + 1] === "'" && !/[A-Za-z0-9_$]/.test(source[i - 1] ?? '');
@@ -992,6 +1013,10 @@ export function needsConsent(name: string, args: Record<string, unknown>): strin
     // What cannot be built is refused where it is run, with the reason; nothing to ask about.
     try { line = addClusterCommand(args as NewCluster); } catch { return null; }
     return `Run this in a terminal?\n\n${line}\n\nIt adds a context to your kubeconfig, using the login that tool already has. Nothing is created in the cloud.`;
+  }
+  if (name === 'discard') {
+    const paths = Array.isArray(args?.paths) ? args.paths.map(String) : [];
+    return `Discard the changes to ${paths.length === 1 ? paths[0] : `${paths.length} files`}?\n\nThey go back to the last commit. A file git does not have yet is moved to the Trash.`;
   }
   if (name === 'push' && args?.force) {
     return 'Force-push, overwriting what is on the remote?';

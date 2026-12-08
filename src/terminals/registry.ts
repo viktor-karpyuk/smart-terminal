@@ -135,6 +135,27 @@ export function guardedPaste(id: string, text: string) {
 const handles = new Map<string, TerminalHandle>();
 
 /**
+ * What a session printed before it had a terminal to print into.
+ *
+ * A terminal is made when its tab is first shown, and a process starts when
+ * its session does: a window restored with five tabs in one pane has four
+ * shells printing into nothing. All of it was dropped — a resumed
+ * conversation came up blank, "Failed to start session" was never seen — so
+ * it is kept here, up to a ceiling, and written when the terminal is made.
+ */
+const early = new Map<string, { chunks: string[]; size: number }>();
+const EARLY_MAX = 4_000_000;
+
+function keepEarly(id: string, data: string) {
+  const kept = early.get(id) ?? { chunks: [], size: 0 };
+  kept.chunks.push(data);
+  kept.size += data.length;
+  // The oldest goes first: what is on the screen when the tab is shown is the end of it.
+  while (kept.size > EARLY_MAX && kept.chunks.length > 1) kept.size -= kept.chunks.shift()!.length;
+  early.set(id, kept);
+}
+
+/**
  * How many terminals may draw on the GPU at once.
  *
  * Chromium allows sixteen WebGL contexts per renderer process and no more. Ask
@@ -479,6 +500,13 @@ export function ensureTerminal(id: string, options: CreateOptions): TerminalHand
     held: [],
   };
   handles.set(id, handle);
+  // Behind the last run's screen, like anything else printed while that is put back.
+  const before = early.get(id);
+  if (before) {
+    early.delete(id);
+    handle.held?.push(...before.chunks);
+    handle.dirty = true;
+  }
   restoreScreen(handle);
   return handle;
 }
@@ -540,7 +568,7 @@ export function getTerminal(id: string) {
 
 export function writeToTerminal(id: string, data: string) {
   const handle = handles.get(id);
-  if (!handle) return;
+  if (!handle) { keepEarly(id, data); return; }
   handle.dirty = true;
   // The last run's screen goes first; anything new waits behind it.
   if (handle.held) {
@@ -754,6 +782,8 @@ export function setTerminalFontSize(id: string, fontSize: number) {
 }
 
 export function disposeTerminal(id: string) {
+  // Also for a session closed without ever having been shown.
+  early.delete(id);
   const handle = handles.get(id);
   if (!handle) return;
   dropWebgl(id);

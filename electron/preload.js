@@ -356,6 +356,10 @@ contextBridge.exposeInMainWorld('api', {
     homedir: () => ipcRenderer.invoke('system:homedir'),
     paths: () => ipcRenderer.invoke('system:paths'),
     openExternal: (url) => ipcRenderer.send('system:open-external', url),
+    /** How many files this window holds edited and unsaved, said whenever it changes: a quit asks about them before it ends anything. */
+    unsaved: (count) => ipcRenderer.send('system:unsaved', count),
+    /** This window's groups and the sessions in each, for the Groups menu. */
+    groups: (list) => ipcRenderer.send('system:groups', list),
     /** Save some text to a file the person picks. The dialog is the consent. */
     saveText: (name, text) => ipcRenderer.invoke('system:save-text', { name, text }),
     // An image on the clipboard, written down so its path can be pasted.
@@ -365,6 +369,13 @@ contextBridge.exposeInMainWorld('api', {
   },
 
   /** What is on disk and can be given back: sessions, build caches, the Code Reviewer's clones, old installers. */
+  /** A ceiling on what the sessions take of the machine. See electron/resource-governor.js. */
+  resources: {
+    limits: (limits) => ipcRenderer.invoke('resources:limits', limits),
+    machine: () => ipcRenderer.invoke('resources:machine'),
+    hold: (ptyIds) => ipcRenderer.send('resources:hold', ptyIds),
+    onUsage: (handler) => on('resources:usage', handler),
+  },
   housekeeping: {
     inventory: () => ipcRenderer.invoke('housekeeping:inventory'),
     measure: (paths, force = false) => ipcRenderer.invoke('housekeeping:measure', { paths, force }),

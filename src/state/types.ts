@@ -528,6 +528,13 @@ export interface Settings {
   /** Keep at most this many Claude sessions running; the rest, minimized ones first, are paused. 0 is no cap. */
   maxRunningClaude: number;
   /**
+   * The most cores the sessions may take between them, and the most memory in GB.
+   * 0 is no limit. -1 is "never chosen": at start it becomes the default share of
+   * this machine, which cannot be written down before the machine is known.
+   */
+  limitCores: number;
+  limitMemoryGb: number;
+  /**
    * The clusters, when the Kubernetes extension is on.
    *
    * Only then: a list of clusters on the sidebar of somebody who does not run

@@ -246,3 +246,10 @@ test('a replaced transcript is not spliced onto the end of the old one', () => {
 
   assert.deepEqual(db.textOf('s1'), ['new 0', 'new 1', 'new 2'], 'the old conversation is gone, not prepended');
 });
+
+test('a project folder is named the way Claude names it: everything but letters and digits is a dash', () => {
+  const { projectFolder } = require('../electron/context-store');
+  assert.equal(projectFolder('/Users/ana/dev/app'), '-Users-ana-dev-app');
+  assert.equal(projectFolder('/Users/ana/Library/Application Support/Smart Terminal/x'), '-Users-ana-Library-Application-Support-Smart-Terminal-x');
+  assert.equal(projectFolder('/Users/ana/repo/.claude/worktrees/a_b'), '-Users-ana-repo--claude-worktrees-a-b');
+});

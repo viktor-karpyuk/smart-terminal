@@ -102,7 +102,10 @@ function scan(sql, engine) {
       let end = source.indexOf('*/', i + 2);
       end = end === -1 ? source.length : end + 2;
       text += source.slice(i, end);
-      bare += ' ';
+      // A MySQL versioned comment (slash, star, bang) is not a comment: the server runs what is inside, and a dump is
+      // full of them. Read as one, `DROP VIEW v` wrapped that way was a statement of nothing: never sent, never asked about.
+      const versioned = mysql && source[i + 2] === '!';
+      bare += versioned ? ` ${source.slice(i + 3, end).replace(/\*\/$/, '').replace(/^\d{5}/, '')} ` : ' ';
       i = end;
       continue;
     }

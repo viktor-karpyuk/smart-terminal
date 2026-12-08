@@ -234,7 +234,9 @@ export function HistoryPanel() {
               {/* Here rather than in the header: it only means anything on this tab. */}
               <button
                 className={`ghost-btn tiny${confirming ? ' is-danger' : ''}`}
-                title="Remove every finished session from history. Running ones stay."
+                title="Remove every finished session from history, not only the ones a search is showing. Running ones stay."
+                // Armed for one press, and only while it is being looked at.
+                onBlur={() => setConfirming(false)}
                 onClick={async () => {
                   if (!confirming) {
                     setConfirming(true);
@@ -247,7 +249,7 @@ export function HistoryPanel() {
                   void load(() => true);
                 }}
               >
-                {confirming ? 'Sure? Clear' : 'Clear finished'}
+                {confirming ? 'Sure? Clear all of them' : 'Clear all finished'}
               </button>
             </div>
 

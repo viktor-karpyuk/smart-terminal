@@ -503,3 +503,26 @@ test('the tables a statement names are found well enough to fetch their definiti
   assert.deepEqual(names("SELECT 'from nowhere' FROM a JOIN a AS b ON true, LATERAL (SELECT 1) z"), ['a']);
   assert.deepEqual(names('SELECT 1'), []);
 });
+
+test('what MySQL runs inside a versioned comment is read as code, and a plain comment is not', () => {
+  assert.deepEqual(S.scan('/*!50001 DROP VIEW IF EXISTS v*/; SELECT 1', 'mysql').map((one) => one.bare), ['DROP VIEW IF EXISTS v', 'SELECT 1']);
+  assert.deepEqual(S.risks('/*!DROP*/ TABLE t', 'mysql'), ['DROP TABLE']);
+  assert.deepEqual(S.scan('/* a note */ SELECT 1', 'mysql').map((one) => one.bare), ['SELECT 1']);
+  // Postgres has no such thing: there it is a comment.
+  assert.deepEqual(S.scan('/*!50001 DROP VIEW v*/; SELECT 1', 'postgres').map((one) => one.bare), ['SELECT 1']);
+});
+
+test('a dollar tag may carry digits, and what it quotes is one statement', () => {
+  assert.equal(S.scan('DO $body1$ BEGIN a; b; END $body1$; SELECT 2', 'postgres').length, 2);
+});
+
+test('a filter that ends in a comment keeps its order and its page', () => {
+  const sql = S.selectPage({ engine: 'postgres', table: 't', where: "a = 1 -- todo", orderBy: [{ column: 'a' }], limit: 10 });
+  assert.match(sql, /-- todo\n\) ORDER BY "a" LIMIT 10$/);
+  assert.match(S.countRows({ engine: 'postgres', table: 't', where: 'a = 1 -- todo' }), /\n\)$/);
+});
+
+test('rows written as INSERTs for MySQL double a backslash', () => {
+  assert.match(S.toInserts('mysql', null, 't', [{ name: 'a' }], [['c:\\x']]), /VALUES \('c:\\\\x'\)/);
+  assert.match(S.toInserts('postgres', null, 't', [{ name: 'a' }], [['c:\\x']]), /VALUES \('c:\\x'\)/);
+});

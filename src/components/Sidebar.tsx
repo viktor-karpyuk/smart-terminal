@@ -261,6 +261,9 @@ function SectionHeader({
 function Folders() {
   const homedir = useStore((s) => s.homedir);
   const panelIds = useStore(useShallow((s) => Object.keys(s.panels).filter((id) => asFilePanel(s.panels[id])?.root)));
+  // Which repository each is in, as one string: it arrives after the folder opens, and a list memoised on the ids alone
+  // kept a new folder under "Not in a repository" until some other folder was opened or closed.
+  const repoOf = useStore((s) => panelIds.map((id) => asFilePanel(s.panels[id])?.gitRoot ?? '').join('\u0000'));
   const openFilePanel = useStore((s) => s.openFilePanel);
   const activeLeafId = useStore((s) => s.activeLeafId);
   const collapsed = useStore((s) => s.settings.sidebarFoldersCollapsed);
@@ -276,7 +279,8 @@ function Folders() {
       byRepo.set(key, [...(byRepo.get(key) ?? []), id]);
     }
     return [...byRepo.entries()].sort(([a], [b]) => a.localeCompare(b));
-  }, [panelIds]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelIds, repoOf]);
 
   return (
     <List
@@ -712,7 +716,9 @@ function ReviewerList({ inline = false }: { inline?: boolean }) {
       );
     };
     read();
-    const stop = window.api.review.onEvent(() => {
+    const stop = window.api.review.onEvent((event) => {
+      // Not for each line a running review prints: the summary is the same, and reading it costs a pass over every repository.
+      if ((event as { type?: string } | null)?.type === 'activity') return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(read, 500);
     });

@@ -1,9 +1,13 @@
 'use strict';
 const { execFile } = require('node:child_process');
 
-const LSOF = '/usr/sbin/lsof';
-const PGREP = '/usr/bin/pgrep';
-const PS = '/bin/ps';
+const fs = require('node:fs');
+
+/** Where the tool is on this system: macOS and the Linux distributions do not agree, and a path that is not there fails every tick in silence. */
+const found = (name, places) => places.find((place) => fs.existsSync(place)) ?? name;
+const LSOF = found('lsof', ['/usr/sbin/lsof', '/usr/bin/lsof', '/bin/lsof']);
+const PGREP = found('pgrep', ['/usr/bin/pgrep', '/bin/pgrep']);
+const PS = found('ps', ['/bin/ps', '/usr/bin/ps']);
 
 /**
  * How often to ask, when something is actually happening.
@@ -138,7 +142,8 @@ class CwdWatcher {
 
         const changes = [];
         for (const session of sessions) {
-          const cwd = byPid.get(session.pid);
+          // A reading that left this process out says nothing new about where it is: without this, every tick was a change.
+          const cwd = byPid.get(session.pid) ?? this.known.get(session.id)?.cwd;
           const child = children.get(session.pid) ?? null;
           const foreground = child?.name ?? null;
           const command = child?.command ?? null;

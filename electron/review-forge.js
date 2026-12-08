@@ -267,6 +267,9 @@ function shapeMergeRules({ requiredApprovals = 0, requiredChecks = [], checksReq
   return shaped;
 }
 
+/** For how long a server that did not answer a whole request, retries and all, is taken to be down. */
+const DOWN_MS = 45_000;
+
 class Forge {
   /**
    * @param {object} deps
@@ -287,6 +290,9 @@ class Forge {
     this.reviewComments = new Map();
     this.branchLists = new Map();
     this.ownDomains = new Map();
+    /** Servers that did not answer a moment ago, by host: `{ until, said }`. */
+    this.down = new Map();
+    this.now = () => Date.now();
   }
 
   /**
@@ -296,6 +302,20 @@ class Forge {
   async send(url, { method = 'GET', headers = {}, body, idempotent = method === 'GET', attempts = 10, context = '', conditional = false, backoff, retry401 = true, redirect } = {}) {
     let lastStatus = 0;
     let lastBody = '';
+    /*
+     * A server that did not answer a whole request, retries and all, is not
+     * put through them again for the next repository on it: thirty
+     * repositories on one server that was down meant hours for one round of
+     * the watch, with everything on other servers waiting behind it. For a
+     * short while every read of that server fails at once with what it said.
+     */
+    let host = '';
+    try { host = new URL(url).host; } catch { /* not an address: the fetch will say so */ }
+    const known = this.down.get(host);
+    if (known && idempotent) {
+      if (known.until > this.now()) throw new ForgeError(`${context ? `[${context}] ` : ''}${known.said}`, 0, '');
+      this.down.delete(host);
+    }
     for (let attempt = 0; attempt < attempts; attempt++) {
       let response;
       try {
@@ -318,6 +338,7 @@ class Forge {
         await this.sleep(retryDelay(attempt, this.random));
         continue;
       }
+      if (host) this.down.delete(host);
       const text = await response.text();
       if ((response.status >= 200 && response.status < 300) || (conditional && response.status === 304)) {
         return { status: response.status, body: text, headers: response.headers };
@@ -330,6 +351,8 @@ class Forge {
       if (attempt === attempts - 1) break;
       await this.sleep(backoff ? backoff(attempt) : retryDelay(attempt, this.random));
     }
+    // It never answered, through every retry: the next reads of that server are not made to wait through them again.
+    if (!lastStatus && idempotent && host) this.down.set(host, { until: this.now() + DOWN_MS, said: lastBody });
     throw new ForgeError(
       lastStatus ? describe(context, lastStatus, lastBody, attempts, retry401) : `${context ? `[${context}] ` : ''}${lastBody}`,
       lastStatus,

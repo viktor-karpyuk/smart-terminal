@@ -90,9 +90,12 @@ test('sweep finishes removals a previous run left behind', async () => {
   const dir = repo();
   fs.mkdirSync(path.join(dir, '.angular.trash-7'));
   fs.mkdirSync(path.join(dir, 'target.trash-8'));
+  // Somebody's own folder that happens to end the same way is not this app's to finish removing.
+  fs.mkdirSync(path.join(dir, 'notes.trash-2'));
   assert.deepEqual(caches.pendingTrash([dir]).map((p) => path.basename(p)).sort(), ['.angular.trash-7', 'target.trash-8']);
   const swept = await caches.sweep([dir]);
   assert.equal(swept.length, 2);
   assert.ok(!fs.existsSync(path.join(dir, '.angular.trash-7')));
+  assert.ok(fs.existsSync(path.join(dir, 'notes.trash-2')));
   assert.deepEqual(caches.pendingTrash([dir]), []);
 });

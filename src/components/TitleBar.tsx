@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
 import { allTabs } from '../state/layout';
@@ -6,6 +6,10 @@ import { SplitRightIcon, SplitDownIcon, EvenSplitsIcon, MaximizeIcon } from './i
 import { UsageGauge } from './UsageGauge';
 import { CiBell } from './CiNotices';
 import { legible } from '../lib/looks';
+import { sessionLabel } from '../lib/labels';
+import { Popover } from './Popover';
+import { openSettingsOn } from './AppearancePanel';
+import type { Session } from '../state/types';
 
 export function TitleBar() {
   const settings = useStore((s) => s.settings);
@@ -83,6 +87,7 @@ export function TitleBar() {
       <div className="titlebar-centre">
         {gaugeProfile && <UsageGauge profileId={gaugeProfile.id} />}
         <SystemVitals />
+        <PerformanceMonitor />
       </div>
 
       <div className="titlebar-actions">
@@ -231,6 +236,118 @@ function HousekeepingButton() {
         <path d="M3 3.5h8M4 3.5l.7 8h4.6l.7-8M5.8 3.5V2.2h2.4v1.3" />
       </svg>
     </button>
+  );
+}
+
+/** Points for a polyline through the samples, newest at the right edge, in a box `w` by `h`. */
+function sparkPoints(values: number[], top: number, w: number, h: number, slots = 60): string {
+  if (!values.length) return '';
+  const stepX = w / (slots - 1);
+  const start = w - (values.length - 1) * stepX;
+  return values
+    .map((value, index) => `${(start + index * stepX).toFixed(1)},${(h - 1 - (Math.min(value, top) / (top || 1)) * (h - 2)).toFixed(1)}`)
+    .join(' ');
+}
+
+/**
+ * What the sessions are taking of the machine, live, in the title bar: the
+ * cores over the last five minutes as a line, and cores and memory as numbers
+ * against their limits. Clicking it lists the sessions, the heaviest first —
+ * which one it is, is the question the totals raise.
+ */
+function PerformanceMonitor() {
+  const usage = useStore((s) => s.resourceUsage);
+  const history = useStore((s) => s.resourceHistory);
+  const sessions = useStore((s) => s.sessions);
+  const homedir = useStore((s) => s.homedir);
+  const goTo = useStore((s) => s.goToSession);
+  const anchor = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  if (!usage) return null;
+  const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)}`;
+  const { used, limits, machine, over } = usage;
+  const coreTop = Math.max(limits.cores || 0, ...history.map((one) => one.cores), 1);
+  const memTop = limits.memoryBytes || machine.memoryBytes;
+  const byPty = new Map(Object.values(sessions).filter((one) => one.ptyId).map((one) => [one.ptyId as string, one]));
+  const rows = usage.sessions
+    .map((one) => ({ ...one, session: byPty.get(one.ptyId) }))
+    .filter((one) => one.session)
+    .sort((a, b) => b.cpu - a.cpu || b.rss - a.rss);
+  const W = 64;
+  const H = 16;
+  return (
+    <>
+      <button
+        ref={anchor}
+        className={`titlebar-vitals titlebar-perf${over.cores || over.memory ? ' is-limit' : ''}`}
+        onClick={() => setOpen((was) => !was)}
+        aria-label="Performance of the sessions"
+        aria-expanded={open}
+        title={`The sessions are using ${used.cores.toFixed(1)} of ${limits.cores || machine.cores} cores and ${gb(used.memoryBytes)} of ${gb(memTop)} GB${limits.cores || limits.memoryBytes ? ' (your limits)' : ''}.\nClick for each session.`}
+      >
+        <svg className="perf-spark" width={W} height={H} viewBox={`0 0 ${W} ${H}`} aria-hidden="true">
+          {limits.cores > 0 && (
+            <line className="perf-limit" x1="0" x2={W} y1={H - 1 - (limits.cores / coreTop) * (H - 2)} y2={H - 1 - (limits.cores / coreTop) * (H - 2)} />
+          )}
+          <polyline points={sparkPoints(history.map((one) => one.cores), coreTop, W, H)} />
+        </svg>
+        <span className={`titlebar-vital${over.cores ? ' is-limit' : ''}`}>
+          <small>CPU</small> {used.cores.toFixed(1)}
+          <em>/{limits.cores || machine.cores}</em>
+        </span>
+        <span className={`titlebar-vital${over.memory ? ' is-limit' : ''}`}>
+          <small>RAM</small> {gb(used.memoryBytes)}
+          <em>/{gb(memTop).replace(/\.0$/, '')} GB</em>
+        </span>
+      </button>
+      {open && (
+        <Popover anchorEl={anchor.current} onClose={() => setOpen(false)}>
+          <div className="perf-panel">
+            <div className="perf-head">
+              <strong>Performance</strong>
+              <span>the sessions, heaviest first</span>
+            </div>
+            <PerfBar label="CPU" used={used.cores} limit={limits.cores} total={machine.cores} text={`${used.cores.toFixed(1)} of ${limits.cores || machine.cores} cores`} />
+            <PerfBar label="Memory" used={used.memoryBytes} limit={limits.memoryBytes} total={machine.memoryBytes} text={`${gb(used.memoryBytes)} of ${gb(memTop).replace(/\.0$/, '')} GB`} />
+            <div className="perf-list">
+              {rows.length === 0 && <div className="groups-empty">No sessions are running.</div>}
+              {rows.map((row) => (
+                <button
+                  key={row.ptyId}
+                  className="perf-row"
+                  title="Go to this session"
+                  onClick={() => { setOpen(false); goTo((row.session as Session).id); }}
+                >
+                  <span className="perf-name">
+                    {sessionLabel(row.session as Session, homedir)}
+                    {row.held && <i title="Held at background priority while the CPU limit is passed">background</i>}
+                  </span>
+                  <span className="perf-num">{(row.cpu / 100).toFixed(1)} <small>cores</small></span>
+                  <span className="perf-num">{row.rss >= 1024 ** 3 ? `${gb(row.rss)} ` : `${Math.round(row.rss / 1024 ** 2)} `}<small>{row.rss >= 1024 ** 3 ? 'GB' : 'MB'}</small></span>
+                </button>
+              ))}
+            </div>
+            <button className="link-btn perf-settings" onClick={() => { setOpen(false); openSettingsOn('resources'); }}>
+              Change the limits…
+            </button>
+          </div>
+        </Popover>
+      )}
+    </>
+  );
+}
+
+/** One resource as a bar: what is used, and a mark where the limit is. */
+function PerfBar({ label, used, limit, total, text }: { label: string; used: number; limit: number; total: number; text: string }) {
+  const pct = (value: number) => `${Math.min(100, (value / (total || 1)) * 100).toFixed(1)}%`;
+  return (
+    <div className="perf-bar">
+      <div className="perf-bar-text"><span>{label}</span><span>{text}</span></div>
+      <div className={`perf-bar-track${limit && used > limit ? ' is-over' : ''}`}>
+        <div style={{ width: pct(used) }} />
+        {limit > 0 && limit < total && <i style={{ left: pct(limit) }} title="Your limit" />}
+      </div>
+    </div>
   );
 }
 

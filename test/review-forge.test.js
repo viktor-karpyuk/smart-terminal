@@ -478,6 +478,50 @@ test('GitHub updates a branch by merging the target in, onto the head read; its 
   assert.equal(updateRefusal('FORGEJO', { status: 0, message: 'socket hang up' }).reason, 'network');
 });
 
+test('a server that did not answer a whole request is taken to be down for a while', async () => {
+  const { Forge } = require('../electron/review-forge');
+  let asked = 0;
+  const forge = new Forge({ fetch: async () => { asked += 1; throw new Error('net::ERR_CONNECTION_REFUSED'); }, sleep: async () => {} });
+  let clock = 1_000_000;
+  forge.now = () => clock;
+  await assert.rejects(forge.send('https://git.example.com/api/v1/user', { context: 'me' }), /ERR_CONNECTION_REFUSED/);
+  assert.equal(asked, 10);
+  await assert.rejects(forge.send('https://git.example.com/api/v1/repos/a/b/pulls', { context: 'list' }), /ERR_CONNECTION_REFUSED/);
+  assert.equal(asked, 10, 'the next read of that server fails at once');
+  // Another server is another matter, and so is this one a minute later.
+  await assert.rejects(forge.send('https://other.example.com/x'), /ERR_CONNECTION_REFUSED/);
+  assert.equal(asked, 20);
+  clock += 60_000;
+  await assert.rejects(forge.send('https://git.example.com/api/v1/user'), /ERR_CONNECTION_REFUSED/);
+  assert.equal(asked, 30, 'asked again once the while is over');
+});
+
+test('a server that answers again is not held to be down', async () => {
+  const { Forge } = require('../electron/review-forge');
+  let fail = true;
+  const forge = new Forge({ fetch: async () => { if (fail) throw new Error('fetch failed'); return { status: 200, headers: new Map(), text: async () => '{}' }; }, sleep: async () => {} });
+  let clock = 0;
+  forge.now = () => clock;
+  await assert.rejects(forge.send('https://git.example.com/a'));
+  fail = false;
+  clock += 46_000;
+  assert.equal((await forge.send('https://git.example.com/a')).status, 200);
+  fail = true;
+  // It is asked again in full, not refused from memory.
+  let before = 0;
+  forge.fetch = async () => { before += 1; throw new Error('fetch failed'); };
+  await assert.rejects(forge.send('https://git.example.com/a'));
+  assert.equal(before, 10);
+});
+
+test('a clone address given as the server is cut back to the server', () => {
+  const { cleanBaseUrl } = require('../electron/review-store');
+  assert.equal(cleanBaseUrl('https://git.example.com/'), 'https://git.example.com');
+  assert.equal(cleanBaseUrl('git.example.com/forgejo'), 'https://git.example.com/forgejo');
+  assert.equal(cleanBaseUrl('https://git.example.com/team/app.git'), 'https://git.example.com');
+  assert.equal(cleanBaseUrl('https://git.example.com/forgejo/team/app.git/'), 'https://git.example.com/forgejo');
+});
+
 test('a host that does not resolve is asked twice, not ten times, and the reason is in the error', async () => {
   const { Forge: F } = require('../electron/review-forge');
   const rules = require('../electron/review-rules');

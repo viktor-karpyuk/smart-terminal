@@ -159,6 +159,63 @@ export function pickToPause(sessions: { id: string; minimized: boolean; busy: bo
     .map((s) => s.id);
 }
 
+/** The share of the machine the sessions get until somebody says otherwise. */
+export const RESOURCE_DEFAULT_SHARE = 0.3;
+
+/** That share of this machine, in whole cores and whole GB, and never less than one of either. */
+export function defaultLimits(machine: { cores: number; memoryBytes: number }): { limitCores: number; limitMemoryGb: number } {
+  return {
+    limitCores: Math.max(1, Math.round(machine.cores * RESOURCE_DEFAULT_SHARE)),
+    limitMemoryGb: Math.max(1, Math.round((machine.memoryBytes / 1024 ** 3) * RESOURCE_DEFAULT_SHARE)),
+  };
+}
+
+/** What the main process measured of the sessions, against the limits set. See electron/resource-governor.js. */
+export interface ResourceUsage {
+  machine: { cores: number; memoryBytes: number };
+  limits: { cores: number; memoryBytes: number };
+  used: { cores: number; memoryBytes: number };
+  over: { cores: boolean; memory: boolean };
+  sessions: { ptyId: string; rss: number; cpu: number; held: boolean }[];
+}
+
+/**
+ * What to do about a measurement that is over a limit.
+ *
+ * Memory: Claude sessions nobody is looking at and that are not mid-turn are
+ * paused, the heaviest first, until what is left fits. CPU: every session
+ * that is not on screen is held in the background — and stays held until the
+ * load is well under the line (70%), not just under it, or holding and letting
+ * go would alternate every few seconds. What is on screen is never chosen.
+ */
+export function governResources(
+  usage: ResourceUsage,
+  sessions: { id: string; ptyId: string | null; kind: string; running: boolean; visible: boolean; busy: boolean }[],
+  holding: boolean,
+): { pause: string[]; hold: string[]; holding: boolean; stuck: boolean } {
+  const weight = new Map(usage.sessions.map((one) => [one.ptyId, one]));
+  const pause: string[] = [];
+  let stuck = false;
+  if (usage.over.memory) {
+    let excess = usage.used.memoryBytes - usage.limits.memoryBytes;
+    const able = sessions
+      .filter((s) => s.kind === 'claude' && s.running && !s.visible && !s.busy && s.ptyId && weight.has(s.ptyId))
+      .sort((a, b) => (weight.get(b.ptyId as string)?.rss ?? 0) - (weight.get(a.ptyId as string)?.rss ?? 0));
+    for (const one of able) {
+      if (excess <= 0) break;
+      pause.push(one.id);
+      excess -= weight.get(one.ptyId as string)?.rss ?? 0;
+    }
+    stuck = excess > 0;
+  }
+  const limit = usage.limits.cores;
+  const keep = Boolean(limit) && (usage.over.cores || (holding && usage.used.cores > limit * 0.7));
+  const hold = keep
+    ? sessions.filter((s) => s.running && !s.visible && s.ptyId && !pause.includes(s.id)).map((s) => s.ptyId as string)
+    : [];
+  return { pause, hold, holding: keep, stuck };
+}
+
 /** The items in one bucket, largest first. */
 export function inBucket(items: HousekeepingItem[], bucket: HousekeepingBucket): HousekeepingItem[] {
   return items.filter((one) => one.bucket === bucket);

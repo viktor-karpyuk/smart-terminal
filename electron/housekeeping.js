@@ -296,6 +296,8 @@ class Housekeeping {
         return this.forgetTranscripts(ids);
       case 'delete-sessions':
         return this.deleteSessions(ids);
+      case 'discard-workshops':
+        return this.discardWorkshops(ids);
       case 'db-checkpoint': {
         const out = this.db.maintain({ checkpoint: true });
         const bytes = out.done.find((d) => d.op === 'checkpoint')?.bytes ?? 0;
@@ -704,8 +706,16 @@ class Housekeeping {
   forgetTranscripts(sessionIds = []) {
     let bytes = 0;
     let count = 0;
+    const snapshots = path.join(this.userData, 'context-snapshots');
     for (const id of new Set(sessionIds)) {
-      const dir = path.join(this.userData, 'context-snapshots', id);
+      /*
+       * The id becomes a folder that is removed whole. An empty one is the
+       * folder of every conversation, and `..` is the app's own data: a
+       * session id is letters, digits and dashes, and anything else is not one.
+       */
+      if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{5,}$/.test(id)) continue;
+      const dir = path.join(snapshots, id);
+      if (path.dirname(dir) !== snapshots) continue;
       const before = (this.db.sessionSizes([id])[id] ?? 0) + snapshotBytes(dir);
       this.db.forgetTranscript(id);
       try {

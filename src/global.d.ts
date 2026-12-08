@@ -163,6 +163,8 @@ export interface GitResult {
   counted?: boolean;
   /** A merge in progress, and the files still in conflict (unmerged, or with markers left in). */
   merge?: GitMerge | null;
+  /** A rebase, revert or cherry-pick stopped part-way, and the files still in conflict. */
+  operation?: { kind: 'rebase' | 'revert' | 'cherry-pick'; conflicted: string[] } | null;
   /** A conflict fix's progress, from `conflictsJob` and the steps after it. */
   job?: GitConflictJob | null;
   commits?: GitCommit[];
@@ -1242,6 +1244,10 @@ declare global {
         homedir(): Promise<string>;
         paths(): Promise<{ home: string; accountsRoot: string }>;
         openExternal(url: string): void;
+        /** How many files this window holds edited and unsaved. */
+        unsaved(count: number): void;
+        /** This window's groups and the sessions in each, for the Groups menu. */
+        groups(list: { id: string; name: string; sessions: { id: string; name: string; front: boolean }[] }[]): void;
         /** Save some text to a file the person picks. The dialog is the consent. */
         saveText(
           name: string,
@@ -1254,6 +1260,14 @@ declare global {
         ): Promise<{ ok: boolean; file?: string; bytes?: number; error?: string }>;
         /** The dock's number (the taskbar's elsewhere): how much is waiting on you. */
         setBadge(count: number): Promise<void>;
+      };
+      /** A ceiling on what the sessions take of the machine. See electron/resource-governor.js. */
+      resources: {
+        limits(limits: { cores: number; memoryGb: number }): Promise<{ cores: number; memoryBytes: number; machine: { cores: number; memoryBytes: number } }>;
+        machine(): Promise<{ cores: number; memoryBytes: number }>;
+        /** Which of this window's terminals to hold in the background; none lets them all go. */
+        hold(ptyIds: string[]): void;
+        onUsage(handler: (usage: import('./lib/housekeeping').ResourceUsage) => void): () => void;
       };
       /** What is on disk and can be given back. See electron/housekeeping.js. */
       housekeeping: {

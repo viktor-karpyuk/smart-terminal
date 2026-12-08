@@ -5,7 +5,7 @@ const { Menu, app, shell } = require('electron');
  * App menu. Accelerators live here rather than in the renderer so they fire
  * reliably even while xterm has keyboard focus.
  */
-function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = () => {}) {
+function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = () => {}, groups = []) {
   const isMac = process.platform === 'darwin';
   const action = (id) => () => send('menu:action', { id });
 
@@ -65,7 +65,8 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         // closed, back with everything that was in it.
         {
           label: 'Reopen Closed Window',
-          accelerator: 'CmdOrCtrl+Shift+T',
+          // Not ⇧⌘T: that is New Shell, and of two items with one key only one answers it.
+          accelerator: 'CmdOrCtrl+Alt+Shift+T',
           click: () => reopenWindow(),
         },
         { type: 'separator' },
@@ -74,6 +75,7 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         { label: 'Duplicate Session', accelerator: 'CmdOrCtrl+Shift+K', click: action('duplicate') },
         { type: 'separator' },
         { label: 'Close Session', accelerator: 'CmdOrCtrl+W', click: action('close') },
+        { label: 'Reopen Closed Session', accelerator: 'CmdOrCtrl+Alt+T', click: action('reopen-closed') },
         { label: 'Restart Session', accelerator: 'CmdOrCtrl+R', click: action('restart') },
         { label: 'Run Claude in This Tab', accelerator: 'CmdOrCtrl+Return', click: action('run-claude') },
         { type: 'separator' },
@@ -107,6 +109,31 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
       ],
     },
     {
+      /*
+       * Every group of the window in front, each opening onto the sessions
+       * it holds. A menu bar cannot be typed into, so the first item is the
+       * search — and on macOS, Help's own search finds these by name too.
+       */
+      label: 'Groups',
+      submenu: [
+        { label: 'Find a Group…', accelerator: 'CmdOrCtrl+Shift+G', click: action('groups') },
+        { type: 'separator' },
+        ...(groups.length
+          ? groups.map((group) => ({
+              label: `${group.name}${group.sessions.length ? `  (${group.sessions.length})` : ''}`,
+              submenu: group.sessions.length
+                ? group.sessions.map((session) => ({
+                    label: session.name,
+                    type: 'checkbox',
+                    checked: Boolean(session.front),
+                    click: action(`go-session:${session.id}`),
+                  }))
+                : [{ label: 'No sessions in it', enabled: false }],
+            }))
+          : [{ label: 'No groups yet', enabled: false }]),
+      ],
+    },
+    {
       label: 'Layout',
       submenu: [
         { label: 'Split Right', accelerator: 'CmdOrCtrl+D', click: action('split-right') },
@@ -119,6 +146,13 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         { type: 'separator' },
         { label: 'Next Tab', accelerator: 'Ctrl+Tab', click: action('next-tab') },
         { label: 'Previous Tab', accelerator: 'Ctrl+Shift+Tab', click: action('prev-tab') },
+        // ⌘1…⌘8 for a tab by where it is, ⌘9 for the last, as in a browser. Alt elsewhere: Ctrl+digit is the shell's.
+        ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ({
+          label: n === 9 ? 'Last Tab' : `Tab ${n}`,
+          accelerator: `${process.platform === 'darwin' ? 'Cmd' : 'Alt'}+${n}`,
+          click: action(`tab-${n}`),
+          visible: false,
+        })),
         { type: 'separator' },
         { label: 'Close Pane', accelerator: 'CmdOrCtrl+Alt+W', click: action('close-pane') },
         { label: 'Even Out Splits', accelerator: 'CmdOrCtrl+Alt+0', click: action('even-splits') },

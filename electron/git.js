@@ -127,6 +127,7 @@ async function status(root) {
     }
   }
   out.merge = await mergeState(root, out.files);
+  out.operation = out.merge ? null : await operationState(root, out.files);
   return out;
 }
 
@@ -197,6 +198,68 @@ function looksBinary(file) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Throw away what changed in these files, back to the last commit.
+ *
+ * A file the last commit has is put back as it was there, staged or not. One
+ * it does not have — new, added or not — is taken out of the index and handed
+ * to `remove`, which the app gives as "move to the Trash": the only copy of an
+ * untracked file is the one on the disk, and that is not deleted outright.
+ */
+async function discard(root, paths, { remove = (full) => fs.promises.rm(full, { recursive: true, force: true }) } = {}) {
+  const list = (paths ?? []).filter((one) => typeof one === 'string' && one && !one.startsWith('-') && inside(root, one));
+  if (!list.length) return { ok: false, error: 'Nothing to discard.' };
+  const kept = [];
+  const fresh = [];
+  for (const one of list) {
+    ((await run(root, ['cat-file', '-e', `HEAD:${one}`])).ok ? kept : fresh).push(one);
+  }
+  if (kept.length) {
+    const back = await overPaths(root, ['restore', '--source=HEAD', '--staged', '--worktree', '--'], kept);
+    if (!back.ok) return back;
+  }
+  if (fresh.length) {
+    const out = await overPaths(root, ['rm', '--cached', '--quiet', '--ignore-unmatch', '-r', '--'], fresh);
+    if (!out.ok) return out;
+    for (const one of fresh) {
+      const full = inside(root, one);
+      if (fs.existsSync(full)) await remove(full);
+    }
+  }
+  return { ok: true, stdout: '', stderr: '', discarded: list.length };
+}
+
+/**
+ * A rebase, a revert or a cherry-pick that stopped part-way.
+ *
+ * git leaves each of them standing on a conflict, waiting to be continued or
+ * given up, and says so only in files under `.git`. The panel looked for a
+ * merge alone: a rebase that stopped showed a detached HEAD and some `!` rows,
+ * with no way on and no way back but a terminal.
+ */
+async function operationState(root, files = []) {
+  const dir = (await run(root, ['rev-parse', '--absolute-git-dir'])).stdout.trim();
+  if (!dir) return null;
+  const there = (name) => fs.existsSync(path.join(dir, name));
+  const kind = there('rebase-merge') || there('rebase-apply') ? 'rebase' : there('REVERT_HEAD') ? 'revert' : there('CHERRY_PICK_HEAD') ? 'cherry-pick' : null;
+  if (!kind) return null;
+  return { kind, conflicted: files.filter((file) => file.unmerged).map((file) => file.path) };
+}
+
+/** Give up whichever of them is in progress, back to where it started. */
+async function abortOperation(root) {
+  const state = await operationState(root);
+  if (!state) return { ok: false, error: 'Nothing is in progress.' };
+  return run(root, [state.kind, '--abort']);
+}
+
+/** Go on with it, once nothing is left in conflict. The message it had is kept: nobody is asked for one in an editor. */
+async function continueOperation(root) {
+  const state = await operationState(root);
+  if (!state) return { ok: false, error: 'Nothing is in progress.' };
+  return run(root, ['-c', 'core.editor=true', state.kind, '--continue']);
 }
 
 /**
@@ -297,9 +360,14 @@ async function stat(root, { staged = false } = {}) {
   const result = await run(root, args);
   if (!result.ok) return {};
   const counts = {};
-  const parts = result.stdout.split('\0').filter(Boolean);
-  for (const part of parts) {
-    const [added, removed, file] = part.split('\t');
+  const parts = result.stdout.split('\0');
+  for (let index = 0; index < parts.length; index += 1) {
+    if (!parts[index]) continue;
+    const [added, removed, listed] = parts[index].split('\t');
+    if (added === undefined || removed === undefined) continue;
+    // A rename under -z: counts with an empty path, then the old name and the new one. It is counted under the new.
+    const file = listed || parts[index + 2];
+    if (!listed) index += 2;
     if (!file) continue;
     counts[file] = { added: Number(added) || 0, removed: Number(removed) || 0 };
   }
@@ -420,8 +488,36 @@ async function refs(root) {
   };
 }
 
+/**
+ * A ref, a sha or a branch name that came from outside, before git is handed it.
+ *
+ * git reads anything that starts with a dash as an option wherever it stands:
+ * `show --output=/some/file` writes over that file, `checkout -f` throws away
+ * what is uncommitted, `rebase --exec=…` runs a command. These come from a
+ * panel, which may be somebody else's extension, so a name is a name or it is
+ * refused.
+ */
+const badName = (value) => {
+  const text = String(value ?? '');
+  return !text || text.startsWith('-') || /[\0\r\n]/.test(text);
+};
+const refused = (value) => ({ ok: false, error: `"${String(value ?? '').slice(0, 80)}" is not a name git takes here.`, stdout: '', stderr: '' });
+/** Run it when every name is one; otherwise the refusal, as a failed run. */
+const named = (names, work) => {
+  const bad = names.find(badName);
+  return bad === undefined ? work() : Promise.resolve(refused(bad));
+};
+
+/** A path inside the repository, or null: nothing above it and nothing absolute that is not under it. */
+function inside(root, file) {
+  const base = path.resolve(String(root));
+  const full = path.resolve(base, String(file ?? ''));
+  return full === base || full.startsWith(base + path.sep) ? full : null;
+}
+
 /** How far apart two refs are, for "2 commits you have that main does not". */
 async function compare(root, a, b) {
+  if (badName(a) || badName(b)) return { ahead: 0, behind: 0 };
   const result = await run(root, ['rev-list', '--left-right', '--count', `${a}...${b}`]);
   if (!result.ok) return { ahead: 0, behind: 0 };
   const [left, right] = result.stdout.trim().split(/\s+/);
@@ -430,11 +526,18 @@ async function compare(root, a, b) {
 
 /** One commit's files, for the panel beside the graph. */
 async function commitFiles(root, sha) {
+  if (badName(sha)) return { ok: false, error: refused(sha).error };
   const result = await run(root, ['show', '--numstat', '--format=', '-z', sha]);
   if (!result.ok) return { ok: false, error: result.error };
   const files = [];
-  for (const part of result.stdout.split('\0').filter(Boolean)) {
-    const [added, removed, file] = part.split('\t');
+  const parts = result.stdout.split('\0');
+  for (let index = 0; index < parts.length; index += 1) {
+    if (!parts[index]) continue;
+    const [added, removed, listed] = parts[index].split('\t');
+    if (added === undefined || removed === undefined) continue;
+    // With -z a rename is written as counts and an empty path, then the old name and the new one as records of their own.
+    const file = listed || parts[index + 2];
+    if (!listed) index += 2;
     if (!file) continue;
     files.push({
       path: file,
@@ -481,7 +584,10 @@ async function head(root) {
 async function diff(root, { sha = null, file = null, staged = false, untracked = false } = {}) {
   // An untracked file is in no diff at all — git has never seen it. Showing it
   // whole, as one long addition, is what someone means by "what changed here".
+  if (sha && badName(sha)) return { ok: false, error: refused(sha).error };
   if (untracked && file) {
+    // `--no-index` reads any file on the disk, so it is kept to this repository's own.
+    if (!inside(root, file)) return { ok: false, error: 'That file is not in this repository.' };
     const read = await run(root, ['diff', '--no-color', '--no-index', '--', '/dev/null', file]);
     // `--no-index` exits 1 when the files differ, which is the normal case here.
     return { ok: true, patch: read.stdout || read.error || '' };
@@ -494,8 +600,9 @@ async function diff(root, { sha = null, file = null, staged = false, untracked =
     args.push('--cached');
   } else {
     // Against HEAD, so a file that is half staged still shows everything that
-    // changed rather than only the half git happens to be asked about.
-    args.push('HEAD');
+    // changed rather than only the half git happens to be asked about. A
+    // repository with no commit yet has no HEAD to be against: what is staged is everything there is.
+    args.push((await hasHead(root)) ? 'HEAD' : '--cached');
   }
   if (file) args.push('--', file);
   const result = await run(root, args);
@@ -563,7 +670,10 @@ async function overPaths(root, command, paths) {
 
 const stage = (root, paths) => overPaths(root, ['add', '--'], paths);
 /** `reset` leaves the working tree alone; it only takes things back out of the index. */
-const unstage = (root, paths) => overPaths(root, ['reset', '--quiet', 'HEAD', '--'], paths);
+/** Before the first commit there is no HEAD to reset to, and taking a file out of the index is `rm --cached`. */
+const hasHead = async (root) => (await run(root, ['rev-parse', '--verify', '--quiet', 'HEAD'])).ok;
+const unstage = async (root, paths) =>
+  ((await hasHead(root)) ? overPaths(root, ['reset', '--quiet', 'HEAD', '--'], paths) : overPaths(root, ['rm', '--cached', '--quiet', '-r', '--'], paths));
 
 /**
  * Commit what is staged.
@@ -571,7 +681,18 @@ const unstage = (root, paths) => overPaths(root, ['reset', '--quiet', 'HEAD', '-
  * The message goes through stdin rather than `-m`, so a message containing
  * anything at all — quotes, newlines, a lone backslash — arrives intact.
  */
-function commit(root, message, { amend = false } = {}) {
+async function commit(root, message, { amend = false, expect = null } = {}) {
+  /*
+   * An amend rewrites whatever HEAD is when it runs. The panel shows the
+   * commit it read when Amend was ticked, and a session may have committed
+   * since: the message of one commit would then be written over another.
+   */
+  if (amend && expect) {
+    const now = await run(root, ['rev-parse', 'HEAD']);
+    if (now.ok && now.stdout.trim() !== String(expect)) {
+      return { ok: false, error: 'The last commit changed since Amend was ticked. Look at it again before rewriting it.' };
+    }
+  }
   return new Promise((resolve) => {
     const args = ['-c', 'color.ui=false', 'commit', '--file=-', '--cleanup=strip'];
     if (amend) args.push('--amend');
@@ -589,14 +710,17 @@ function commit(root, message, { amend = false } = {}) {
 }
 
 const push = (root, { force = false, setUpstream = null } = {}) =>
-  run(root, [
+  // A branch name and nothing else: `+main` is a force, `:main` deletes it, and neither was asked about.
+  (setUpstream && !/^[A-Za-z0-9][\w./-]*$/.test(String(setUpstream))
+    ? Promise.resolve(refused(setUpstream))
+    : run(root, [
     'push',
     // Never a bare --force: this refuses when the remote moved in a way we have
     // not seen, which is the difference between overwriting your own commit and
     // overwriting somebody else's.
     ...(force ? ['--force-with-lease'] : []),
     ...(setUpstream ? ['--set-upstream', 'origin', setUpstream] : []),
-  ]);
+  ]));
 
 /**
  * What a pull actually brought.
@@ -658,24 +782,24 @@ async function pull(root, { rebase = false } = {}) {
   return { ...result, changed: summarizePull(names.stdout, commits.stdout) };
 }
 const fetch = (root) => run(root, ['fetch', '--prune']);
-const checkout = (root, ref) => run(root, ['checkout', ref]);
-const createBranch = (root, name, from) => run(root, ['checkout', '-b', name, ...(from ? [from] : [])]);
-const deleteBranch = (root, name, { force = false } = {}) => run(root, ['branch', force ? '-D' : '-d', name]);
-const renameBranch = (root, from, to) => run(root, ['branch', '-m', from, to]);
+const checkout = (root, ref) => named([ref], () => run(root, ['checkout', ref]));
+const createBranch = (root, name, from) => named(from ? [name, from] : [name], () => run(root, ['checkout', '-b', name, ...(from ? [from] : [])]));
+const deleteBranch = (root, name, { force = false } = {}) => named([name], () => run(root, ['branch', force ? '-D' : '-d', name]));
+const renameBranch = (root, from, to) => named([from, to], () => run(root, ['branch', '-m', from, to]));
 /**
  * Check out a remote branch as a local one that tracks it. `git checkout <name>`
  * already does this when exactly one remote has that name, but saying it plainly
  * means it also works when the local name is not the remote's last segment.
  */
 const trackRemote = (root, remote, local) =>
-  run(root, ['checkout', '-b', local, '--track', remote]);
-const merge = (root, ref) => run(root, ['merge', '--no-edit', ref]);
-const rebase = (root, ref) => run(root, ['rebase', ref]);
+  named([remote, local], () => run(root, ['checkout', '-b', local, '--track', remote]));
+const merge = (root, ref) => named([ref], () => run(root, ['merge', '--no-edit', ref]));
+const rebase = (root, ref) => named([ref], () => run(root, ['rebase', ref]));
 const abortMerge = (root) => run(root, ['merge', '--abort']);
-const revertCommit = (root, sha) => run(root, ['revert', '--no-edit', sha]);
+const revertCommit = (root, sha) => named([sha], () => run(root, ['revert', '--no-edit', sha]));
 const stashPush = (root, message) =>
   run(root, ['stash', 'push', '--include-untracked', ...(message ? ['-m', message] : [])]);
-const stashPop = (root, ref) => run(root, ['stash', 'pop', ...(ref ? [ref] : [])]);
+const stashPop = (root, ref) => named(ref ? [ref] : [], () => run(root, ['stash', 'pop', ...(ref ? [ref] : [])]));
 
 module.exports = {
   run,
@@ -705,6 +829,10 @@ module.exports = {
   merge,
   rebase,
   abortMerge,
+  discard,
+  operationState,
+  abortOperation,
+  continueOperation,
   revertCommit,
   stashPush,
   stashPop,

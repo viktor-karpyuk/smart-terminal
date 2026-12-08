@@ -14,6 +14,7 @@ import {
   type Corners,
   type InterfaceTheme,
 } from '../lib/looks';
+import { RESOURCE_DEFAULT_SHARE, defaultLimits } from '../lib/housekeeping';
 import type { Settings } from '../state/types';
 
 /**
@@ -43,18 +44,25 @@ const FONT_CANDIDATES = [
 /** What follows the chosen font, so a missing glyph still lands somewhere sane. */
 const FALLBACK = '"SF Mono", Menlo, ui-monospace, monospace';
 
-type Section = 'look' | 'terminal' | 'files' | 'sessions' | 'conversations';
+type Section = 'look' | 'terminal' | 'files' | 'sessions' | 'resources' | 'conversations';
 
 const SECTIONS: Array<[Section, string, string]> = [
   ['look', 'Look', 'Theme, accent, text size'],
   ['terminal', 'Terminal', 'Font, cursor, colours'],
   ['files', 'Files', 'Icons and previews'],
   ['sessions', 'Sessions', 'Naming, messages, monitor'],
+  ['resources', 'Resources', 'CPU and memory limits'],
   ['conversations', 'Conversations', 'What is kept'],
 ];
 
 /** The section last looked at, so reopening the window goes back to it. */
 let lastSection: Section = 'look';
+
+/** Open Settings on a section, from somewhere that is about it. */
+export function openSettingsOn(section: Section) {
+  lastSection = section;
+  useStore.getState().setAppearanceOpen(true);
+}
 
 /** Settings: how the app looks and how it behaves, one section at a time. */
 export function AppearancePanel() {
@@ -98,6 +106,7 @@ export function AppearancePanel() {
             {section === 'terminal' && <TerminalSection />}
             {section === 'files' && <FilesSection />}
             {section === 'sessions' && <SessionsSection />}
+            {section === 'resources' && <ResourcesSection />}
             {section === 'conversations' && <ConversationsSection />}
           </div>
         </div>
@@ -184,6 +193,212 @@ function Segmented<T extends string | number>({
         </button>
       ))}
     </div>
+  );
+}
+
+/** What the sessions may take of the machine, and what is given back when they are not being looked at. */
+function ResourcesSection() {
+  const settings = useStore((s) => s.settings);
+  const updateSettings = useStore((s) => s.updateSettings);
+  return (
+    <>
+      <ResourceLimits />
+      <Group title="Memory">
+        <Toggle
+          label="Pause Claude sessions when minimized"
+          hint="A minimized tab gives its process back and comes back on the same conversation when restored. One mid-turn finishes first. A group can say otherwise from its own menu."
+          checked={settings.pauseOnMinimize}
+          onChange={(pauseOnMinimize) => updateSettings({ pauseOnMinimize })}
+        />
+        <Row
+          label="Running Claude sessions, at most"
+          hint={settings.maxRunningClaude ? `Past ${settings.maxRunningClaude}, minimized ones are paused, the longest quiet first. A visible one is never paused.` : 'No cap. Set one and the health job says when it is crossed.'}
+        >
+          <Slider
+            value={settings.maxRunningClaude}
+            min={0}
+            max={40}
+            step={1}
+            format={(v) => (v ? `${v}` : 'no cap')}
+            onChange={(maxRunningClaude) => updateSettings({ maxRunningClaude })}
+          />
+        </Row>
+        <Row
+          label="Scrollback"
+          hint={`For new sessions. About ${(settings.scrollback * 0.0026).toFixed(0)} MB in each one that fills it; a Claude session's transcript is kept in full regardless.`}
+        >
+          <Slider
+            value={settings.scrollback}
+            min={1000}
+            max={50000}
+            step={1000}
+            format={(v) => `${(v / 1000).toFixed(0)}k lines`}
+            onChange={(scrollback) => updateSettings({ scrollback })}
+          />
+        </Row>
+      </Group>
+    </>
+  );
+}
+
+/**
+ * A limit drawn the way a container runtime draws its own: the name and the
+ * value on one line, and under them a track the width of the page with a tick
+ * at every step and the scale written beneath it.
+ *
+ * The far end of the track is the whole machine, which is no limit at all:
+ * that is said beside the value, and stored as none.
+ */
+function ScaleSlider({
+  label,
+  value,
+  max,
+  unit,
+  ticks,
+  marks,
+  hint,
+  onChange,
+}: {
+  label: string;
+  /** 0 is no limit, shown at the far end. */
+  value: number;
+  max: number;
+  /** Written after a number: '' for cores, ' GB' for memory. */
+  unit: string;
+  /** Where a tick is drawn, and which of them carry a number. */
+  ticks: number[];
+  marks: number[];
+  hint?: ReactNode;
+  onChange(value: number): void;
+}) {
+  const shown = value && value < max ? value : max;
+  const at = (n: number) => (max > 1 ? (n - 1) / (max - 1) : 0);
+  // The thumb's centre travels the track less its own width; ticks and numbers follow it, not the box.
+  const place = (n: number) => `calc(var(--scale-thumb) / 2 + ${at(n)} * (100% - var(--scale-thumb)))`;
+  return (
+    <div className="scale">
+      <div className="scale-head">
+        <span>{label}:</span> <strong>{shown}{unit}</strong>
+        {shown === max && <em>the whole machine — no limit</em>}
+      </div>
+      <div className="scale-track" style={{ ['--scale-at' as string]: at(shown) }}>
+        <div className="scale-ticks" aria-hidden="true">
+          {ticks.map((n) => (
+            <i key={n} className={n <= shown ? 'is-in' : ''} style={{ left: place(n) }} />
+          ))}
+        </div>
+        <input
+          type="range"
+          aria-label={label}
+          aria-valuetext={shown === max ? `${shown}${unit}, no limit` : `${shown}${unit}`}
+          min={1}
+          max={max}
+          step={1}
+          value={shown}
+          onChange={(event) => {
+            const next = Number(event.target.value);
+            onChange(next >= max ? 0 : next);
+          }}
+        />
+      </div>
+      <div className="scale-marks" aria-hidden="true">
+        {marks.map((n) => (
+          <span key={n} className={n <= shown ? 'is-in' : ''} style={{ left: place(n) }}>{n}{unit}</span>
+        ))}
+      </div>
+      {hint && <small className="scale-hint">{hint}</small>}
+    </div>
+  );
+}
+
+/** 1, 2, 4, 8… and the last: the scale under a slider of cores. */
+function powersUpTo(max: number): number[] {
+  const out: number[] = [];
+  for (let n = 1; n < max; n *= 2) out.push(n);
+  // The one before the end is dropped when it would sit on top of it.
+  if (out.length > 1 && max - out[out.length - 1] < max / 8) out.pop();
+  return [...out, max];
+}
+
+/** The first, the quarters and the last: the scale under a slider of memory. */
+function quartersOf(max: number): number[] {
+  if (max <= 8) return Array.from({ length: max }, (_, index) => index + 1);
+  return [...new Set([1, Math.round(max / 4), Math.round(max / 2), Math.round((max * 3) / 4), max])];
+}
+
+/**
+ * How much of the machine the sessions may take: so many cores, so much
+ * memory, set and drawn the way a container runtime's resources are.
+ */
+function ResourceLimits() {
+  const settings = useStore((s) => s.settings);
+  const updateSettings = useStore((s) => s.updateSettings);
+  const usage = useStore((s) => s.resourceUsage);
+  const [machine, setMachine] = useState<{ cores: number; memoryBytes: number } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void window.api.resources.machine().then((found) => alive && setMachine(found));
+    return () => { alive = false; };
+  }, []);
+  if (!machine) return null;
+  const totalGb = Math.max(1, Math.round(machine.memoryBytes / 1024 ** 3));
+  const cores = Math.max(0, settings.limitCores ?? 0);
+  const memory = Math.max(0, settings.limitMemoryGb ?? 0);
+  const share = defaultLimits(machine);
+  const isDefault = cores === share.limitCores && memory === share.limitMemoryGb;
+  const step = totalGb > 16 ? Math.max(1, Math.round(totalGb / 8)) : 1;
+  const memoryTicks = [...new Set([1, ...Array.from({ length: Math.floor(totalGb / step) }, (_, index) => (index + 1) * step), totalGb])];
+  return (
+    <Group title="Resource allocation">
+      <ScaleSlider
+        label="CPU limit"
+        value={cores}
+        max={machine.cores}
+        unit=""
+        ticks={Array.from({ length: machine.cores }, (_, index) => index + 1)}
+        marks={powersUpTo(machine.cores)}
+        hint={
+          <>
+            {cores
+              ? 'Past it, sessions that are not on screen are moved to the system\'s background priority until the load is back under.'
+              : 'The sessions may use every core.'}
+            {usage && <> In use now: <b className={usage.over.cores ? 'is-over' : ''}>{usage.used.cores.toFixed(1)}</b>.</>}
+          </>
+        }
+        onChange={(limitCores) => updateSettings({ limitCores })}
+      />
+      <ScaleSlider
+        label="Memory limit"
+        value={memory}
+        max={totalGb}
+        unit=" GB"
+        ticks={memoryTicks}
+        marks={quartersOf(totalGb)}
+        hint={
+          <>
+            {memory
+              ? 'Past it, Claude sessions that are not on screen are paused, the heaviest first; each comes back on the same conversation.'
+              : 'The sessions may use all the memory.'}
+            {usage && <> In use now: <b className={usage.over.memory ? 'is-over' : ''}>{(usage.used.memoryBytes / 1024 ** 3).toFixed(1)} GB</b>.</>}
+          </>
+        }
+        onChange={(limitMemoryGb) => updateSettings({ limitMemoryGb })}
+      />
+      <p className="settings-note">
+        {isDefault ? (
+          <>This is the default: {Math.round(RESOURCE_DEFAULT_SHARE * 100)}% of this machine. </>
+        ) : (
+          <>
+            <button className="link-btn" onClick={() => updateSettings(share)}>
+              Back to the default
+            </button>{' '}
+            ({Math.round(RESOURCE_DEFAULT_SHARE * 100)}% of this machine: {share.limitCores} core{share.limitCores === 1 ? '' : 's'}, {share.limitMemoryGb} GB).{' '}
+          </>
+        )}
+        A session on screen is never slowed or paused. These are not a container's hard limits — the sessions are ordinary
+        processes of yours — so a single program on screen can still go past them.
+      </p>
+    </Group>
   );
 }
 
@@ -652,41 +867,6 @@ function TerminalSection() {
       </Group>
 
       <TerminalExtensionGroup />
-
-      <Group title="Memory">
-        <Toggle
-          label="Pause Claude sessions when minimized"
-          hint="A minimized tab gives its process back and comes back on the same conversation when restored. One mid-turn finishes first. A group can say otherwise from its own menu."
-          checked={settings.pauseOnMinimize}
-          onChange={(pauseOnMinimize) => updateSettings({ pauseOnMinimize })}
-        />
-        <Row
-          label="Running Claude sessions, at most"
-          hint={settings.maxRunningClaude ? `Past ${settings.maxRunningClaude}, minimized ones are paused, the longest quiet first. A visible one is never paused.` : 'No cap. Set one and the health job says when it is crossed.'}
-        >
-          <Slider
-            value={settings.maxRunningClaude}
-            min={0}
-            max={40}
-            step={1}
-            format={(v) => (v ? `${v}` : 'no cap')}
-            onChange={(maxRunningClaude) => updateSettings({ maxRunningClaude })}
-          />
-        </Row>
-        <Row
-          label="Scrollback"
-          hint={`For new sessions. About ${(settings.scrollback * 0.0026).toFixed(0)} MB in each one that fills it; a Claude session's transcript is kept in full regardless.`}
-        >
-          <Slider
-            value={settings.scrollback}
-            min={1000}
-            max={50000}
-            step={1000}
-            format={(v) => `${(v / 1000).toFixed(0)}k lines`}
-            onChange={(scrollback) => updateSettings({ scrollback })}
-          />
-        </Row>
-      </Group>
     </>
   );
 }

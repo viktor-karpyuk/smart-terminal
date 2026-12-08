@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const os = require('node:os');
+const { ResourceGovernor } = require('./resource-governor');
 const path = require('node:path');
 const { app, BrowserWindow, ipcMain, dialog, protocol, session, shell, net, Notification, safeStorage, clipboard, ClipboardItem, powerMonitor } = require('electron');
 const { DatabaseSync } = require('node:sqlite');
@@ -145,6 +146,18 @@ protocol.registerSchemesAsPrivileged([
 
 const isDev = process.env.SMART_TERMINAL_DEV === '1';
 
+/**
+ * A link handed to the system to open. Only what a browser or a mail program
+ * opens: `file:`, `smb:` and an application's own scheme are opened by the
+ * system as whatever they name, and a link in something the app drew — a
+ * README, a build log, a pull request — is not a reason to do that.
+ */
+function openOutside(url) {
+  const text = String(url ?? '');
+  if (!/^(https?|mailto):/i.test(text)) return Promise.resolve();
+  return shell.openExternal(text);
+}
+
 // A separate profile directory lets a development copy run beside an installed
 // one without the two fighting over the same sessions and database.
 if (process.env.SMART_TERMINAL_USER_DATA) {
@@ -189,6 +202,24 @@ let adoptionSweep = null;
 let isQuitting = false;
 /** Set once the person has confirmed, so the question is asked exactly once. */
 let quitConfirmed = false;
+/** Files edited and not saved, per window, as each window says. */
+const unsavedByWindow = new Map();
+/** Windows whose unsaved edits the person agreed to lose: their refusal to unload is overruled. */
+const discardingWindows = new Set();
+let discardAll = false;
+
+/** "2 files have changes that were not saved" — asked before anything is ended. True to go on and lose them. */
+async function confirmDiscarding(parent, count, scope) {
+  const { response } = await dialog.showMessageBox(parent ?? undefined, {
+    type: 'warning',
+    buttons: [scope === 'window' ? 'Close without saving' : 'Quit without saving', 'Keep working'],
+    defaultId: 1,
+    cancelId: 1,
+    message: `${count} file${count === 1 ? ' has' : 's have'} changes that were not saved.`,
+    detail: 'They are open in Files. What was typed and not saved is lost.',
+  });
+  return response === 0;
+}
 /** Windows allowed to close without asking again. */
 const closingWindows = new Set();
 /** Latest foreground reading per pty, so adoption can keep trying. */
@@ -519,7 +550,7 @@ function createPfService() {
       notify: (title, body) => {
         if (Notification.isSupported()) new Notification({ title, body }).show();
       },
-      openUrl: (url) => shell.openExternal(url),
+      openUrl: (url) => openOutside(url),
       pickFile: async () => {
         const owner = BrowserWindow.getFocusedWindow() ?? undefined;
         const picked = await dialog.showOpenDialog(owner, {
@@ -925,7 +956,7 @@ function createReviewService() {
         const picked = await dialog.showOpenDialog(owner, { properties: ['openDirectory'] });
         return picked.canceled ? null : picked.filePaths[0] ?? null;
       },
-      openExternal: (url) => shell.openExternal(url),
+      openExternal: (url) => openOutside(url),
       DatabaseSync,
       /*
        * The Jenkins extension, for a pull request whose build runs there: the
@@ -1091,9 +1122,15 @@ function releaseTreesOf(windowId) {
 function forgetPty(ptyId) {
   // A secret ends with the process it was given to: nothing running can use it afterwards.
   const owner = sessionByPty.get(ptyId);
-  if (owner) sessionSecrets.forget(owner);
-  windowByPty.delete(ptyId);
   sessionByPty.delete(ptyId);
+  /*
+   * Unless the session already has another: a restart kills the old process
+   * and starts the new one back to back, and the old one's exit arrives
+   * after the new one was given its secret. Forgetting it then left the
+   * session unable to prove who it is to any of the app's own tools.
+   */
+  if (owner && ![...sessionByPty.values()].includes(owner)) sessionSecrets.forget(owner);
+  windowByPty.delete(ptyId);
   foregroundByPty.delete(ptyId);
 }
 
@@ -1155,6 +1192,33 @@ function offerWorktreeCleanup(options) {
 }
 
 /** Menu commands act on the window in front. */
+/** Holds the sessions to the cores and the memory the settings give them. */
+let resourceGovernor = null;
+
+/** Each window's groups and their sessions, as its page last said them: what the Groups menu lists. */
+const groupsByWindow = new Map();
+let menuTimer = null;
+let menuDrawn = '';
+
+function drawMenu() {
+  const front = BrowserWindow.getFocusedWindow() ?? [...windows.values()][0];
+  let groups = [];
+  for (const [id, win] of windows) if (win === front) groups = groupsByWindow.get(id) ?? [];
+  // Not rebuilt for nothing: setting the menu closes one that is open.
+  const said = JSON.stringify(groups);
+  if (menuDrawn && said === menuDrawn) return;
+  menuDrawn = said;
+  buildMenu(sendToFocused, () => createWindow(), () => {
+    const found = db.lastClosedWindow([...windows.keys()]);
+    if (found) createWindow(found.id, found.bounds);
+  }, () => offerWorktreeCleanup(), groups);
+}
+
+function drawMenuSoon() {
+  clearTimeout(menuTimer);
+  menuTimer = setTimeout(drawMenu, 150);
+}
+
 function sendToFocused(channel, payload) {
   const win = BrowserWindow.getFocusedWindow() ?? [...windows.values()][0];
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -1245,19 +1309,64 @@ function createWindow(windowId = randomUUID(), bounds = null) {
   win.on('close', (event) => {
     if (isQuitting || quitConfirmed || closingWindows.has(windowId)) return;
     const running = runningIn(windowId);
-    if (!running.total) return;
+    const unsaved = discardingWindows.has(windowId) ? 0 : unsavedByWindow.get(windowId) ?? 0;
+    if (!running.total && !unsaved) return;
 
     // preventDefault has to happen before the first await, or the window is gone.
     event.preventDefault();
-    confirmClosing(win, running, 'window').then((confirmed) => {
-      if (!confirmed) return;
+    (async () => {
+      if (unsaved && !(await confirmDiscarding(win, unsaved, 'window'))) return;
+      if (unsaved) discardingWindows.add(windowId);
+      if (running.total && !(await confirmClosing(win, running, 'window'))) return;
       closingWindows.add(windowId);
       setImmediate(() => win.close());
+    })();
+  });
+
+  /*
+   * The page refuses to unload while a file is edited and unsaved, and
+   * Electron asks nobody: the refusal simply stood, so Close did nothing.
+   * When the question was already asked and answered, it is overruled here;
+   * when it was not — a reload — it is asked now.
+   */
+  /*
+   * A window whose page died showed a blank rectangle until the app was
+   * quit. The shells are not in the page: they are still running, and a
+   * reload puts them back on screen.
+   */
+  win.webContents.on('render-process-gone', (_event, details) => {
+    if (details?.reason === 'clean-exit' || win.isDestroyed()) return;
+    console.error('[window] the page stopped:', details?.reason, details?.exitCode);
+    dialog
+      .showMessageBox(win, {
+        type: 'warning',
+        message: 'This window stopped working.',
+        detail: `Its sessions are still running. Reloading the window brings them back.\n\n(${details?.reason ?? 'unknown'})`,
+        buttons: ['Reload', 'Not now'],
+        defaultId: 0,
+        cancelId: 1,
+      })
+      .then(({ response }) => { if (response === 0 && !win.isDestroyed()) win.webContents.reload(); })
+      .catch(() => {});
+  });
+
+  win.webContents.on('will-prevent-unload', (event) => {
+    if (discardAll || discardingWindows.has(windowId)) { event.preventDefault(); return; }
+    const choice = dialog.showMessageBoxSync(win, {
+      type: 'warning',
+      buttons: ['Leave without saving', 'Stay'],
+      defaultId: 1,
+      cancelId: 1,
+      message: 'Some files have changes that were not saved.',
+      detail: 'What was typed and not saved is lost.',
     });
+    if (choice === 0) event.preventDefault();
   });
 
   win.on('closed', () => {
     windows.delete(windowId);
+    groupsByWindow.delete(windowId);
+    resourceGovernor?.forgetWindow(windowId);
     /*
      * This window is closed; the next one under this id has not agreed to
      * anything. Cmd+Shift+T deliberately rebuilds a window under the same id, so
@@ -1266,6 +1375,8 @@ function createWindow(windowId = randomUUID(), bounds = null) {
      * confirmation and no chance to cancel.
      */
     closingWindows.delete(windowId);
+    discardingWindows.delete(windowId);
+    unsavedByWindow.delete(windowId);
     for (const [streamId, owner] of [...kubeStreamOwners]) {
       if (owner !== windowId) continue;
       kubeStreams.stop(streamId);
@@ -1304,7 +1415,7 @@ function createWindow(windowId = randomUUID(), bounds = null) {
 
   // Keep navigation inside the app; anything else opens in the real browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    openOutside(url);
     return { action: 'deny' };
   });
   return win;
@@ -2529,7 +2640,7 @@ function registerIpc() {
     diff: (root, options) => git.diff(root, options ?? {}),
     stage: (root, { paths }) => git.stage(root, paths),
     unstage: (root, { paths }) => git.unstage(root, paths),
-    commit: (root, { message, amend }) => git.commit(root, message, { amend }),
+    commit: (root, { message, amend, expect }) => git.commit(root, message, { amend, expect: typeof expect === 'string' ? expect : null }),
     push: (root, options) => git.push(root, options ?? {}),
     pull: (root, options) => git.pull(root, options ?? {}),
     fetch: (root) => git.fetch(root),
@@ -2540,6 +2651,10 @@ function registerIpc() {
     deleteBranch: (root, { name, force }) => git.deleteBranch(root, name, { force }),
     merge: (root, { ref }) => git.merge(root, ref),
     rebase: (root, { ref }) => git.rebase(root, ref),
+    // What git never had goes to the Trash, not away.
+    discard: (root, { paths }) => git.discard(root, Array.isArray(paths) ? paths : [], { remove: (full) => shell.trashItem(full) }),
+    abortOperation: (root) => git.abortOperation(root),
+    continueOperation: (root) => git.continueOperation(root),
     abortMerge: async (root) => {
       const result = await git.abortMerge(root);
       if (result.ok) localConflicts.discard(root);
@@ -3236,6 +3351,39 @@ function registerIpc() {
   ipcMain.on('system:open-external', (_e, url) => {
     if (/^https?:\/\//.test(url)) shell.openExternal(url);
   });
+  ipcMain.handle('resources:machine', () => resourceGovernor?.machine ?? { cores: os.cpus().length, memoryBytes: os.totalmem() });
+  // One set of limits for the app: the window that changed them last is the one that is believed.
+  ipcMain.handle('resources:limits', (_event, limits) => resourceGovernor?.setLimits(limits ?? {}) ?? null);
+  ipcMain.on('resources:hold', (event, ptyIds) => {
+    const windowId = windowIdOf(event);
+    if (windowId) resourceGovernor?.hold(windowId, ptyIds);
+  });
+
+  ipcMain.on('system:groups', (event, list) => {
+    const windowId = windowIdOf(event);
+    if (!windowId) return;
+    // Names and ids only, and no more of them than a menu can hold.
+    const clean = (Array.isArray(list) ? list : []).slice(0, 200).map((group) => ({
+      id: String(group?.id ?? ''),
+      name: String(group?.name ?? '').slice(0, 80) || 'Unnamed',
+      sessions: (Array.isArray(group?.sessions) ? group.sessions : []).slice(0, 200).map((session) => ({
+        id: String(session?.id ?? '').replace(/[^\w-]/g, ''),
+        name: String(session?.name ?? '').slice(0, 80) || 'session',
+        front: Boolean(session?.front),
+      })),
+    }));
+    groupsByWindow.set(windowId, clean);
+    drawMenuSoon();
+  });
+
+  ipcMain.on('system:unsaved', (event, count) => {
+    const windowId = windowIdOf(event);
+    const n = Math.max(0, Math.floor(Number(count)) || 0);
+    if (n) unsavedByWindow.set(windowId, n);
+    else unsavedByWindow.delete(windowId);
+    // Saved, or discarded in the panel itself: an old agreement to lose edits is not one about new ones.
+    if (!n) discardingWindows.delete(windowId);
+  });
 }
 
 app.setAboutPanelOptions({
@@ -3312,7 +3460,16 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   if (crashed.length) console.log(`[db] closed ${crashed.length} session(s) left open by a previous run`);
   // Those rows were open a second ago, so they are tabs being carried across a
   // restart, not history — and history is the only thing the prune is for.
-  db.prune({ keep: crashed });
+  // And whatever a window still has as a tab: after a clean quit every row is ended, and a tab left paused for months
+  // — or a shell older than the thousand newest — was history to the prune, and was erased from under its tab.
+  const tabbed = [];
+  try {
+    for (const one of db.openWindows()) {
+      const stored = db.loadWorkspace(one.id);
+      if (stored) tabbed.push(...tabsInLayout(stored.layout), ...minimizedIds(stored.minimized ?? []), ...sectionIds(stored.sections ?? []));
+    }
+  } catch { /* a layout that cannot be read keeps nothing extra */ }
+  db.prune({ keep: [...crashed, ...tabbed] });
   teamsService = createTeamsService();
   // What the hours held back is looked at again on a clock of its own: the
   // delivery extension promises the morning, and something has to bring it.
@@ -3355,6 +3512,11 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   workspace = new JsonStore('workspace.json', { layout: null, sessions: [], settings: {} });
   migrateWorkspaceIntoDb();
   retireLegacyWorkspace();
+  resourceGovernor = new ResourceGovernor({
+    ptys: () => (ptys?.list() ?? []).map((one) => ({ id: one.id, pid: one.proc?.pid ?? one.pid })),
+    emit: (payload) => send('resources:usage', payload),
+  });
+  resourceGovernor.start();
   ptys = new PtyManager((channel, payload) => {
     // Every chunk a session prints resets its quiet clock, which is how autopilot
     // tells a session that is still thinking from one that has stopped.
@@ -3561,10 +3723,9 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   else console.log('[updates] this is a dev copy; it does not update itself');
 
   registerIpc();
-  buildMenu(sendToFocused, () => createWindow(), () => {
-    const found = db.lastClosedWindow([...windows.keys()]);
-    if (found) createWindow(found.id, found.bounds);
-  }, () => offerWorktreeCleanup());
+  drawMenu();
+  // The Groups menu is the window in front's.
+  app.on('browser-window-focus', () => drawMenuSoon());
 
   // Bring back every window that was open, the way an editor does.
   const previous = db.openWindows();
@@ -4301,6 +4462,8 @@ app.on('will-quit', () => {
   pfService?.stop();
   // A `claude -p` nobody can see would go on spending on the person's account.
   reviewService?.stop();
+  // Nothing is left in the background class by an app that is gone.
+  resourceGovernor?.stop();
   jenkinsService?.stop();
   // Open connections are closed rather than left for each server to time out.
   rdbService?.stop();
@@ -4326,6 +4489,17 @@ app.on('will-quit', () => {
  */
 
 app.on('before-quit', (event) => {
+  // Before anything is ended: once the sessions are closed and the database with them, a window that then refuses to go is a window over nothing.
+  const unsaved = discardAll ? 0 : [...unsavedByWindow.values()].reduce((sum, count) => sum + count, 0);
+  if (unsaved) {
+    event.preventDefault();
+    confirmDiscarding(BrowserWindow.getFocusedWindow(), unsaved, 'app').then((confirmed) => {
+      if (!confirmed) { updates?.quitCancelled(); return; }
+      discardAll = true;
+      setImmediate(() => app.quit());
+    });
+    return;
+  }
   if (!quitConfirmed) {
     const running = runningIn();
     // A Spring Boot application is running work too: quitting stops it.
@@ -4338,6 +4512,8 @@ app.on('before-quit', (event) => {
           // install is not happening. The script waiting outside works that out
           // for itself and leaves; the panel has to be told.
           updates?.quitCancelled();
+          // The edits were agreed to be lost for a quit that is not happening.
+          discardAll = false;
           return;
         }
         quitConfirmed = true;
