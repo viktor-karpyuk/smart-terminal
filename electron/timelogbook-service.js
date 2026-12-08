@@ -11,14 +11,20 @@
 
 const { KeyMcpService, KeyMcpError, apiBase: baseOf, mcpUrl: urlOf, siteOf: siteFor, cut } = require('./key-mcp-service');
 
-/** The apps of the suite with a server (AppCode in Timelogbook; `home` delegates and has none). */
-const APPS = ['me', 'tasks', 'projects', 'crm', 'people', 'billing', 'admin', 'marketing', 'support'];
+/**
+ * The apps with a server (AppCode in Timelogbook; `home` delegates and has none).
+ * `git` is not an app of the suite: it is the company's Forgejo, as the person
+ * (cloud-ops §6d), opened by the Git access given in Cloud Ops rather than by the key.
+ */
+const APPS = ['me', 'tasks', 'projects', 'crm', 'people', 'billing', 'admin', 'marketing', 'support', 'git'];
 
 const PRODUCT = {
   name: 'Timelogbook',
   table: 'tlb',
   apps: APPS,
-  appNames: { me: 'My work', tasks: 'Tasks', projects: 'Projects', crm: 'CRM', people: 'People', billing: 'Billing', admin: 'Console', marketing: 'Marketing', support: 'Support' },
+  appNames: { me: 'My work', tasks: 'Tasks', projects: 'Projects', crm: 'CRM', people: 'People', billing: 'Billing', admin: 'Console', marketing: 'Marketing', support: 'Support', git: 'Git' },
+  /** An app that answers with no tools at all, and why: Git lists none until Cloud Ops gives the person access. */
+  emptyWhy: { git: 'no Git access: an admin gives it in Cloud Ops (Git → access), then Refresh' },
   keyShape: /^tlbk_([0-9A-Za-z]{8})_[0-9A-Za-z]{40}$/,
   keyMark: 'tlbk_',
   keyWhere: 'Timelogbook, Profile → API keys',

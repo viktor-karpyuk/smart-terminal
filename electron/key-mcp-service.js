@@ -357,15 +357,18 @@ class KeyMcpService {
       writesWithoutAsking: this.writesWithoutAsking(),
       checkedAt: found?.at ?? null,
       error: conn.keyError ? 'The API key saved here can no longer be read on this computer. Paste it again.' : (found?.error ?? null),
-      apps: (found?.apps ?? []).map((a) => ({
-        app: a.app,
-        name: this.product.appNames[a.app] ?? a.app,
-        reached: Boolean(a.tools),
-        why: a.tools ? null : (/_NOT_IN_KEY$/.test(a.refused) ? 'not in this key' : a.error),
-        tools: (a.tools ?? []).map((t) => ({
-          name: t.name, title: t.title ?? t.name, description: t.description ?? '', inputSchema: t.inputSchema ?? { type: 'object' }, readOnly: readOnly(t),
-        })),
-      })),
+      apps: (found?.apps ?? []).map((a) => {
+        const empty = a.tools && !a.tools.length ? this.product.emptyWhy?.[a.app] ?? null : null;
+        return {
+          app: a.app,
+          name: this.product.appNames[a.app] ?? a.app,
+          reached: Boolean(a.tools) && !empty,
+          why: empty ?? (a.tools ? null : (/_NOT_IN_KEY$/.test(a.refused) ? 'not in this key' : a.error)),
+          tools: (a.tools ?? []).map((t) => ({
+            name: t.name, title: t.title ?? t.name, description: t.description ?? '', inputSchema: t.inputSchema ?? { type: 'object' }, readOnly: readOnly(t),
+          })),
+        };
+      }),
     };
   }
 
