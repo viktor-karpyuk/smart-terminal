@@ -1856,6 +1856,41 @@ input[type='range'] { width: 100%; accent-color: var(--accent); padding: 0; bord
 .settings-row.is-disabled { opacity: 0.5; cursor: not-allowed; }
 .settings-input { width: 220px; }
 
+/* A limit on a scale: name and value, a track the width of the page with a tick at each step, the scale beneath. */
+.scale { --scale-thumb: 16px; display: grid; gap: 0; padding: 6px 0 14px; max-width: 640px; }
+.scale-head { font-size: var(--fs-lg); color: var(--text-dim); }
+.scale-head strong { color: var(--text); font-weight: 600; }
+.scale-head em { margin-left: 10px; font-style: normal; font-size: var(--fs-sm); color: var(--text-faint); }
+.scale-track { position: relative; height: 34px; margin-top: 8px; }
+.scale-track::before, .scale-track::after {
+  content: ''; position: absolute; top: 50%; height: 2px; margin-top: -1px; border-radius: 1px;
+  left: calc(var(--scale-thumb) / 2);
+}
+.scale-track::before { right: calc(var(--scale-thumb) / 2); background: color-mix(in srgb, var(--accent) 35%, transparent); }
+.scale-track::after { width: calc(var(--scale-at) * (100% - var(--scale-thumb))); background: var(--accent); }
+.scale-ticks i {
+  position: absolute; top: 50%; width: 2px; height: 10px; margin: -5px 0 0 -1px; border-radius: 1px;
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.scale-ticks i.is-in { background: var(--accent); }
+.scale-track input[type='range'] {
+  position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0;
+  background: transparent; appearance: none; -webkit-appearance: none; cursor: pointer;
+}
+.scale-track input[type='range']::-webkit-slider-runnable-track { height: 100%; background: transparent; }
+.scale-track input[type='range']::-webkit-slider-thumb {
+  -webkit-appearance: none; width: var(--scale-thumb); height: var(--scale-thumb); border-radius: 50%;
+  margin-top: 9px; border: 0; background: var(--accent); box-shadow: 0 0 0 3px var(--bg-elevated);
+}
+.scale-track input[type='range']:focus-visible { outline: none; }
+.scale-track input[type='range']:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--bg-elevated), 0 0 0 5px var(--accent-soft); }
+.scale-marks { position: relative; height: 18px; font-size: var(--fs-sm); color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.scale-marks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.scale-marks span.is-in { color: var(--text-dim); }
+.scale-hint { margin-top: 8px; font-size: var(--fs-sm); line-height: 1.45; color: var(--text-faint); }
+.scale-hint b { font-weight: 600; color: var(--text-dim); }
+.scale-hint b.is-over { color: var(--danger); }
+
 .settings-slider { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 280px; min-width: 160px; }
 .settings-slider output { flex: 0 0 64px; text-align: right; font-size: var(--fs-sm); color: var(--text-dim); font-variant-numeric: tabular-nums; }
 

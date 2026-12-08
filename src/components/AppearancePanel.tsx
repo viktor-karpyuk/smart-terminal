@@ -235,9 +235,93 @@ function ResourcesSection() {
 }
 
 /**
+ * A limit drawn the way a container runtime draws its own: the name and the
+ * value on one line, and under them a track the width of the page with a tick
+ * at every step and the scale written beneath it.
+ *
+ * The far end of the track is the whole machine, which is no limit at all:
+ * that is said beside the value, and stored as none.
+ */
+function ScaleSlider({
+  label,
+  value,
+  max,
+  unit,
+  ticks,
+  marks,
+  hint,
+  onChange,
+}: {
+  label: string;
+  /** 0 is no limit, shown at the far end. */
+  value: number;
+  max: number;
+  /** Written after a number: '' for cores, ' GB' for memory. */
+  unit: string;
+  /** Where a tick is drawn, and which of them carry a number. */
+  ticks: number[];
+  marks: number[];
+  hint?: ReactNode;
+  onChange(value: number): void;
+}) {
+  const shown = value && value < max ? value : max;
+  const at = (n: number) => (max > 1 ? (n - 1) / (max - 1) : 0);
+  // The thumb's centre travels the track less its own width; ticks and numbers follow it, not the box.
+  const place = (n: number) => `calc(var(--scale-thumb) / 2 + ${at(n)} * (100% - var(--scale-thumb)))`;
+  return (
+    <div className="scale">
+      <div className="scale-head">
+        <span>{label}:</span> <strong>{shown}{unit}</strong>
+        {shown === max && <em>the whole machine — no limit</em>}
+      </div>
+      <div className="scale-track" style={{ ['--scale-at' as string]: at(shown) }}>
+        <div className="scale-ticks" aria-hidden="true">
+          {ticks.map((n) => (
+            <i key={n} className={n <= shown ? 'is-in' : ''} style={{ left: place(n) }} />
+          ))}
+        </div>
+        <input
+          type="range"
+          aria-label={label}
+          aria-valuetext={shown === max ? `${shown}${unit}, no limit` : `${shown}${unit}`}
+          min={1}
+          max={max}
+          step={1}
+          value={shown}
+          onChange={(event) => {
+            const next = Number(event.target.value);
+            onChange(next >= max ? 0 : next);
+          }}
+        />
+      </div>
+      <div className="scale-marks" aria-hidden="true">
+        {marks.map((n) => (
+          <span key={n} className={n <= shown ? 'is-in' : ''} style={{ left: place(n) }}>{n}{unit}</span>
+        ))}
+      </div>
+      {hint && <small className="scale-hint">{hint}</small>}
+    </div>
+  );
+}
+
+/** 1, 2, 4, 8… and the last: the scale under a slider of cores. */
+function powersUpTo(max: number): number[] {
+  const out: number[] = [];
+  for (let n = 1; n < max; n *= 2) out.push(n);
+  // The one before the end is dropped when it would sit on top of it.
+  if (out.length > 1 && max - out[out.length - 1] < max / 8) out.pop();
+  return [...out, max];
+}
+
+/** The first, the quarters and the last: the scale under a slider of memory. */
+function quartersOf(max: number): number[] {
+  if (max <= 8) return Array.from({ length: max }, (_, index) => index + 1);
+  return [...new Set([1, Math.round(max / 4), Math.round(max / 2), Math.round((max * 3) / 4), max])];
+}
+
+/**
  * How much of the machine the sessions may take: so many cores, so much
- * memory, the way a container runtime's resources are set. The sliders run to
- * what this machine has, and say what the sessions hold right now.
+ * memory, set and drawn the way a container runtime's resources are.
  */
 function ResourceLimits() {
   const settings = useStore((s) => s.settings);
@@ -253,45 +337,44 @@ function ResourceLimits() {
   const totalGb = Math.max(1, Math.round(machine.memoryBytes / 1024 ** 3));
   const cores = settings.limitCores ?? 0;
   const memory = settings.limitMemoryGb ?? 0;
-  const now = usage
-    ? `Now: ${usage.used.cores.toFixed(1)} cores, ${(usage.used.memoryBytes / 1024 ** 3).toFixed(1)} GB.`
-    : '';
+  const step = totalGb > 16 ? Math.max(1, Math.round(totalGb / 8)) : 1;
+  const memoryTicks = [...new Set([1, ...Array.from({ length: Math.floor(totalGb / step) }, (_, index) => (index + 1) * step), totalGb])];
   return (
-    <Group title="Resources">
-      <Row
+    <Group title="Resource allocation">
+      <ScaleSlider
         label="CPU limit"
+        value={cores}
+        max={machine.cores}
+        unit=""
+        ticks={Array.from({ length: machine.cores }, (_, index) => index + 1)}
+        marks={powersUpTo(machine.cores)}
         hint={
-          cores
-            ? `The sessions share ${cores} of ${machine.cores} cores. Past that, the ones not on screen are moved to the system's background priority until the load is back under. ${usage?.over.cores ? 'Over the limit now. ' : ''}${now}`
-            : `No limit: the sessions may use all ${machine.cores} cores.`
+          <>
+            {cores
+              ? 'Past it, sessions that are not on screen are moved to the system\'s background priority until the load is back under.'
+              : 'The sessions may use every core.'}
+            {usage && <> In use now: <b className={usage.over.cores ? 'is-over' : ''}>{usage.used.cores.toFixed(1)}</b>.</>}
+          </>
         }
-      >
-        <Slider
-          value={cores}
-          min={0}
-          max={machine.cores}
-          step={1}
-          format={(v) => (v ? `${v} core${v === 1 ? '' : 's'}` : 'no limit')}
-          onChange={(limitCores) => updateSettings({ limitCores })}
-        />
-      </Row>
-      <Row
+        onChange={(limitCores) => updateSettings({ limitCores })}
+      />
+      <ScaleSlider
         label="Memory limit"
+        value={memory}
+        max={totalGb}
+        unit=" GB"
+        ticks={memoryTicks}
+        marks={quartersOf(totalGb)}
         hint={
-          memory
-            ? `The sessions share ${memory} of ${totalGb} GB. Past that, Claude sessions not on screen are paused, the heaviest first; each comes back on the same conversation. ${usage?.over.memory ? 'Over the limit now. ' : ''}${cores ? '' : now}`
-            : `No limit: the sessions may use all ${totalGb} GB.`
+          <>
+            {memory
+              ? 'Past it, Claude sessions that are not on screen are paused, the heaviest first; each comes back on the same conversation.'
+              : 'The sessions may use all the memory.'}
+            {usage && <> In use now: <b className={usage.over.memory ? 'is-over' : ''}>{(usage.used.memoryBytes / 1024 ** 3).toFixed(1)} GB</b>.</>}
+          </>
         }
-      >
-        <Slider
-          value={memory}
-          min={0}
-          max={totalGb}
-          step={1}
-          format={(v) => (v ? `${v} GB` : 'no limit')}
-          onChange={(limitMemoryGb) => updateSettings({ limitMemoryGb })}
-        />
-      </Row>
+        onChange={(limitMemoryGb) => updateSettings({ limitMemoryGb })}
+      />
       <p className="settings-note">
         A session on screen is never slowed or paused. These are not a container's hard limits — the sessions are ordinary
         processes of yours — so a single program on screen can still go past them.
