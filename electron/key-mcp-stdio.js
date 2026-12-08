@@ -22,7 +22,7 @@ const readline = require('node:readline');
 const PRODUCTS = {
   timelogbook: {
     name: 'Timelogbook',
-    instructions: 'Timelogbook v4: tasks, hours, projects and the rest of the suite, as the person who made the API key sees them. Tool names start with their app (me_, tasks_, projects_…). Read-only tools run at once; anything that changes Timelogbook is shown to the person first.',
+    instructions: 'Timelogbook v4: tasks, hours, projects and the rest of the suite, as the person who made the API key sees them. Tool names start with their app (me_, tasks_, projects_…). git_ is the company\'s own Git server (Forgejo), as the person: repositories, branches, files, commits, pull requests, reviews and issues — use it to open, review or merge a pull request there. Read-only tools run at once; anything that changes Timelogbook or Git is shown to the person first, and may come back as proposal_pending: nothing changed yet until they confirm it in Timelogbook.',
   },
   kubrik: {
     name: 'Kubrik OS',

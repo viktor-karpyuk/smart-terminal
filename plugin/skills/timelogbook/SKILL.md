@@ -1,6 +1,6 @@
 ---
 name: timelogbook
-description: Work with Timelogbook v4 from a Smart Terminal session — the user's tasks, sprints, boards, hours and projects. Use when the user names a task key (KBK-12, T-7), says they are starting, picking up or finishing a task, asks what they have to do today or what is overdue, asks about a sprint, a board or a project, or asks how many hours they logged.
+description: Work with Timelogbook v4 from a Smart Terminal session — the user's tasks, sprints, boards, hours and projects. Use when the user names a task key (KBK-12, T-7), says they are starting, picking up or finishing a task, asks what they have to do today or what is overdue, asks about a sprint, a board or a project, or asks how many hours they logged — and for the company's Git in Timelogbook (its Forgejo, git.timelogbook.com): its repositories, branches, commits, pull requests, reviews and issues, opening or merging a PR there.
 ---
 
 # Timelogbook from a Smart Terminal session
@@ -35,6 +35,8 @@ Names start with the app they belong to. Which ones exist depends on the key:
   plan against actual, utilisation.
 - `crm_*`, `people_*`, `billing_*`, `admin_*`, `marketing_*`, `support_*` — the other apps,
   when the key includes them.
+- `git_*` — Git: the company's own Forgejo, **as the user** (what they create
+  carries their name). See "Git" below.
 
 Read each tool's description before calling it: it says which arguments are
 exclusive (`me_search_my_tasks` takes `q` **or** `group`, never both), what
@@ -94,6 +96,48 @@ error. Do not retry a refused call, a `FORBIDDEN` or a reason like
 `OUTCOME_UNKNOWN` means nobody knows whether it happened: never repeat it, ask
 the user to check. Never tell the user something changed in Timelogbook unless
 the tool's answer says it did.
+
+## Git (the company's Forgejo)
+
+The `git_*` tools work on the Forgejo that Timelogbook runs for the company
+(`<company>.git.timelogbook.com`). They appear only once an admin gave the user
+Git access in Cloud Ops; if there are none, say so and point at the Timelogbook
+panel in Smart Terminal, which shows why next to "Git". Never `curl` the
+Forgejo API, use `tea`, or look for a token: there is none to find.
+
+- **Find things**: `git_get_me`, `git_list_my_repos`, `git_search_repos`,
+  `git_get_repo`, `git_list_branches`, `git_list_commits`, `git_get_commit`,
+  `git_compare`, `git_get_file`, `git_list_tree`.
+- **Pull requests**: `git_list_pull_requests`, `git_get_pull_request`,
+  `git_get_pull_request_diff`, `git_list_pull_request_files`,
+  `git_list_pull_request_reviews`; `git_create_pull_request`,
+  `git_update_pull_request`, `git_review_pull_request`,
+  `git_request_reviewers`, `git_merge_pull_request`.
+- **Issues and comments**: `git_list_issues`, `git_get_issue`,
+  `git_create_issue`, `git_add_comment`, labels and milestones.
+
+How the work flows from a clone on this machine:
+
+1. Commit and push with plain `git` in the repository, as usual: the user's
+   own credentials push, and these tools are not for that.
+2. Before opening a pull request, check that the branch has none
+   (`git_list_pull_requests`), then `git_create_pull_request`.
+3. Only without a clone — a one-line fix, a file in another repository — do
+   `git_create_branch` + `git_create_file` / `git_update_file` make the commit
+   on the server.
+
+Every change here is a **proposal**: the answer is `proposal_pending` and
+nothing exists yet until the user confirms it in Timelogbook. Say "ready to
+confirm", never "opened" or "merged". Merging, deleting a branch or a file,
+and branch protection are never confirmed on their own. Each write was planned
+on what you read (the PR's head commit, the file's sha): `STATE_CHANGED` means
+it moved since — read again and tell the user. `GIT_TOKEN_SCOPE` means the
+Cloud Ops admin has to press "Update" on the Git instance; `GIT_NOT_FOUND`
+means it does not exist or the user cannot see it.
+
+A repository the Code Reviewer also knows answers the `bitbucket` tools too;
+for a Timelogbook Git repository either works, and only `git_*` reviews,
+merges, or touches issues.
 
 ## Amounts and hours
 
