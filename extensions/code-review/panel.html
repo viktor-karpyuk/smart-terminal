@@ -522,12 +522,25 @@
   .request.closed { opacity: 0.75; }
 
   .nowrap { white-space: nowrap; }
-  .repo-card { display: flex; flex-direction: column; }
-  .repo-card > .row:last-child { margin-top: auto !important; padding-top: 8px; }
-  .repo-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .repo-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .repo-head .btn { flex: none; }
-  .repo-chips { margin-top: 4px; gap: 4px; }
+  table.repo-list td { vertical-align: middle; }
+  table.repo-list td.num, table.repo-list th.num { text-align: right; }
+  table.repo-list .repo-cell { width: 100%; max-width: 0; }
+  table.repo-list .repo-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  table.repo-list .repo-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+  table.repo-list .repo-line .chip { flex: none; }
+  table.repo-list .repo-where { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  table.repo-list tr.repo-bad td:first-child { box-shadow: inset 2px 0 0 var(--danger); }
+  table.repo-list tr.repo-bad .repo-name { color: var(--danger); }
+  table.repo-list .repo-actions { text-align: right; }
+  table.repo-list .repo-actions .btn + .btn { margin-left: 4px; }
+  .repo-search { width: 320px; max-width: 100%; }
+  .repo-summary { margin: 0 0 6px; }
+  .repo-pager { margin-top: 8px; gap: 6px; }
+  .repo-pager .repo-pages { margin: 0 4px; }
+  .repo-pager select { width: auto; margin-left: 8px; }
+  .repo-summary .link.bad { color: var(--danger); }
+  table.repo-list th.sortable { cursor: pointer; user-select: none; }
+  table.repo-list th.sortable:hover, table.repo-list th.sorted { color: var(--text); }
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
   .form { max-width: 760px; }
   .commit-item { align-items: flex-start; }
@@ -1101,6 +1114,11 @@
   'use strict';
 
   var state = {
+    /** How the repository list is ordered: a column and a direction; by name until a header is clicked. */
+    repoSort: { key: 'name', dir: 1 },
+    /** Where each repository table is paged to (`shown`, `hidden`), and how many rows a page holds. */
+    repoPage: { shown: 0, hidden: 0 },
+    repoPageSize: 25,
     /** The pull requests open as tabs, in the order they were opened: where each one was left. */
     prTabs: [],
     /** The view the first tab goes back to — wherever the pull requests were opened from. */
@@ -2518,8 +2536,18 @@
     html += drawForgejoMove();
     var visible = state.repos.filter(function (repo) { return !repo.hidden; });
     var hidden = state.repos.filter(function (repo) { return repo.hidden; });
-    html += '<div class="grid-cards">' + visible.map(repoCard).join('') + '</div>';
-    if (hidden.length) html += '<h3>Hidden</h3><div class="grid-cards">' + hidden.map(repoCard).join('') + '</div>';
+    // With many repositories, a filter on the name, the owner/slug and the clone's folder.
+    var q = String(state.edits['repo-q'] || '').trim().toLowerCase();
+    var match = function (repo) { return !q || (repo.name + ' ' + repo.owner + '/' + repo.slug + ' ' + repo.localPath + ' ' + forgeName(repo.provider)).toLowerCase().indexOf(q) >= 0; };
+    if (state.repos.length > 6) html += '<div class="row" style="margin-bottom:8px"><input type="text" class="repo-search" data-edit="repo-q" data-bind="repo-q" placeholder="Filter: name, owner/slug, folder, forge" value="' + esc(state.edits['repo-q'] || '') + '"></div>';
+    var shown = visible.filter(match);
+    var failing = visible.filter(function (repo) { return repo.readError || !repo.cloneOk; }).length;
+    var openPrs = visible.reduce(function (sum, repo) { return sum + (repo.open || 0); }, 0);
+    html += '<div class="faint repo-summary">' + visible.length + ' repositor' + (visible.length === 1 ? 'y' : 'ies') + ' · ' + openPrs + ' open pull request' + (openPrs === 1 ? '' : 's') +
+      (failing ? ' · <button class="link bad" data-act="repo-sort" data-key="read" data-dir="1">' + failing + ' cannot be read</button>' : '') + (hidden.length ? ' · ' + hidden.length + ' hidden' : '') + '</div>';
+    html += shown.length ? repoTable(shown) : '<div class="empty">No repository matches “' + esc(q) + '”.</div>';
+    var hiddenShown = hidden.filter(match);
+    if (hiddenShown.length) html += '<h3>Hidden <span class="count">' + hiddenShown.length + '</span></h3>' + repoTable(hiddenShown, 'hidden');
     return html + '</div>';
   }
 
@@ -2551,35 +2579,98 @@
     return html;
   }
 
-  function repoCard(repo) {
-    var debt = repo.debt.pendingReplies + repo.debt.unverified + repo.debt.unpublished;
-    var total = Math.max(debt, 1);
+  /*
+   * One row per repository: a list reads down the names, where cards had to
+   * be scanned across and down. A repository that cannot be read or has lost
+   * its clone says why under its name, the rest of its row as usual.
+   */
+  /** The rows of one page, the page kept inside the list when it shrank (a filter, a repository hidden). */
+  function repoPageOf(repos, which) {
+    var size = state.repoPageSize;
+    var pages = Math.max(1, Math.ceil(repos.length / size));
+    var page = Math.min(Math.max(0, state.repoPage[which] || 0), pages - 1);
+    state.repoPage[which] = page;
+    return { rows: repos.slice(page * size, page * size + size), page: page, pages: pages, from: repos.length ? page * size + 1 : 0, to: Math.min(repos.length, page * size + size), total: repos.length };
+  }
+
+  function repoPager(p, which) {
+    if (p.total <= 10) return '';
+    var sizes = [10, 25, 50, 100].map(function (n) { return '<option value="' + n + '"' + (n === state.repoPageSize ? ' selected' : '') + '>' + n + ' per page</option>'; }).join('');
+    var go = function (page, label, title, off) { return '<button class="btn small" data-act="repo-page" data-which="' + which + '" data-page="' + page + '"' + (off ? ' disabled' : '') + ' title="' + title + '">' + label + '</button>'; };
+    return '<div class="row repo-pager"><span class="faint">' + p.from + '–' + p.to + ' of ' + p.total + '</span><span class="spacer"></span>' +
+      (p.pages > 1 ? go(0, '«', 'First page', p.page === 0) + go(p.page - 1, '‹ Previous', 'Previous page', p.page === 0) +
+        '<span class="faint repo-pages">Page ' + (p.page + 1) + ' of ' + p.pages + '</span>' +
+        go(p.page + 1, 'Next ›', 'Next page', p.page >= p.pages - 1) + go(p.pages - 1, '»', 'Last page', p.page >= p.pages - 1) : '') +
+      '<select data-act-change="repo-page-size" title="Rows per page">' + sizes + '</select></div>';
+  }
+
+  function repoTable(repos, which) {
+    which = which || 'shown';
+    var p = repoPageOf(sortRepos(repos), which);
+    var sort = state.repoSort;
+    var head = function (key, label, cls, title) {
+      var on = sort.key === key;
+      return '<th class="sortable' + (cls ? ' ' + cls : '') + (on ? ' sorted' : '') + '" data-act="repo-sort" data-key="' + key + '"' + (title ? ' title="' + esc(title) + '"' : '') + '>' + label + (on ? (sort.dir > 0 ? ' ▴' : ' ▾') : '') + '</th>';
+    };
+    return '<table class="list repo-list"><thead><tr>' + head('name', 'Repository') + head('open', 'Open', 'num') + head('reviewed', 'Reviewed', 'num') +
+      head('todo', 'To do', '', 'Replies to answer, comments to verify, findings to publish') + head('oldest', 'Oldest open') + head('read', 'Read', '', 'When its pull requests were last read; one that cannot be read comes first') + '<th></th></tr></thead><tbody>' +
+      p.rows.map(repoRow).join('') + '</tbody></table>' + repoPager(p, which);
+  }
+
+  /** The column's value for ordering; a repository with nothing in that column goes last either way. */
+  function repoSortValue(repo, key) {
+    if (key === 'name') return String(repo.name).toLowerCase();
+    if (key === 'open') return repo.open;
+    if (key === 'reviewed') return repo.reviewed;
+    if (key === 'todo') return repo.debt.pendingReplies + repo.debt.unverified + repo.debt.unpublished;
+    if (key === 'oldest') return repo.oldestDays;
+    // Read: the ones that cannot be read first, then the longest unread.
+    if (key === 'read') return repo.readError || !repo.cloneOk ? -Infinity : repo.fetchedAt ? Date.parse(repo.fetchedAt) : null;
+    return null;
+  }
+
+  function sortRepos(repos) {
+    var key = state.repoSort.key, dir = state.repoSort.dir;
+    return repos.slice().sort(function (a, b) {
+      var x = repoSortValue(a, key), y = repoSortValue(b, key);
+      if (x == null || y == null) return x == null && y == null ? 0 : x == null ? 1 : -1;
+      if (x < y) return -dir;
+      if (x > y) return dir;
+      return String(a.name).localeCompare(String(b.name));
+    });
+  }
+
+  function repoRow(repo) {
     var home = String(repo.localPath).replace(/^\/Users\/[^/]+/, '~');
     // Without a token a private repository reads as "not found": say what is actually missing.
     var readError = repo.readError && !repo.hasToken ? { message: 'No token: a private repository cannot be read without one.', detail: repo.readError.detail } : repo.readError;
     var oldest = repo.oldestDays == null ? '' : repo.oldestDays < 1 ? 'today' : repo.oldestDays === 1 ? '1 day ago' : repo.oldestDays + ' days ago';
-    return '<div class="card repo-card' + (repo.readError || !repo.cloneOk ? ' bad' : '') + '"><div class="repo-head"><strong class="repo-name" title="' + esc(repo.name) + '">' + esc(repo.name) + '</strong>' +
-      '<button class="btn small" data-act="repo-edit" data-repo="' + esc(repo.id) + '">Edit</button></div><div class="row repo-chips"><span class="chip" title="' + esc(repo.baseUrl || '') + '">' + forgeName(repo.provider) + '</span>' +
+    var todo = [[repo.debt.pendingReplies, 'to answer', 'bad'], [repo.debt.unverified, 'to verify', 'warn'], [repo.debt.unpublished, 'to publish', '']]
+      .filter(function (t) { return t[0]; })
+      .map(function (t) { return '<span' + (t[2] ? ' class="' + t[2] + '"' : '') + '>' + t[0] + ' ' + t[1] + '</span>'; }).join('<span class="faint"> · </span>');
+    var chips = '<span class="chip" title="' + esc(repo.baseUrl || '') + '">' + forgeName(repo.provider) + '</span>' +
       (repo.autoReview ? '<span class="chip accent" title="New commits are reviewed on their own">automatic</span>' : '') +
       (repo.publishMode === 'AUTO' ? '<span class="chip mine" title="Findings go on the pull request as soon as a review ends">publishes itself</span>' : '') +
       (repo.migrationsPath ? '<span class="chip" title="' + esc('Migration numbers are watched in ' + repo.migrationsPath) + '">migrations</span>' : '') +
-      (!repo.hasToken ? '<span class="chip mine" title="Without a token only public repositories can be read, and nothing can be published">no token</span>' : repo.tokenUnreadable ? '<span class="chip badc" title="The stored token cannot be decrypted on this machine: enter it again">token unreadable</span>' : '') +
-      '</div>' +
-      '<div class="faint mono" style="margin:3px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(repo.owner + '/' + repo.slug + '\n' + repo.localPath) + '">' + esc(repo.owner + '/' + repo.slug) + ' · ' + (repo.cloneOk ? '' : '<span class="bad">missing </span>') + esc(home) + '</div>' +
-      (readError ? '<div class="bad" style="margin-top:4px" title="' + esc(readError.detail || '') + '">' + esc(readError.message) + (!repo.hasToken ? ' <button class="link" data-act="repo-edit" data-repo="' + esc(repo.id) + '">Add a token</button>' : '') + '</div>' : '') +
-      (!repo.cloneOk ? '<div class="bad" style="margin-top:4px">The clone is not at ' + esc(home) + '.</div>' : '') +
-      '<div class="row" style="margin-top:8px"><span>' + repo.open + ' open</span><span class="faint">· ' + repo.reviewed + ' reviewed</span>' +
-      (repo.reviewed ? '<span class="faint">· ' + repo.findingsPerPr.toFixed(1) + ' findings/PR · ' + money(repo.costPerPr) + '/PR</span>' : '') + '</div>' +
-      (debt ? '<div style="margin-top:6px" title="' + repo.debt.pendingReplies + ' replies · ' + repo.debt.unverified + ' unverified · ' + repo.debt.unpublished + ' unpublished"><div class="bar">' +
-        '<span style="width:' + (repo.debt.pendingReplies / total * 100) + '%;background:var(--danger)"></span>' +
-        '<span style="width:' + (repo.debt.unverified / total * 100) + '%;background:var(--warn)"></span>' +
-        '<span style="width:' + (repo.debt.unpublished / total * 100) + '%;background:var(--accent)"></span></div>' +
-        '<div class="faint" style="font-size:0.917rem;margin-top:2px">' + repo.debt.pendingReplies + ' to answer · ' + repo.debt.unverified + ' to verify · ' + repo.debt.unpublished + ' to publish</div></div>' : '') +
-      (oldest ? '<div class="' + (repo.oldestDays > 14 ? 'bad' : 'faint') + '" style="margin-top:4px">Oldest open PR opened ' + oldest + '</div>' : '') +
-      '<div class="row" style="margin-top:8px"><button class="btn small primary" data-act="open-prs" data-repo="' + esc(repo.id) + '">Pull requests</button>' +
-      '<button class="btn small" data-act="repo-hide" data-repo="' + esc(repo.id) + '" data-hidden="' + (repo.hidden ? '0' : '1') + '">' + (repo.hidden ? 'Show' : 'Hide') + '</button>' +
-      '<span class="spacer"></span><span class="faint">' + (repo.fetchedAt ? 'read ' + esc(when(repo.fetchedAt)) : 'never read') + '</span></div></div>';
+      (!repo.hasToken ? '<span class="chip mine" title="Without a token only public repositories can be read, and nothing can be published">no token</span>' : repo.tokenUnreadable ? '<span class="chip badc" title="The stored token cannot be decrypted on this machine: enter it again">token unreadable</span>' : '');
+    return '<tr class="click' + (readError || !repo.cloneOk ? ' repo-bad' : '') + '" data-act="open-prs" data-repo="' + esc(repo.id) + '">' +
+      '<td class="repo-cell"><div class="repo-line"><strong class="repo-name" title="' + esc(repo.name) + '">' + esc(repo.name) + '</strong>' + chips + '</div>' +
+      '<div class="faint mono repo-where" title="' + esc(repo.owner + '/' + repo.slug + '\n' + repo.localPath) + '">' + esc(repo.owner + '/' + repo.slug) + ' · ' + (repo.cloneOk ? '' : '<span class="bad">missing </span>') + esc(home) + '</div>' +
+      (readError ? '<div class="bad" title="' + esc(readError.detail || '') + '">' + esc(readError.message) + (!repo.hasToken ? ' <button class="link" data-act="repo-edit" data-repo="' + esc(repo.id) + '">Add a token</button>' : '') + '</div>' : '') +
+      (!repo.cloneOk ? '<div class="bad">The clone is not at ' + esc(home) + '.</div>' : '') + '</td>' +
+      '<td class="num">' + repo.open + '</td>' +
+      '<td class="num"' + (repo.reviewed ? ' title="' + repo.findingsPerPr.toFixed(1) + ' findings per PR · ' + esc(money(repo.costPerPr)) + ' per PR"' : '') + '>' + (repo.reviewed || '<span class="faint">0</span>') + '</td>' +
+      '<td class="nowrap">' + (todo || '<span class="faint">—</span>') + '</td>' +
+      '<td class="nowrap' + (repo.oldestDays > 14 ? ' bad' : ' faint') + '">' + (oldest || '—') + '</td>' +
+      (readError && readError.at ? '<td class="nowrap bad" title="' + esc(repo.fetchedAt ? 'Last read ' + when(repo.fetchedAt) : 'Never read') + '">failed ' + esc(when(readError.at)) + '</td>'
+        : '<td class="nowrap faint">' + (repo.fetchedAt ? esc(when(repo.fetchedAt)) : 'never') + '</td>') +
+      '<td class="nowrap repo-actions">' +
+      // A repository that failed is read again from its row, once its token or settings were put right — not only with every other one.
+      (readError ? '<button class="btn small" data-act="repo-read" data-repo="' + esc(repo.id) + '"' + busyAttr('repo-read:' + repo.id) + ' title="Read its pull requests again now">' + (state.busy['repo-read:' + repo.id] ? 'Reading…' : 'Read now') + '</button>' : '') +
+      '<button class="btn small" data-act="repo-edit" data-repo="' + esc(repo.id) + '">Edit</button>' +
+      '<button class="btn small" data-act="repo-hide" data-repo="' + esc(repo.id) + '" data-hidden="' + (repo.hidden ? '0' : '1') + '">' + (repo.hidden ? 'Show' : 'Hide') + '</button></td></tr>';
   }
+
 
   function blankForm() {
     return { id: null, name: '', provider: 'BITBUCKET', baseUrl: '', owner: '', slug: '', localPath: '', token: '', projectKind: '', defaultDepth: '', defaultModel: '', autoReview: false, skipDrafts: true, skipTitles: 'DO NOT MERGE,WIP', skipAuthors: '', onlyTargets: '', replyMode: 'DRAFT', fixMode: 'MANUAL', checkCommand: '', publishMode: 'MANUAL', migrationsPath: '', alertChannel: '', hasToken: false };
@@ -6914,6 +7005,22 @@
     },
     'repo-new': function () { editRepo(null); },
     'repo-edit': function (el) { editRepo(el.getAttribute('data-repo')); },
+    'repo-sort': function (el) {
+      var key = el.getAttribute('data-key');
+      var forced = el.getAttribute('data-dir');
+      // The same header again turns the order round; another starts with what matters most (most first, failing first, A to Z).
+      state.repoPage = { shown: 0, hidden: 0 };
+      state.repoSort = forced ? { key: key, dir: Number(forced) } : state.repoSort.key === key ? { key: key, dir: -state.repoSort.dir } : { key: key, dir: key === 'name' || key === 'read' ? 1 : -1 };
+      draw();
+    },
+    'repo-page': function (el) {
+      state.repoPage[el.getAttribute('data-which')] = Number(el.getAttribute('data-page')) || 0;
+      draw();
+    },
+    'repo-read': function (el) {
+      var repoId = el.getAttribute('data-repo');
+      act('repo-read:' + repoId, function () { return call('refreshPrs', { repoId: repoId }); }, load, function () { load(); });
+    },
     'repo-hide': function (el) { call('hideRepo', { repoId: el.getAttribute('data-repo'), hidden: el.getAttribute('data-hidden') === '1' }).then(load, fail); },
     'repo-delete': function () {
       var f = state.form;
@@ -7789,6 +7896,7 @@
     if (el.getAttribute('data-bind') === 'dash-text') { state.dashFilter.text = el.value; draw(); }
     if (el.getAttribute('data-bind') === 'code-filter') { state.code.filter = el.value; draw(); }
     if (el.getAttribute('data-bind') === 'mig-q') draw();
+    if (el.getAttribute('data-bind') === 'repo-q') { state.repoPage = { shown: 0, hidden: 0 }; draw(); }
   }
 
   document.addEventListener('focusout', function () {
@@ -7812,6 +7920,7 @@
       patch[setting] = value;
       call('saveSettings', { settings: patch }).then(function (r) { state.settings = r.settings; if (state.overview) state.overview.settings = r.settings; delete state.edits['set-' + setting]; say('Saved.'); draw(); }, fail);
     }
+    if (el.getAttribute('data-act-change') === 'repo-page-size') { state.repoPageSize = Number(el.value) || 25; state.repoPage = { shown: 0, hidden: 0 }; draw(); }
     if (el.getAttribute('data-edit-select')) { state.edits[el.getAttribute('data-edit-select')] = el.value; }
     if (el.getAttribute('data-edit-check')) { state.edits[el.getAttribute('data-edit-check')] = el.checked; }
     /*

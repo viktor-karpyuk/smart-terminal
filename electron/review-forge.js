@@ -68,6 +68,11 @@ function lenientParse(text) {
 }
 
 /** 250 ms, 500 ms, then doubling from a second up to twenty, with jitter. */
+/** A network failure that asking again soon will not fix: a host that does not exist, a certificate not trusted, an address that is not one. */
+function unreachableForGood(text) {
+  return /ENOTFOUND|ERR_NAME_NOT_RESOLVED|ERR_CERT_|CERT_HAS_EXPIRED|DEPTH_ZERO_SELF_SIGNED|SELF_SIGNED_CERT|UNABLE_TO_VERIFY_LEAF|ERR_TLS_CERT|ERR_INVALID_URL|Invalid URL/i.test(String(text ?? ''));
+}
+
 function retryDelay(attempt, random = Math.random) {
   const base = attempt === 0 ? 250 : attempt === 1 ? 500 : Math.min(20000, 1000 * 2 ** (attempt - 2));
   return base + Math.floor(random() * (base / 2 + 1));
@@ -262,8 +267,7 @@ function shapeMergeRules({ requiredApprovals = 0, requiredChecks = [], checksReq
   return shaped;
 }
 
-/** How many times a server that does not answer at all is tried, and for how long it is then taken to be down. */
-const UNREACHED_TRIES = 3;
+/** For how long a server that did not answer a whole request, retries and all, is taken to be down. */
 const DOWN_MS = 45_000;
 
 class Forge {
@@ -299,11 +303,11 @@ class Forge {
     let lastStatus = 0;
     let lastBody = '';
     /*
-     * A server that is not there is not asked ten times per request, and then
-     * again for the next repository on it. Thirty repositories on one server
-     * that was down meant hours for one round of the watch, with everything
-     * on other servers waiting behind it. Three tries, and for a short while
-     * after them every read of that server fails at once with what it said.
+     * A server that did not answer a whole request, retries and all, is not
+     * put through them again for the next repository on it: thirty
+     * repositories on one server that was down meant hours for one round of
+     * the watch, with everything on other servers waiting behind it. For a
+     * short while every read of that server fails at once with what it said.
      */
     let host = '';
     try { host = new URL(url).host; } catch { /* not an address: the fetch will say so */ }
@@ -312,7 +316,6 @@ class Forge {
       if (known.until > this.now()) throw new ForgeError(`${context ? `[${context}] ` : ''}${known.said}`, 0, '');
       this.down.delete(host);
     }
-    let unreached = 0;
     for (let attempt = 0; attempt < attempts; attempt++) {
       let response;
       try {
@@ -326,13 +329,12 @@ class Forge {
       } catch (error) {
         // The network itself failed. Safe to retry only when nothing could have happened on the other side.
         lastStatus = 0;
-        lastBody = String(error?.message ?? error);
-        unreached += 1;
-        if (!idempotent || attempt === attempts - 1) break;
-        if (unreached >= UNREACHED_TRIES) {
-          if (host) this.down.set(host, { until: this.now() + DOWN_MS, said: lastBody });
-          break;
-        }
+        // Node's fetch says only "fetch failed": the reason is in its cause.
+        const code = error?.cause?.code || error?.cause?.message || '';
+        lastBody = `${String(error?.message ?? error)}${code && !String(error?.message ?? '').includes(code) ? ` (${code})` : ''}`;
+        // A name that does not resolve or a certificate that is not trusted does not heal in a minute: one more try, then say so.
+        const lasting = unreachableForGood(lastBody);
+        if (!idempotent || attempt === attempts - 1 || (lasting && attempt >= 1)) break;
         await this.sleep(retryDelay(attempt, this.random));
         continue;
       }
@@ -349,6 +351,8 @@ class Forge {
       if (attempt === attempts - 1) break;
       await this.sleep(backoff ? backoff(attempt) : retryDelay(attempt, this.random));
     }
+    // It never answered, through every retry: the next reads of that server are not made to wait through them again.
+    if (!lastStatus && idempotent && host) this.down.set(host, { until: this.now() + DOWN_MS, said: lastBody });
     throw new ForgeError(
       lastStatus ? describe(context, lastStatus, lastBody, attempts, retry401) : `${context ? `[${context}] ` : ''}${lastBody}`,
       lastStatus,
@@ -1960,4 +1964,4 @@ function forgeName(provider) {
 }
 
 module.exports = {
-  globMatches, shapeMergeRules, forgeName, remoteIsRepo, Forge, ForgeError, Forgejo, mergeRefusal, updateRefusal, summarizeChecks, lenientParse, retryDelay, isRetryable, nextLink, parseRemote, parseHostRemote, forkBranch };
+  globMatches, shapeMergeRules, forgeName, remoteIsRepo, Forge, ForgeError, Forgejo, unreachableForGood, mergeRefusal, updateRefusal, summarizeChecks, lenientParse, retryDelay, isRetryable, nextLink, parseRemote, parseHostRemote, forkBranch };

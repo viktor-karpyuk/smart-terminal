@@ -21,6 +21,9 @@ moves it. You never see a token and do not need one: the app makes the
 calls. `curl` against any forge's API, `tea`, or a token found in a
 file or in the environment, is never the way — if the tools are missing, the
 repository is not connected; say so and point at Review › Repositories.
+The company's Git in Timelogbook (its Forgejo) also has its own `git_*`
+tools, under `timelogbook`: those review, merge and handle issues, as the
+user. See the timelogbook skill.
 
 ## Which repository
 

@@ -1725,3 +1725,54 @@ test('a Forgejo build that passed with a warning is not a plain tick; "behind" w
   assert.match(offered, /data-act="update-branch"/);
   assert.ok(!/no-branch-update/.test(offered));
 });
+
+test('repositories are a list: one row each, its problem under its name, its actions at the end', () => {
+  const R = fromPanel(['esc', 'forgeName', 'money', 'parseTime', 'when', 'busyAttr', 'repoPageOf', 'repoPager', 'repoTable', 'repoSortValue', 'sortRepos', 'repoRow']);
+  R.state = { repoSort: { key: 'name', dir: 1 }, repoPage: { shown: 0, hidden: 0 }, repoPageSize: 25, busy: {} };
+  const base = { id: 'r1', name: 'kubrik-erp-be', provider: 'FORGEJO', baseUrl: 'https://git.example.com', owner: 'kubrik', slug: 'kubrik-erp-be', localPath: '/Users/me/dev/erp', hasToken: true, cloneOk: true, open: 3, reviewed: 2, findingsPerPr: 1.5, costPerPr: 0.4, debt: { pendingReplies: 1, unverified: 0, unpublished: 2 }, oldestDays: 20, fetchedAt: null, hidden: false };
+  const html = R.repoTable([base, { ...base, id: 'r2', name: 'pds-be', open: 0, reviewed: 0, debt: { pendingReplies: 0, unverified: 0, unpublished: 0 }, oldestDays: null, readError: { message: 'Not found — pull requests are turned off', detail: 'HTTP 404' } }]);
+  assert.equal((html.match(/<tr class="click/g) || []).length, 2, 'a row per repository');
+  assert.doesNotMatch(html, /class="card/, 'no cards');
+  assert.match(html, /data-act="open-prs" data-repo="r1"/, 'the row opens its pull requests');
+  assert.match(html, /1 to answer<\/span>.*2 to publish/);
+  assert.match(html, /~\/dev\/erp/);
+  assert.match(html, /<tr class="click repo-bad" data-act="open-prs" data-repo="r2">[\s\S]*pull requests are turned off/);
+  assert.match(html, /data-act="repo-edit" data-repo="r2">Edit<\/button><button class="btn small" data-act="repo-hide" data-repo="r2" data-hidden="1">Hide/);
+});
+
+test('the repository list sorts by a column, the ones that cannot be read first by Read, and offers to read a failing one again', () => {
+  const R = fromPanel(['esc', 'forgeName', 'money', 'parseTime', 'when', 'busyAttr', 'repoPageOf', 'repoPager', 'repoTable', 'repoSortValue', 'sortRepos', 'repoRow']);
+  const one = (name, extra) => ({ id: name, name, provider: 'GITHUB', owner: 'o', slug: name, localPath: '/x', hasToken: true, cloneOk: true, open: 0, reviewed: 0, findingsPerPr: 0, costPerPr: 0, debt: { pendingReplies: 0, unverified: 0, unpublished: 0 }, oldestDays: null, fetchedAt: '2026-12-01T10:00:00Z', ...extra });
+  const repos = [one('beta', { open: 5 }), one('Alpha', { open: 1, oldestDays: 3 }), one('gamma', { open: 9, readError: { message: 'Not found', at: '2026-12-01T09:00:00Z' } }), one('delta', { fetchedAt: null })];
+  R.state = { repoSort: { key: 'name', dir: 1 }, repoPage: { shown: 0, hidden: 0 }, repoPageSize: 25, busy: {} };
+  assert.deepEqual(R.sortRepos(repos).map((r) => r.name), ['Alpha', 'beta', 'delta', 'gamma'], 'by name, case aside');
+  R.state.repoSort = { key: 'open', dir: -1 };
+  assert.deepEqual(R.sortRepos(repos).map((r) => r.name), ['gamma', 'beta', 'Alpha', 'delta']);
+  R.state.repoSort = { key: 'oldest', dir: -1 };
+  assert.equal(R.sortRepos(repos)[0].name, 'Alpha', 'one with no open pull request has no age, and goes last');
+  R.state.repoSort = { key: 'read', dir: 1 };
+  assert.deepEqual(R.sortRepos(repos).map((r) => r.name), ['gamma', 'Alpha', 'beta', 'delta'], 'failing first, never read last');
+  const html = R.repoTable(repos);
+  assert.match(html, /data-act="repo-sort" data-key="read"[^>]*>Read ▴/);
+  assert.match(html, /<td class="nowrap bad"[^>]*>failed /, 'when it failed, instead of when it was read');
+  assert.equal((html.match(/data-act="repo-read"/g) || []).length, 1, 'Read now only on the failing one');
+});
+
+test('a long repository list is paged, and a page past the end comes back inside it', () => {
+  const R = fromPanel(['esc', 'forgeName', 'money', 'parseTime', 'when', 'busyAttr', 'repoPageOf', 'repoPager', 'repoTable', 'repoSortValue', 'sortRepos', 'repoRow']);
+  const repos = Array.from({ length: 23 }, (_, i) => ({ id: `r${i}`, name: `repo-${String(i).padStart(2, '0')}`, provider: 'GITHUB', owner: 'o', slug: `s${i}`, localPath: '/x', hasToken: true, cloneOk: true, open: 0, reviewed: 0, findingsPerPr: 0, costPerPr: 0, debt: { pendingReplies: 0, unverified: 0, unpublished: 0 }, oldestDays: null, fetchedAt: null }));
+  R.state = { repoSort: { key: 'name', dir: 1 }, repoPage: { shown: 1, hidden: 0 }, repoPageSize: 10, busy: {} };
+  let html = R.repoTable(repos);
+  assert.equal((html.match(/<tr class="click/g) || []).length, 10);
+  assert.match(html, /repo-10/);
+  assert.doesNotMatch(html, /repo-09|repo-20/);
+  assert.match(html, /11–20 of 23/);
+  assert.match(html, /Page 2 of 3/);
+  R.state.repoPage.shown = 9;
+  html = R.repoTable(repos);
+  assert.match(html, /21–23 of 23/, 'a page that no longer exists shows the last one');
+  assert.match(html, /data-page="3"[^>]*disabled[^>]*>Next/);
+  R.state.repoPageSize = 25;
+  assert.doesNotMatch(R.repoTable(repos), /Page \d of/, 'one page: no page buttons');
+  assert.equal(R.repoTable(repos.slice(0, 5)).includes('repo-pager'), false, 'a short list has no pager at all');
+});

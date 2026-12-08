@@ -34,7 +34,7 @@ const TOOLS = {
   ],
 };
 
-function fakeTimelogbook({ keys = { [KEY]: ['me', 'tasks'] } } = {}) {
+function fakeTimelogbook({ keys = { [KEY]: ['me', 'tasks'] }, tools = TOOLS } = {}) {
   const sent = [];
   const fetch = async (url, init) => {
     const body = JSON.parse(init.body);
@@ -46,7 +46,7 @@ function fakeTimelogbook({ keys = { [KEY]: ['me', 'tasks'] } } = {}) {
     if (!keys[key]) return reply(401, { code: 'UNAUTHENTICATED', message: 'Unknown key.' });
     const app = m[1];
     if (!keys[key].includes(app)) return reply(403, { code: 'APP_NOT_IN_KEY', message: `This key has no access to ${app}.` });
-    if (body.method === 'tools/list') return reply(200, { jsonrpc: '2.0', id: body.id, result: { tools: TOOLS[app] ?? [] } });
+    if (body.method === 'tools/list') return reply(200, { jsonrpc: '2.0', id: body.id, result: { tools: tools[app] ?? [] } });
     if (body.method === 'tools/call') {
       const out = { items: [{ key: 'KBK-12', title: 'Fix the login' }], page: { totalElements: 1, hasMore: false }, asked: body.params };
       return reply(200, { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify(out) }], isError: false } });
@@ -90,6 +90,7 @@ test('the address is the API base whatever was pasted', () => {
 test('a tool belongs to the app its name starts with', () => {
   assert.equal(appOf('tasks_get_board'), 'tasks');
   assert.equal(appOf('me_get_week'), 'me');
+  assert.equal(appOf('git_create_pull_request'), 'git');
   assert.equal(appOf('home_anything'), null);
   assert.equal(appOf('../x'), null);
 });
@@ -115,6 +116,34 @@ test('connecting finds what the key reaches and keeps only a key that works', { 
   // Every request carried the key as a Bearer, to the address that was typed.
   for (const s of fake.sent) assert.ok(s.url.startsWith('https://tlb.example/api/agent/mcp/v1/') || s.url.startsWith('https://tlb.example/api/'), s.url);
   assert.ok(fake.sent.filter((s) => s.url.startsWith('https://tlb.example/')).every((s) => s.auth === `Bearer ${KEY}` || s.auth === `Bearer ${OTHER}`));
+});
+
+test('Git is asked like the apps, and its pull-request tools reach a session', { skip }, async () => {
+  const git = [
+    { name: 'git_list_pull_requests', title: 'List pull requests', description: 'PRs of a repo', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+    { name: 'git_create_pull_request', title: 'Create pull request', description: 'Proposes a PR', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false } },
+  ];
+  const { svc, fake } = service({ keys: { [KEY]: ['me', 'git'] }, tools: { ...TOOLS, git } });
+  const o = await svc.call('connect', { url: 'https://tlb.example', key: KEY });
+  assert.equal(o.ok, true);
+  assert.ok(fake.sent.some((s) => s.url === 'https://tlb.example/api/agent/mcp/v1/git'), 'the git server was asked');
+  const app = o.apps.find((a) => a.app === 'git');
+  assert.equal(app.name, 'Git');
+  assert.equal(app.reached, true);
+  assert.deepEqual(app.tools.map((t) => t.name), ['git_list_pull_requests', 'git_create_pull_request']);
+  assert.equal(app.tools.find((t) => t.name === 'git_create_pull_request').readOnly, false);
+  assert.ok(svc.tools().some((t) => t.name === 'git_create_pull_request' && t.app === 'git'));
+});
+
+test('Git without access in Cloud Ops says why instead of "0 tools"', { skip }, async () => {
+  // Timelogbook announces no git_ tool until the person's Git access is active.
+  const { svc } = service({ keys: { [KEY]: ['me', 'git'] } });
+  const o = await svc.call('connect', { url: 'https://tlb.example', key: KEY });
+  assert.equal(o.ok, true);
+  const app = o.apps.find((a) => a.app === 'git');
+  assert.equal(app.reached, false);
+  assert.match(app.why, /Cloud Ops/);
+  assert.equal(o.apps.find((a) => a.app === 'me').reached, true, 'an app with tools is unaffected');
 });
 
 test('a key for none of the apps says so once', { skip }, async () => {
