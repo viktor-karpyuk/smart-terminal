@@ -5,7 +5,7 @@ const { Menu, app, shell } = require('electron');
  * App menu. Accelerators live here rather than in the renderer so they fire
  * reliably even while xterm has keyboard focus.
  */
-function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = () => {}) {
+function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = () => {}, groups = []) {
   const isMac = process.platform === 'darwin';
   const action = (id) => () => send('menu:action', { id });
 
@@ -106,6 +106,31 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         { label: "Check This Session's Worktree…", click: action('housekeeping:worktree-here') },
         { label: 'Weigh Everything Now', click: action('housekeeping:weigh') },
         { label: 'Check Health Now', click: action('housekeeping:check') },
+      ],
+    },
+    {
+      /*
+       * Every group of the window in front, each opening onto the sessions
+       * it holds. A menu bar cannot be typed into, so the first item is the
+       * search — and on macOS, Help's own search finds these by name too.
+       */
+      label: 'Groups',
+      submenu: [
+        { label: 'Find a Group…', accelerator: 'CmdOrCtrl+Shift+G', click: action('groups') },
+        { type: 'separator' },
+        ...(groups.length
+          ? groups.map((group) => ({
+              label: `${group.name}${group.sessions.length ? `  (${group.sessions.length})` : ''}`,
+              submenu: group.sessions.length
+                ? group.sessions.map((session) => ({
+                    label: session.name,
+                    type: 'checkbox',
+                    checked: Boolean(session.front),
+                    click: action(`go-session:${session.id}`),
+                  }))
+                : [{ label: 'No sessions in it', enabled: false }],
+            }))
+          : [{ label: 'No groups yet', enabled: false }]),
       ],
     },
     {

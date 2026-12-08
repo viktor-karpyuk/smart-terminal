@@ -18,6 +18,7 @@ import { UsagePanel } from './components/UsagePanel';
 import { AppearancePanel } from './components/AppearancePanel';
 import { UpdatePanel } from './components/UpdatePanel';
 import { HistoryPanel } from './components/HistoryPanel';
+import { GroupsPalette } from './components/GroupsPalette';
 import { CloseConfirm } from './components/CloseConfirm';
 import { NameSession } from './components/NameSession';
 import { MinimizedDock } from './components/MinimizedDock';
@@ -30,6 +31,7 @@ export function App() {
   const profileEditorOpen = useStore((s) => s.profileEditorOpen);
   const usagePanelOpen = useStore((s) => s.usagePanelOpen);
   const historyOpen = useStore((s) => s.historyOpen);
+  const groupsOpen = useStore((s) => s.groupsOpen);
   const appearanceOpen = useStore((s) => s.appearanceOpen);
   const updatePanelOpen = useStore((s) => s.updatePanelOpen);
 
@@ -152,6 +154,7 @@ export function App() {
       {profileEditorOpen && <ProfileEditor />}
       {usagePanelOpen && <UsagePanel />}
       {historyOpen && <HistoryPanel />}
+      {groupsOpen && <GroupsPalette />}
       {appearanceOpen && <AppearancePanel />}
       {updatePanelOpen && <UpdatePanel />}
       <CloseConfirm />
@@ -216,6 +219,11 @@ function activeSessionId(): string | null {
 
 export function handleMenuAction(id: string) {
   const store = useStore.getState();
+  // A session picked by name from the Groups menu.
+  if (id.startsWith('go-session:')) {
+    store.goToSession(id.slice('go-session:'.length));
+    return;
+  }
   const sessionId = activeSessionId();
   /*
    * Anything aimed at a terminal goes to the one with the keyboard in it.
@@ -295,6 +303,9 @@ export function handleMenuAction(id: string) {
       break;
     case 'focus-down':
       store.focusDirection('down');
+      break;
+    case 'groups':
+      store.setGroupsOpen(!store.groupsOpen);
       break;
     case 'reopen-closed':
       void store.reopenClosed();

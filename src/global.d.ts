@@ -1246,6 +1246,8 @@ declare global {
         openExternal(url: string): void;
         /** How many files this window holds edited and unsaved. */
         unsaved(count: number): void;
+        /** This window's groups and the sessions in each, for the Groups menu. */
+        groups(list: { id: string; name: string; sessions: { id: string; name: string; front: boolean }[] }[]): void;
         /** Save some text to a file the person picks. The dialog is the consent. */
         saveText(
           name: string,

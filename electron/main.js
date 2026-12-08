@@ -1191,6 +1191,30 @@ function offerWorktreeCleanup(options) {
 }
 
 /** Menu commands act on the window in front. */
+/** Each window's groups and their sessions, as its page last said them: what the Groups menu lists. */
+const groupsByWindow = new Map();
+let menuTimer = null;
+let menuDrawn = '';
+
+function drawMenu() {
+  const front = BrowserWindow.getFocusedWindow() ?? [...windows.values()][0];
+  let groups = [];
+  for (const [id, win] of windows) if (win === front) groups = groupsByWindow.get(id) ?? [];
+  // Not rebuilt for nothing: setting the menu closes one that is open.
+  const said = JSON.stringify(groups);
+  if (menuDrawn && said === menuDrawn) return;
+  menuDrawn = said;
+  buildMenu(sendToFocused, () => createWindow(), () => {
+    const found = db.lastClosedWindow([...windows.keys()]);
+    if (found) createWindow(found.id, found.bounds);
+  }, () => offerWorktreeCleanup(), groups);
+}
+
+function drawMenuSoon() {
+  clearTimeout(menuTimer);
+  menuTimer = setTimeout(drawMenu, 150);
+}
+
 function sendToFocused(channel, payload) {
   const win = BrowserWindow.getFocusedWindow() ?? [...windows.values()][0];
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -1337,6 +1361,7 @@ function createWindow(windowId = randomUUID(), bounds = null) {
 
   win.on('closed', () => {
     windows.delete(windowId);
+    groupsByWindow.delete(windowId);
     /*
      * This window is closed; the next one under this id has not agreed to
      * anything. Cmd+Shift+T deliberately rebuilds a window under the same id, so
@@ -3321,6 +3346,23 @@ function registerIpc() {
   ipcMain.on('system:open-external', (_e, url) => {
     if (/^https?:\/\//.test(url)) shell.openExternal(url);
   });
+  ipcMain.on('system:groups', (event, list) => {
+    const windowId = windowIdOf(event);
+    if (!windowId) return;
+    // Names and ids only, and no more of them than a menu can hold.
+    const clean = (Array.isArray(list) ? list : []).slice(0, 200).map((group) => ({
+      id: String(group?.id ?? ''),
+      name: String(group?.name ?? '').slice(0, 80) || 'Unnamed',
+      sessions: (Array.isArray(group?.sessions) ? group.sessions : []).slice(0, 200).map((session) => ({
+        id: String(session?.id ?? '').replace(/[^\w-]/g, ''),
+        name: String(session?.name ?? '').slice(0, 80) || 'session',
+        front: Boolean(session?.front),
+      })),
+    }));
+    groupsByWindow.set(windowId, clean);
+    drawMenuSoon();
+  });
+
   ipcMain.on('system:unsaved', (event, count) => {
     const windowId = windowIdOf(event);
     const n = Math.max(0, Math.floor(Number(count)) || 0);
@@ -3663,10 +3705,9 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   else console.log('[updates] this is a dev copy; it does not update itself');
 
   registerIpc();
-  buildMenu(sendToFocused, () => createWindow(), () => {
-    const found = db.lastClosedWindow([...windows.keys()]);
-    if (found) createWindow(found.id, found.bounds);
-  }, () => offerWorktreeCleanup());
+  drawMenu();
+  // The Groups menu is the window in front's.
+  app.on('browser-window-focus', () => drawMenuSoon());
 
   // Bring back every window that was open, the way an editor does.
   const previous = db.openWindows();

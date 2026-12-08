@@ -574,6 +574,11 @@ interface State {
   /** Named sets of sessions that belong to the same piece of work, shared by every window. */
   groups: SessionGroup[];
   historyOpen: boolean;
+  /** The list of every group and what is in it, from the Groups menu. */
+  groupsOpen: boolean;
+  setGroupsOpen(open: boolean): void;
+  /** Show a session wherever it is: brought back if it was set aside, then put in front. */
+  goToSession(sessionId: string): void;
   /** What the health job last said: shown as a dot beside the housekeeping button. */
   housekeepingStatus: 'fine' | 'attention' | 'limit';
   /** Remote, the phone's server: on or failed, and which sessions a phone has open — and sized. */
@@ -980,6 +985,7 @@ export const useStore = create<State>((set, get) => ({
   sessionSizes: {},
   groups: [],
   historyOpen: false,
+  groupsOpen: false,
   housekeepingStatus: 'fine',
   remote: { enabled: false, running: false, error: null, viewers: [] },
   housekeepingTab: null,
@@ -1462,6 +1468,28 @@ export const useStore = create<State>((set, get) => ({
       saidUnsaved = count;
       window.api.system.unsaved(count);
     });
+
+    /*
+     * The Groups menu is the app's own menu bar, which the main process draws:
+     * it is told the groups and what each holds, when that changes and not
+     * for every keystroke that moves anything else in the store.
+     */
+    let saidGroups = '';
+    const sayGroups = (state: State) => {
+      const list = state.groups.map((group) => ({
+        id: group.id,
+        name: group.name,
+        sessions: Object.values(state.sessions)
+          .filter((session) => session.groupId === group.id)
+          .map((session) => ({ id: session.id, name: sessionLabel(session, state.homedir), front: session.id === state.activeSessionId })),
+      }));
+      const text = JSON.stringify(list);
+      if (text === saidGroups) return;
+      saidGroups = text;
+      window.api.system.groups(list);
+    };
+    useStore.subscribe(sayGroups);
+    sayGroups(get());
 
     window.api.history.setRecordDefault(settings.recordConversations);
     get().refreshAllAuth();
@@ -4043,6 +4071,16 @@ export const useStore = create<State>((set, get) => ({
 
   setHistoryOpen(open) {
     set({ historyOpen: open });
+  },
+
+  setGroupsOpen(open) {
+    set({ groupsOpen: open });
+  },
+
+  goToSession(sessionId) {
+    if (!get().sessions[sessionId]) return;
+    get().restoreMinimized(sessionId);
+    get().focusSession(sessionId);
   },
 
   /**

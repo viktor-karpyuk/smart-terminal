@@ -1472,6 +1472,26 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .segmented.is-compact button { flex: none; padding: 2px 6px; font-size: var(--fs-sm); border-radius: var(--r-sm); }
 .menu-field { padding: 4px 8px; }
 
+/* Every group and its sessions, from the Groups menu: a search over a list that scrolls. */
+.modal.groups-palette { width: min(520px, 92vw); max-height: 70vh; align-self: flex-start; margin-top: 12vh; }
+.groups-find {
+  width: 100%; padding: 11px 14px; font: inherit; font-size: var(--fs-lg); color: var(--text);
+  background: transparent; border: 0; border-bottom: 1px solid var(--border);
+}
+.groups-find:focus { outline: none; }
+.groups-list { overflow-y: auto; padding: 4px; min-height: 0; }
+.groups-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%;
+  padding: 5px 8px; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text);
+  font: inherit; font-size: var(--fs-md); text-align: left; cursor: pointer;
+}
+.groups-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.groups-row kbd { flex: 0 0 auto; color: var(--text-faint); font: inherit; font-size: var(--fs-sm); }
+.groups-row.is-session { padding-left: 34px; color: var(--text-dim); }
+.groups-row.is-here { color: var(--accent); }
+.groups-row.is-cursor { background: var(--bg-hover); color: var(--text); }
+.groups-empty { padding: 14px; color: var(--text-faint); font-size: var(--fs-sm); text-align: center; }
+
 /* The groups of the session menu: a heading that folds them, a search, and a list that scrolls inside its own height. */
 .menu-fold {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1489,7 +1509,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .menu-search:focus { outline: none; border-color: var(--accent); }
 .menu-groups { max-height: 174px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .menu-groups::-webkit-scrollbar { width: 6px; }
-.menu-groups::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+.menu-groups::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
 .menu-empty { padding: 6px 8px; font-size: var(--fs-sm); color: var(--text-faint); }
 @media (prefers-reduced-motion: reduce) { .menu-fold-mark { transition: none; } }
 

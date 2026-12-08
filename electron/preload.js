@@ -358,6 +358,8 @@ contextBridge.exposeInMainWorld('api', {
     openExternal: (url) => ipcRenderer.send('system:open-external', url),
     /** How many files this window holds edited and unsaved, said whenever it changes: a quit asks about them before it ends anything. */
     unsaved: (count) => ipcRenderer.send('system:unsaved', count),
+    /** This window's groups and the sessions in each, for the Groups menu. */
+    groups: (list) => ipcRenderer.send('system:groups', list),
     /** Save some text to a file the person picks. The dialog is the consent. */
     saveText: (name, text) => ipcRenderer.invoke('system:save-text', { name, text }),
     // An image on the clipboard, written down so its path can be pasted.
