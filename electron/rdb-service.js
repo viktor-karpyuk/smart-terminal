@@ -52,6 +52,8 @@ const ALERT_TITLES = {
 /** A tab with a transaction open is waited for longer: closing it rolls the work back. */
 const IDLE_IN_TRANSACTION_MS = 60 * 60_000;
 const SWEEP_MS = 60_000;
+/** How long a connection may stay busy before it is taken for one that will never answer. */
+const BUSY_MAX_MS = 6 * 60 * 60_000;
 const QUERY_ROWS_DEFAULT = 1000;
 const QUERY_ROWS_MAX = 20_000;
 const SCRIPT_MAX = 2_000_000;
@@ -75,6 +77,60 @@ function shellWord(value, what) {
   if (text.includes("'") || /[\u0000-\u001f]/.test(text)) throw new Error(`${what} contains a character this cannot pass to a shell safely`);
   return `'${text}'`;
 }
+/**
+ * Statements that only a terminal client can carry out, refused before they
+ * are sent. COPY … FROM STDIN waits for rows nobody will send, and COPY … TO
+ * STDOUT answers in a form the driver does not read — it threw out of the
+ * driver and took the whole app down with it. MySQL's LOAD DATA LOCAL asks
+ * this computer for one of its files.
+ */
+function clientOnly(statements, engine) {
+  for (const statement of statements) {
+    const upper = statement.bare.toUpperCase();
+    if (engine === 'postgres' && /^COPY\b/.test(upper) && /\b(STDIN|STDOUT)\b/.test(upper)) {
+      throw new Error('COPY to or from STDIN and STDOUT is done by a client like psql. Here, use Export and Import from the table\'s menu — or COPY to a file on the server.');
+    }
+    if (/^\\/.test(statement.text)) throw new Error(`${statement.text.split(/\s/)[0]} is a command of the psql client, not SQL. Open psql from the connection's menu for it.`);
+    if (engine === 'mysql' && /^LOAD\s+(DATA|XML)\b[\s\S]*\bLOCAL\b/.test(upper)) {
+      throw new Error('LOAD DATA LOCAL reads a file from this computer, which this app does not hand to a server. Use Import from the table\'s menu.');
+    }
+  }
+}
+
+/** Whether bytes read from the start of a file are UTF-8 — allowing for a character cut in two at the end of what was read. */
+function validUtf8(buffer) {
+  for (let trim = 0; trim < 4 && trim <= buffer.length; trim += 1) {
+    try {
+      new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, buffer.length - trim));
+      return true;
+    } catch { /* try without the last bytes, which may be half a character */ }
+  }
+  return false;
+}
+
+/** The database a DROP DATABASE names, unquoted, or null. */
+function droppedDatabase(text, engine) {
+  // In MySQL a schema is a database; in PostgreSQL it is a part of one, and dropping it lets go of nothing.
+  const found = (engine === 'mysql' ? /^\s*DROP\s+(?:DATABASE|SCHEMA)\s+/i : /^\s*DROP\s+DATABASE\s+/i).exec(String(text ?? '')) && /^\s*DROP\s+(?:DATABASE|SCHEMA)\s+(?:IF\s+EXISTS\s+)?("(?:[^"]|"")+"|`(?:[^`]|``)+`|[^\s;(]+)/i.exec(String(text ?? ''));
+  if (!found) return null;
+  const name = found[1];
+  if (name.startsWith('"')) return name.slice(1, -1).replace(/""/g, '"');
+  if (name.startsWith('`')) return name.slice(1, -1).replace(/``/g, '`');
+  return name;
+}
+
+/** Whether two paths are the same file, by what the system says they are and not by how they are spelled. */
+function sameFile(a, b) {
+  const resolve = (file) => {
+    const full = path.resolve(String(file ?? ''));
+    try { return fs.realpathSync(full); } catch { /* not there yet: its folder may still be a link */ }
+    try { return path.join(fs.realpathSync(path.dirname(full)), path.basename(full)); } catch { return full; }
+  };
+  const one = resolve(a);
+  const two = resolve(b);
+  return process.platform === 'darwin' || process.platform === 'win32' ? one.toLowerCase() === two.toLowerCase() : one === two;
+}
+
 /** A dump of a big database takes as long as it takes; this is only so a hung one ends. */
 const DUMP_TIMEOUT = 6 * 60 * 60_000;
 
@@ -284,11 +340,20 @@ class RdbService {
     return entry;
   }
 
-  /** One thing at a time on a connection: a page read inside a transaction must not have a stranger's statement in the middle of it. */
+  /**
+   * One thing at a time on a connection: a page read inside a transaction must
+   * not have a stranger's statement in the middle of it.
+   *
+   * While work is queued or running the connection is busy, and a busy one is
+   * never swept as idle: a twenty-minute report or an import of a big file is
+   * not a tab somebody forgot.
+   */
   #locked(entry, work) {
+    if (!entry.busy) entry.busySince = Date.now();
+    entry.busy = (entry.busy ?? 0) + 1;
     const run = entry.tail.then(() => work(entry.session));
     entry.tail = run.then(() => {}, () => {});
-    return run.finally(() => { entry.used = Date.now(); });
+    return run.finally(() => { entry.busy -= 1; entry.used = Date.now(); });
   }
 
   async #browse(id, database, work) {
@@ -361,7 +426,7 @@ class RdbService {
   async #makeRoom() {
     if (this.sessions.size < MAX_SESSIONS) return;
     const idle = [...this.sessions.values()]
-      .filter((entry) => entry.session && entry.session.txn === 'idle')
+      .filter((entry) => entry.session && entry.session.txn === 'idle' && !entry.busy)
       .sort((a, b) => a.used - b.used)[0];
     if (!idle) throw new Error(`There are already ${MAX_SESSIONS} connections open. Close a query tab.`);
     this.sessions.delete(idle.key);
@@ -371,7 +436,8 @@ class RdbService {
   #sweep() {
     const now = Date.now();
     for (const entry of this.sessions.values()) {
-      if (!entry.session) continue;
+      // Busy is waited for, but not for ever: a statement whose network went away under it (a laptop that slept) never ends by itself.
+      if (!entry.session || (entry.busy && !entry.session.closed && now - (entry.busySince ?? now) < BUSY_MAX_MS)) continue;
       const limit = entry.session.txn === 'idle' ? IDLE_MS : IDLE_IN_TRANSACTION_MS;
       if (entry.session.closed || now - entry.used > limit) {
         this.sessions.delete(entry.key);
@@ -402,6 +468,13 @@ class RdbService {
       await held.run.stop();
     }
     this.tunnels.close(String(id));
+  }
+
+  /** Every connection of this app to one database of a server, but the one asking. */
+  async #closeDatabase(id, database, except) {
+    const mine = [...this.sessions.values()].filter((entry) => entry !== except && entry.id === String(id) && entry.key.split('\u0000')[1].toLowerCase() === String(database).toLowerCase());
+    for (const entry of mine) this.sessions.delete(entry.key);
+    await Promise.allSettled(mine.map((entry) => entry.session?.close()));
   }
 
   #isOpen(id) {
@@ -458,7 +531,8 @@ class RdbService {
         const given = args.connection ?? {};
         const clean = RdbStore.clean(given);
         let password = typeof given.password === 'string' ? given.password : '';
-        if (!password && given.id && given.clearPassword !== true) password = store.secret(given.id)?.password ?? '';
+        const stored = given.id || given.copyPasswordFrom;
+        if (!password && stored && given.clearPassword !== true) password = store.secret(stored)?.password ?? '';
         const started = Date.now();
         // A tunnel of its own, gone when the test is: what is being tested may not be what is saved.
         const trial = `test:${crypto.randomUUID()}`;
@@ -557,6 +631,7 @@ class RdbService {
           orderBy: args.orderBy,
           limit: args.limit,
           offset: args.offset,
+          rowid: args.rowid === true,
         });
         const size = sql.pageSize(args.limit);
         const started = Date.now();
@@ -570,7 +645,9 @@ class RdbService {
       count: async (args) => {
         const connection = this.#connection(args.id);
         const text = sql.countRows({ engine: connection.engine, schema: this.#schema(connection, args), table: String(args.name ?? ''), where: args.where });
-        return this.#browse(args.id, args.database, (session) => this.#reading(session, async () => {
+        // On a connection of its own: counting a big table is slow, and the tree and the next page should not wait behind it.
+        const entry = await this.#entry(args.id, args.database, 'count');
+        return this.#locked(entry, (session) => this.#reading(session, async () => {
           const result = await session.run(text, [], { maxRows: 1 });
           return { ok: true, count: Number(result.rows[0]?.[0] ?? 0) };
         }));
@@ -711,6 +788,8 @@ class RdbService {
       /** Stop what another session is doing, or end the session itself. */
       kill: async (args) => {
         const connection = this.#connection(args.id);
+        // Ending somebody's session is not a read.
+        if (connection.readOnly) throw new Error('This connection is read-only');
         return this.#browse(args.id, args.database, async (session) => ({
           ok: true,
           done: await drivers.catalog(connection.engine).kill(session, args.pid, args.hard === true),
@@ -762,7 +841,9 @@ class RdbService {
       /** The server's counters, for a dashboard to subtract one reading from the next. */
       metrics: async (args) => {
         const connection = this.#connection(args.id);
-        const sample = await this.#browse(args.id, args.database, (session) => drivers.catalog(connection.engine).metrics(session));
+        // Its own connection, so a dashboard keeps its rhythm while the tree waits on something slow.
+        const entry = await this.#entry(args.id, args.database, 'metrics');
+        const sample = await this.#locked(entry, (session) => drivers.catalog(connection.engine).metrics(session));
         return sample ? { ok: true, supported: true, sample } : { ok: true, supported: false };
       },
 
@@ -925,6 +1006,7 @@ class RdbService {
     if (!statements.length) throw new Error('There is nothing to run');
     if (statements.length > STATEMENTS_MAX) throw new Error(`That is ${statements.length} statements; this runs up to ${STATEMENTS_MAX} at a time`);
     const kinds = statements.map((statement) => sql.classify(statement.bare));
+    clientOnly(statements, connection.engine);
     if (connection.readOnly) {
       const refused = kinds.find((one) => one.kind !== 'read');
       if (refused) throw new Error(`This connection is read-only, so ${refused.verb || 'that'} was not sent`);
@@ -933,6 +1015,11 @@ class RdbService {
     const maxRows = Number.isFinite(asked) && asked > 0 ? Math.min(asked, QUERY_ROWS_MAX) : QUERY_ROWS_DEFAULT;
     const entry = await this.#entry(args.id, args.database, `q:${String(args.tab ?? 'default')}`);
     const started = Date.now();
+    // A database this app itself holds open cannot be dropped: PostgreSQL says "being accessed by other users". Let go of it first.
+    for (const statement of statements) {
+      const dropped = droppedDatabase(statement.text, connection.engine);
+      if (dropped) await this.#closeDatabase(connection.id, dropped, entry);
+    }
 
     return this.#locked(entry, async (session) => {
       const results = [];
@@ -1045,7 +1132,9 @@ class RdbService {
     const buffer = Buffer.alloc(Math.min(size, IMPORT_PEEK));
     const fd = fs.openSync(file, 'r');
     try { fs.readSync(fd, buffer, 0, buffer.length, 0); } finally { fs.closeSync(fd); }
-    const head = buffer.toString('utf8');
+    // A file Excel wrote on Windows is Latin-1 more often than not: one that is not valid UTF-8 is read as Latin-1, unless the person said.
+    const encoding = args.encoding === 'latin1' || args.encoding === 'utf8' ? args.encoding : validUtf8(buffer) ? 'utf8' : 'latin1';
+    const head = buffer.toString(encoding);
     const delimiter = ['comma', 'semicolon', 'tab', 'pipe'].includes(args.delimiter)
       ? { comma: ',', semicolon: ';', tab: '\t', pipe: '|' }[args.delimiter]
       : sql.sniffDelimiter(head);
@@ -1054,7 +1143,7 @@ class RdbService {
     // The whole file was read: its last line is a row too. Otherwise it may be half of one.
     if (size <= IMPORT_PEEK) rows.push(...reader.end());
     const token = crypto.randomUUID();
-    this.imports.set(token, { file, delimiter, id: connection.id, database: String(args.database ?? ''), schema, name });
+    this.imports.set(token, { file, delimiter, encoding, id: connection.id, database: String(args.database ?? ''), schema, name });
     while (this.imports.size > 8) this.imports.delete(this.imports.keys().next().value);
     return {
       ok: true,
@@ -1062,6 +1151,7 @@ class RdbService {
       file: path.basename(file),
       size,
       delimiter: { ',': 'comma', ';': 'semicolon', '\t': 'tab', '|': 'pipe' }[delimiter],
+      encoding,
       sample: rows.slice(0, 6).map((row) => row.map((field) => sql.csvValue(field, false)).map((value) => (value === null ? '' : String(value).slice(0, 200)))),
       columns: table.columns.map((column) => ({ name: column.name, type: column.type, nullable: column.nullable, filled: column.default !== null && column.default !== undefined || Boolean(column.extra) })),
     };
@@ -1113,7 +1203,7 @@ class RdbService {
       };
       await session.all(catalog.begin(false));
       try {
-        for await (const chunk of fs.createReadStream(job.file, { encoding: 'utf8', highWaterMark: 1 << 20 })) await take(reader.feed(chunk));
+        for await (const chunk of fs.createReadStream(job.file, { encoding: job.encoding || 'utf8', highWaterMark: 1 << 20 })) await take(reader.feed(chunk));
         await take(reader.end());
         await flush();
         await session.all('COMMIT');
@@ -1230,6 +1320,8 @@ class RdbService {
     if (!target) return { ok: false, error: 'Nothing was backed up', cancelled: true };
     const started = Date.now();
     if (connection.engine === 'sqlite') {
+      // The file that exists is removed first, because VACUUM INTO refuses one — so it must never be the database itself.
+      if (sameFile(target, config.file)) throw new Error('That is the database file itself. Choose another name for the backup.');
       try { fs.rmSync(target, { force: true }); } catch { /* VACUUM INTO refuses a file that exists */ }
       await this.#browse(args.id, args.database, (session) => session.run(`VACUUM INTO ${sql.literal(target)}`));
     } else if (connection.engine === 'postgres') {
@@ -1242,7 +1334,11 @@ class RdbService {
       const flags = ['-h', config.host || 'localhost', '-P', String(config.port || 3306), `--result-file=${target}`, '--single-transaction', '--routines'];
       if (config.user) flags.push('-u', config.user);
       if (args.schemaOnly === true) flags.push('--no-data');
-      flags.push(String(args.database || config.database || ''));
+      const database = String(args.database || config.database || '');
+      if (!database) throw new Error('Choose the database to back up');
+      // A name that starts with a dash would be read as an option.
+      if (database.startsWith('-') || table.startsWith('-')) throw new Error('mysqldump cannot be given a name that starts with a dash');
+      flags.push(database);
       if (table) flags.push(table);
       await this.runTool(tool, flags, { env: this.#toolEnv(config) });
     }
@@ -1290,7 +1386,9 @@ class RdbService {
     } else {
       const flags = ['-h', config.host || 'localhost', '-P', String(config.port || 3306)];
       if (config.user) flags.push('-u', config.user);
-      flags.push(String(args.database || config.database || ''));
+      // With no database named, a dump that says USE for itself is put back where it says.
+      const database = String(args.database || config.database || '');
+      if (database) flags.push(`--database=${database}`);
       notes = await this.runTool(plainTool, flags, { env: this.#toolEnv(config), input: fs.createReadStream(source) });
     }
     return { ok: true, file: path.basename(source), ms: Date.now() - started, notes: notes.slice(-600) };

@@ -51,17 +51,22 @@ function placeholder(engine, n) {
  * `WHERE`, and a semicolon inside a function body does not end the statement.
  *
  * Understood: '…' with '' doubled, "…", `…`, -- line comments (and MySQL's #),
- * block comments, MySQL's backslash escapes, and PostgreSQL's $tag$ … $tag$. Not understood: MySQL's DELIMITER,
- * which is the client's own command and not SQL.
+ * block comments, MySQL's backslash escapes, PostgreSQL's E'…' and $tag$ … $tag$,
+ * and MySQL's DELIMITER — the client's own command, which a script of routines
+ * leans on, and which is read here rather than sent.
  */
 function scan(sql, engine) {
   const source = String(sql ?? '');
   const mysql = engine === 'mysql';
+  // Dollar quoting is PostgreSQL's; in MySQL and SQLite a `$` is part of a name.
+  const dollars = !mysql && engine !== 'sqlite';
   const out = [];
   let text = '';
   let bare = '';
   let start = 0;
   let i = 0;
+  // MySQL's client lets a script choose what ends a statement, so a routine's body can hold semicolons.
+  let delimiter = ';';
   const push = (end) => {
     const trimmed = text.trim();
     const plain = bare.replace(/\s+/g, ' ').trim();
@@ -73,6 +78,17 @@ function scan(sql, engine) {
   while (i < source.length) {
     const ch = source[i];
     const two = source.slice(i, i + 2);
+    if (mysql && !bare.trim() && /^DELIMITER[ \t]/i.test(source.slice(i, i + 10))) {
+      let end = source.indexOf('\n', i);
+      if (end === -1) end = source.length;
+      const chosen = source.slice(i + 10, end).trim().split(/\s+/)[0];
+      if (chosen) delimiter = chosen;
+      text = '';
+      bare = '';
+      i = end;
+      start = i;
+      continue;
+    }
     // `#` starts a comment in MySQL and is an operator everywhere else.
     if (two === '--' || (ch === '#' && mysql)) {
       let end = source.indexOf('\n', i);
@@ -90,25 +106,31 @@ function scan(sql, engine) {
       i = end;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      let end = i + 1;
+    // PostgreSQL's E'…' reads a backslash as an escape, as MySQL reads it everywhere.
+    const escaped = dollars && (ch === 'E' || ch === 'e') && source[i + 1] === "'" && !/[A-Za-z0-9_$]/.test(source[i - 1] ?? '');
+    if (ch === "'" || ch === '"' || ch === '`' || escaped) {
+      const quote = escaped ? "'" : ch;
+      const from = escaped ? i + 1 : i;
+      const backslashes = (mysql && quote !== '`') || escaped;
+      let end = from + 1;
       while (end < source.length) {
         // A backslash escapes in MySQL; in standard SQL it is a backslash.
-        if (mysql && source[end] === '\\' && ch !== '`' && end + 1 < source.length) { end += 2; continue; }
-        if (source[end] === ch) {
-          if (source[end + 1] === ch) { end += 2; continue; }
+        if (backslashes && source[end] === '\\' && end + 1 < source.length) { end += 2; continue; }
+        if (source[end] === quote) {
+          if (source[end + 1] === quote) { end += 2; continue; }
           break;
         }
         end += 1;
       }
       end = Math.min(source.length, end + 1);
       text += source.slice(i, end);
-      bare += ch === "'" ? "''" : 'q';
+      bare += quote === "'" ? "''" : 'q';
       i = end;
       continue;
     }
-    if (ch === '$') {
-      const tag = /^\$[A-Za-z_]*\$/.exec(source.slice(i, i + 64));
+    // A tag may hold digits after its first character, and a `$` inside a name (`a$b$`) starts nothing.
+    if (ch === '$' && dollars && !/[A-Za-z0-9_$]/.test(source[i - 1] ?? '')) {
+      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(source.slice(i, i + 64));
       if (tag) {
         let end = source.indexOf(tag[0], i + tag[0].length);
         end = end === -1 ? source.length : end + tag[0].length;
@@ -118,7 +140,12 @@ function scan(sql, engine) {
         continue;
       }
     }
-    if (ch === ';') {
+    if (delimiter !== ';' && source.startsWith(delimiter, i)) {
+      i += delimiter.length;
+      push(i);
+      continue;
+    }
+    if (ch === ';' && delimiter === ';') {
       i += 1;
       // Inside the body of a trigger or a routine a semicolon ends a line of it, not the statement.
       if (inBody(bare)) {
@@ -156,6 +183,16 @@ const SERVER_WIDE = /^(SET\s+(GLOBAL|PERSIST|PERSIST_ONLY)\b|SET\s+@@(GLOBAL|PER
 
 const READS = new Set(['SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'VALUES', 'TABLE']);
 const WRITES = /\b(INSERT|UPDATE|DELETE|MERGE|REPLACE)\b/;
+/** SQLite's pragmas that only say something. One with an `=`, or one not named here, may change the file. */
+const READ_PRAGMAS = new Set([
+  'TABLE_INFO', 'TABLE_XINFO', 'TABLE_LIST', 'INDEX_LIST', 'INDEX_INFO', 'INDEX_XINFO', 'FOREIGN_KEY_LIST', 'FOREIGN_KEY_CHECK',
+  'INTEGRITY_CHECK', 'QUICK_CHECK', 'DATABASE_LIST', 'COLLATION_LIST', 'COMPILE_OPTIONS', 'FUNCTION_LIST', 'MODULE_LIST', 'PRAGMA_LIST',
+  'ENCODING', 'PAGE_COUNT', 'PAGE_SIZE', 'FREELIST_COUNT', 'USER_VERSION', 'APPLICATION_ID', 'SCHEMA_VERSION', 'DATA_VERSION',
+  'FOREIGN_KEYS', 'JOURNAL_MODE', 'AUTO_VACUUM', 'CACHE_SIZE', 'SYNCHRONOUS', 'BUSY_TIMEOUT',
+]);
+
+/** The pragmas whose argument is a table, an index or a schema to describe, never a value to set. */
+const DESCRIBING_PRAGMAS = new Set(['TABLE_INFO', 'TABLE_XINFO', 'TABLE_LIST', 'INDEX_LIST', 'INDEX_INFO', 'INDEX_XINFO', 'FOREIGN_KEY_LIST', 'FOREIGN_KEY_CHECK', 'INTEGRITY_CHECK', 'QUICK_CHECK']);
 
 /**
  * What one statement is, from its bare form.
@@ -174,12 +211,20 @@ function classify(bare) {
     const inner = classify(rest);
     return { verb: `EXPLAIN ANALYZE ${inner.verb}`.trim(), kind: inner.kind };
   }
+  // MySQL's INTO OUTFILE and INTO DUMPFILE write a file on the server's disk, whatever the transaction says.
+  if ((verb === 'SELECT' || verb === 'WITH' || verb === 'TABLE') && /\bINTO\s+(OUTFILE|DUMPFILE)\b/.test(upper)) return { verb, kind: 'write' };
   if (verb === 'WITH') return { verb, kind: WRITES.test(upper) ? 'write' : 'read' };
   if (verb === 'SELECT') {
     // SELECT … INTO makes a table in PostgreSQL; SELECT … FOR UPDATE takes locks.
-    return { verb, kind: /\bINTO\s+(?!@|OUTFILE|DUMPFILE)/.test(upper) && !/\bINSERT\b/.test(upper) ? 'write' : 'read' };
+    return { verb, kind: /\bINTO\s+(?!@)/.test(upper) && !/\bINSERT\b/.test(upper) ? 'write' : 'read' };
   }
   if (READS.has(verb)) return { verb, kind: 'read' };
+  if (verb === 'PRAGMA') {
+    const name = /^PRAGMA\s+(?:[A-Z_][A-Z0-9_]*\s*\.\s*)?([A-Z_][A-Z0-9_]*)/.exec(upper)?.[1] ?? '';
+    // `PRAGMA user_version(7)` sets as surely as `= 7`: an argument is only a read for the pragmas whose argument names what to describe.
+    const argument = /\(/.test(upper);
+    return { verb, kind: READ_PRAGMAS.has(name) && !upper.includes('=') && (!argument || DESCRIBING_PRAGMAS.has(name)) ? 'read' : 'other' };
+  }
   if (['INSERT', 'UPDATE', 'DELETE', 'MERGE', 'REPLACE', 'COPY', 'LOAD', 'CALL', 'DO'].includes(verb)) return { verb, kind: 'write' };
   if (['CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'COMMENT', 'GRANT', 'REVOKE', 'REINDEX', 'VACUUM', 'ANALYZE', 'CLUSTER', 'REFRESH', 'OPTIMIZE'].includes(verb)) {
     return { verb, kind: 'ddl' };
@@ -189,6 +234,49 @@ function classify(bare) {
   if (SERVER_WIDE.test(upper)) return { verb: verb === 'SET' ? 'SET GLOBAL' : 'RESET PERSIST', kind: 'ddl' };
   if (['SET', 'RESET', 'USE'].includes(verb)) return { verb, kind: 'session' };
   return { verb, kind: 'other' };
+}
+
+/**
+ * A DELETE or an UPDATE with no WHERE of its own, anywhere in a statement.
+ *
+ * Its own: at the depth of parentheses it was written at, before that depth
+ * closes or a body's statement ends. A WHERE inside a subquery of its SET is
+ * not one — `UPDATE t SET a = (SELECT b FROM c WHERE …)` changes every row.
+ * And only the statements: ON DELETE CASCADE, ON CONFLICT DO UPDATE, FOR
+ * UPDATE and GRANT DELETE name the verb without doing it.
+ */
+function unguarded(upper) {
+  // A GRANT or a REVOKE names DELETE and UPDATE as privileges, in lists the checks below would misread.
+  if (/^(GRANT|REVOKE)\b/.test(upper)) return '';
+  const tokens = upper.match(/[();]|[A-Z_][A-Z0-9_$]*/g) ?? [];
+  const depths = [];
+  let depth = 0;
+  for (const token of tokens) {
+    if (token === '(') { depths.push(depth); depth += 1; } else if (token === ')') { depth = Math.max(0, depth - 1); depths.push(depth); } else depths.push(depth);
+  }
+  const after = (index, word, limit) => {
+    for (let j = index + 1; j < tokens.length && j <= index + limit; j += 1) {
+      if (depths[j] < depths[index] || tokens[j] === ';') return false;
+      if (depths[j] === depths[index] && tokens[j] === word) return true;
+      if (depths[j] === depths[index] && tokens[j] === 'WHERE') return false;
+    }
+    return false;
+  };
+  const guarded = (index) => {
+    for (let j = index + 1; j < tokens.length; j += 1) {
+      if (tokens[j] === ')' && depths[j] < depths[index]) return false;
+      if (depths[j] === depths[index] && tokens[j] === ';') return false;
+      if (depths[j] === depths[index] && tokens[j] === 'WHERE') return true;
+    }
+    return false;
+  };
+  for (let index = 0; index < tokens.length; index += 1) {
+    const word = tokens[index];
+    const before = tokens[index - 1] ?? '';
+    if (word === 'DELETE' && !['ON', 'AFTER', 'BEFORE', 'OF', 'OR', 'INSTEAD', 'GRANT', 'REVOKE'].includes(before) && after(index, 'FROM', 12) && !guarded(index)) return 'DELETE with no WHERE';
+    if (word === 'UPDATE' && !['DO', 'KEY', 'FOR', 'ON', 'AFTER', 'BEFORE', 'OF', 'OR', 'INSTEAD', 'GRANT', 'REVOKE'].includes(before) && after(index, 'SET', 40) && !guarded(index)) return 'UPDATE with no WHERE';
+  }
+  return '';
 }
 
 /**
@@ -211,8 +299,10 @@ function risks(sql, engine) {
     if (words[0] === 'DROP') found.push(words.slice(0, 2).join(' ').slice(0, 40));
     else if (words[0] === 'TRUNCATE') found.push('TRUNCATE');
     else if (/^ALTER\b.*\bDROP\b(?!\s+(NOT\s+NULL|DEFAULT|IDENTITY|EXPRESSION)\b)/.test(upper)) found.push(`${words.slice(0, 2).join(' ')} … DROP`.slice(0, 40));
-    else if (/\bDELETE\s+FROM\b/.test(upper) && !/\bWHERE\b/.test(upper)) found.push('DELETE with no WHERE');
-    else if ((words[0] === 'UPDATE' || /^WITH\b.*\bUPDATE\b/.test(upper)) && /\bSET\b/.test(upper) && !/\bWHERE\b/.test(upper)) found.push('UPDATE with no WHERE');
+    else {
+      const loose = unguarded(upper);
+      if (loose) found.push(loose);
+    }
   }
   return found;
 }
@@ -240,14 +330,11 @@ function pageSize(value) {
  * anything after a semicolon is refused rather than sent, so a filter cannot
  * carry a second statement on an engine that would run one.
  */
-function selectPage({ engine, schema, table, where, orderBy, limit, offset }) {
-  let sql = `SELECT * FROM ${qualified(engine, schema, table)}`;
+function selectPage({ engine, schema, table, where, orderBy, limit, offset, rowid }) {
+  // SQLite's rowid is read alongside the columns when it is what tells the rows apart.
+  let sql = `SELECT ${engine === 'sqlite' && rowid ? 'rowid AS "rowid", ' : ''}* FROM ${qualified(engine, schema, table)}`;
   const filter = String(where ?? '').trim().replace(/;\s*$/, '');
-  if (filter) {
-    const parts = scan(filter, engine);
-    if (parts.length !== 1) throw new Error('A filter is one condition, not several statements');
-    sql += ` WHERE ${filter}`;
-  }
+  if (filter) sql += ` WHERE ${wrapFilter(filter, engine)}`;
   const order = (Array.isArray(orderBy) ? orderBy : [])
     .filter((one) => one && one.column)
     .map((one) => `${quoteIdent(engine, one.column)}${one.desc ? ' DESC' : ''}`);
@@ -263,11 +350,23 @@ function selectPage({ engine, schema, table, where, orderBy, limit, offset }) {
 function countRows({ engine, schema, table, where }) {
   let sql = `SELECT COUNT(*) FROM ${qualified(engine, schema, table)}`;
   const filter = String(where ?? '').trim().replace(/;\s*$/, '');
-  if (filter) {
-    if (scan(filter, engine).length !== 1) throw new Error('A filter is one condition, not several statements');
-    sql += ` WHERE ${filter}`;
-  }
+  if (filter) sql += ` WHERE ${wrapFilter(filter, engine)}`;
   return sql;
+}
+
+/**
+ * A typed condition, fit to have more SQL after it.
+ *
+ * In parentheses, so `a OR b` stays one condition; and on lines of its own, so
+ * a `--` comment at its end ends the condition rather than the ORDER BY and
+ * the LIMIT that follow — which would have read the whole table.
+ */
+function wrapFilter(filter, engine) {
+  const parts = scan(filter, engine);
+  if (parts.length !== 1) throw new Error('A filter is one condition, not several statements');
+  // A comment left open would swallow what follows just the same.
+  if (/\/\*(?![\s\S]*\*\/)/.test(filter.replace(/'(?:[^']|'')*'/g, "''"))) throw new Error('The filter has a comment that is never closed');
+  return `(\n${filter}\n)`;
 }
 
 /**
@@ -354,7 +453,9 @@ function toJson(columns, rows) {
 function toInserts(engine, schema, table, columns, rows) {
   const target = qualified(engine, schema, table || 'table_name');
   const names = columns.map((column) => quoteIdent(engine, column.name)).join(', ');
-  return `${rows.map((row) => `INSERT INTO ${target} (${names}) VALUES (${row.map(literal).join(', ')});`).join('\n')}\n`;
+  // Each engine's own way of writing a string: MySQL would read a backslash in one as an escape.
+  const value = (one) => (one === null || one === undefined ? 'NULL' : literalFor(engine, String(one).replace(/\u0000/g, '')));
+  return `${rows.map((row) => `INSERT INTO ${target} (${names}) VALUES (${row.map(value).join(', ')});`).join('\n')}\n`;
 }
 
 /** Text written into a statement for one engine. MySQL reads a backslash as an escape; the others read it as a backslash. */
@@ -569,9 +670,14 @@ function insertBatch({ engine, schema, table, columns, rows }) {
  * Returns null for anything else, so the form can say it did not understand.
  */
 function parseUrl(text) {
-  const raw = String(text ?? '').trim().replace(/^jdbc:/i, '');
-  const lite = /^sqlite:(?:\/\/)?(.+)$/i.exec(raw);
-  if (lite) return { engine: 'sqlite', file: lite[1] };
+  // `jdbc:` in front, and SQLAlchemy's `+driver` after the scheme, say nothing about where the database is.
+  const raw = String(text ?? '').trim().replace(/^jdbc:/i, '').replace(/^([a-z]+)\+[a-z0-9_]+:/i, '$1:');
+  const lite = /^sqlite3?:(?:\/\/)?(.+)$/i.exec(raw);
+  if (lite) {
+    // SQLAlchemy writes an absolute path with four slashes; a path has one at its start.
+    const file = lite[1].replace(/\?.*$/, '').replace(/^\/{2,}/, '/');
+    try { return { engine: 'sqlite', file: decodeURIComponent(file) }; } catch { return { engine: 'sqlite', file }; }
+  }
   let url;
   try {
     url = new URL(raw);
@@ -588,7 +694,8 @@ function parseUrl(text) {
   const ssl = /verify/.test(mode) ? 'verify' : /^(require|required|prefer|preferred|true|1)$/.test(mode) ? 'on' : 'off';
   return {
     engine,
-    host: url.hostname,
+    // An IPv6 address comes in brackets, which belong to the URL and not to the address.
+    host: url.hostname.replace(/^\[(.*)\]$/, '$1'),
     port: url.port ? Number(url.port) : engine === 'postgres' ? 5432 : 3306,
     user: decode(url.username || url.searchParams.get('user') || ''),
     password: decode(url.password || url.searchParams.get('password') || ''),

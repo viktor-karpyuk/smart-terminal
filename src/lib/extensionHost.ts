@@ -686,9 +686,11 @@ function jenkinsConsent(name: string, args: Record<string, unknown>): string | n
 export function sqlStatements(sql: string, engine?: string): string[] {
   const source = String(sql ?? '');
   const mysql = engine === 'mysql';
+  const dollars = !mysql && engine !== 'sqlite';
   const out: string[] = [];
   let bare = '';
   let i = 0;
+  let delimiter = ';';
   const push = () => {
     const plain = bare.replace(/\s+/g, ' ').trim();
     if (plain) out.push(plain);
@@ -697,6 +699,15 @@ export function sqlStatements(sql: string, engine?: string): string[] {
   while (i < source.length) {
     const ch = source[i];
     const two = source.slice(i, i + 2);
+    if (mysql && !bare.trim() && /^DELIMITER[ \t]/i.test(source.slice(i, i + 10))) {
+      let end = source.indexOf('\n', i);
+      if (end === -1) end = source.length;
+      const chosen = source.slice(i + 10, end).trim().split(/\s+/)[0];
+      if (chosen) delimiter = chosen;
+      bare = '';
+      i = end;
+      continue;
+    }
     if (two === '--' || (ch === '#' && mysql)) {
       const end = source.indexOf('\n', i);
       bare += ' ';
@@ -709,22 +720,26 @@ export function sqlStatements(sql: string, engine?: string): string[] {
       i = end === -1 ? source.length : end + 2;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      let end = i + 1;
+    const escaped = dollars && (ch === 'E' || ch === 'e') && source[i + 1] === "'" && !/[A-Za-z0-9_$]/.test(source[i - 1] ?? '');
+    if (ch === "'" || ch === '"' || ch === '`' || escaped) {
+      const quote = escaped ? "'" : ch;
+      const from = escaped ? i + 1 : i;
+      const backslashes = (mysql && quote !== '`') || escaped;
+      let end = from + 1;
       while (end < source.length) {
-        if (mysql && source[end] === '\\' && ch !== '`' && end + 1 < source.length) { end += 2; continue; }
-        if (source[end] === ch) {
-          if (source[end + 1] === ch) { end += 2; continue; }
+        if (backslashes && source[end] === '\\' && end + 1 < source.length) { end += 2; continue; }
+        if (source[end] === quote) {
+          if (source[end + 1] === quote) { end += 2; continue; }
           break;
         }
         end += 1;
       }
-      bare += ch === "'" ? "''" : 'q';
+      bare += quote === "'" ? "''" : 'q';
       i = Math.min(source.length, end + 1);
       continue;
     }
-    if (ch === '$') {
-      const tag = /^\$[A-Za-z_]*\$/.exec(source.slice(i, i + 64));
+    if (ch === '$' && dollars && !/[A-Za-z0-9_$]/.test(source[i - 1] ?? '')) {
+      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(source.slice(i, i + 64));
       if (tag) {
         const end = source.indexOf(tag[0], i + tag[0].length);
         bare += "''";
@@ -732,7 +747,12 @@ export function sqlStatements(sql: string, engine?: string): string[] {
         continue;
       }
     }
-    if (ch === ';') {
+    if (delimiter !== ';' && source.startsWith(delimiter, i)) {
+      i += delimiter.length;
+      push();
+      continue;
+    }
+    if (ch === ';' && delimiter === ';') {
       i += 1;
       // Inside the body of a trigger or a routine a semicolon ends a line of it, not the statement.
       if (sqlInBody(bare)) {
@@ -757,6 +777,14 @@ function sqlInBody(bare: string): boolean {
   return opens > closes;
 }
 
+/** SQLite's pragmas that only say something; the same list as electron/rdb-sql.js. */
+const SQL_READ_PRAGMAS = new Set([
+  'TABLE_INFO', 'TABLE_XINFO', 'TABLE_LIST', 'INDEX_LIST', 'INDEX_INFO', 'INDEX_XINFO', 'FOREIGN_KEY_LIST', 'FOREIGN_KEY_CHECK',
+  'INTEGRITY_CHECK', 'QUICK_CHECK', 'DATABASE_LIST', 'COLLATION_LIST', 'COMPILE_OPTIONS', 'FUNCTION_LIST', 'MODULE_LIST', 'PRAGMA_LIST',
+  'ENCODING', 'PAGE_COUNT', 'PAGE_SIZE', 'FREELIST_COUNT', 'USER_VERSION', 'APPLICATION_ID', 'SCHEMA_VERSION', 'DATA_VERSION',
+  'FOREIGN_KEYS', 'JOURNAL_MODE', 'AUTO_VACUUM', 'CACHE_SIZE', 'SYNCHRONOUS', 'BUSY_TIMEOUT',
+]);
+const SQL_DESCRIBING_PRAGMAS = new Set(['TABLE_INFO', 'TABLE_XINFO', 'TABLE_LIST', 'INDEX_LIST', 'INDEX_INFO', 'INDEX_XINFO', 'FOREIGN_KEY_LIST', 'FOREIGN_KEY_CHECK', 'INTEGRITY_CHECK', 'QUICK_CHECK']);
 const SQL_EXPLAIN_ANALYZE = /^EXPLAIN\s*(\([^)]*\bANALYZE\b[^)]*\)|ANALYZE\b)/;
 const SQL_EXPLAIN_HEAD = /^EXPLAIN\s*((\([^)]*\)|ANALYZE\b|VERBOSE\b)\s*)*/;
 
@@ -778,10 +806,46 @@ export function sqlRisks(sql: string, engine?: string): string[] {
     if (words[0] === 'DROP') found.push(words.slice(0, 2).join(' ').slice(0, 40));
     else if (words[0] === 'TRUNCATE') found.push('TRUNCATE');
     else if (/^ALTER\b.*\bDROP\b(?!\s+(NOT\s+NULL|DEFAULT|IDENTITY|EXPRESSION)\b)/.test(upper)) found.push(`${words.slice(0, 2).join(' ')} … DROP`.slice(0, 40));
-    else if (/\bDELETE\s+FROM\b/.test(upper) && !/\bWHERE\b/.test(upper)) found.push('DELETE with no WHERE');
-    else if ((words[0] === 'UPDATE' || /^WITH\b.*\bUPDATE\b/.test(upper)) && /\bSET\b/.test(upper) && !/\bWHERE\b/.test(upper)) found.push('UPDATE with no WHERE');
+    else {
+      const loose = sqlUnguarded(upper);
+      if (loose) found.push(loose);
+    }
   }
   return found;
+}
+
+/** A DELETE or UPDATE with no WHERE at its own depth — a WHERE in a subquery of its SET is not one. The same reading as electron/rdb-sql.js. */
+function sqlUnguarded(upper: string): string {
+  if (/^(GRANT|REVOKE)\b/.test(upper)) return '';
+  const tokens = upper.match(/[();]|[A-Z_][A-Z0-9_$]*/g) ?? [];
+  const depths: number[] = [];
+  let depth = 0;
+  for (const token of tokens) {
+    if (token === '(') { depths.push(depth); depth += 1; } else if (token === ')') { depth = Math.max(0, depth - 1); depths.push(depth); } else depths.push(depth);
+  }
+  const after = (index: number, word: string, limit: number) => {
+    for (let j = index + 1; j < tokens.length && j <= index + limit; j += 1) {
+      if (depths[j] < depths[index] || tokens[j] === ';') return false;
+      if (depths[j] === depths[index] && tokens[j] === word) return true;
+      if (depths[j] === depths[index] && tokens[j] === 'WHERE') return false;
+    }
+    return false;
+  };
+  const guarded = (index: number) => {
+    for (let j = index + 1; j < tokens.length; j += 1) {
+      if (tokens[j] === ')' && depths[j] < depths[index]) return false;
+      if (depths[j] === depths[index] && tokens[j] === ';') return false;
+      if (depths[j] === depths[index] && tokens[j] === 'WHERE') return true;
+    }
+    return false;
+  };
+  for (let index = 0; index < tokens.length; index += 1) {
+    const word = tokens[index];
+    const before = tokens[index - 1] ?? '';
+    if (word === 'DELETE' && !['ON', 'AFTER', 'BEFORE', 'OF', 'OR', 'INSTEAD', 'GRANT', 'REVOKE'].includes(before) && after(index, 'FROM', 12) && !guarded(index)) return 'DELETE with no WHERE';
+    if (word === 'UPDATE' && !['DO', 'KEY', 'FOR', 'ON', 'AFTER', 'BEFORE', 'OF', 'OR', 'INSTEAD', 'GRANT', 'REVOKE'].includes(before) && after(index, 'SET', 40) && !guarded(index)) return 'UPDATE with no WHERE';
+  }
+  return '';
 }
 
 /** The first words of every statement in a script that is not plainly a read — what a production connection is asked about. */
@@ -799,9 +863,16 @@ export function sqlWrites(sql: string, engine?: string): string[] {
       if (!found.includes('SET GLOBAL')) found.push('SET GLOBAL');
       continue;
     }
+    // INTO OUTFILE writes a file on the server; anything else a SELECT does with INTO makes a table.
+    const outfile = /\bINTO\s+(OUTFILE|DUMPFILE)\b/.test(upper);
+    if (outfile && ['SELECT', 'WITH', 'TABLE'].includes(verb)) { if (!found.includes(verb)) found.push(verb); continue; }
     if (['SHOW', 'DESCRIBE', 'DESC', 'VALUES', 'TABLE', 'BEGIN', 'START', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'RELEASE', 'END', 'ABORT', 'SET', 'RESET', 'USE'].includes(verb)) continue;
-    if (verb === 'SELECT' && !/\bINTO\s+(?!@|OUTFILE|DUMPFILE)/.test(upper)) continue;
-    if (verb === 'WITH' && !/\b(INSERT|UPDATE|DELETE|MERGE|REPLACE)\b/.test(upper)) continue;
+    if (verb === 'SELECT' && !outfile && !/\bINTO\s+(?!@)/.test(upper)) continue;
+    if (verb === 'WITH' && !outfile && !/\b(INSERT|UPDATE|DELETE|MERGE|REPLACE)\b/.test(upper)) continue;
+    if (verb === 'PRAGMA') {
+      const pragma = /^PRAGMA\s+(?:[A-Z_][A-Z0-9_]*\s*\.\s*)?([A-Z_][A-Z0-9_]*)/.exec(upper)?.[1] ?? '';
+      if (!upper.includes('=') && SQL_READ_PRAGMAS.has(pragma) && (!upper.includes('(') || SQL_DESCRIBING_PRAGMAS.has(pragma))) continue;
+    }
     if (verb && !found.includes(verb)) found.push(verb);
   }
   return found;
@@ -870,6 +941,9 @@ function dbConsent(name: string, args: Record<string, unknown>): string | null {
   }
   if (name === 'db.restore') {
     return `Restore a backup into ${connection}${database}?\n\nYou choose the file next. What it defines is created, and what is already there under the same names is replaced or collides with it.${marked}`;
+  }
+  if (name === 'db.deleteQuery') {
+    return `Delete the saved query ${shown(args.name ?? '', 80) || 'that was picked'}?\n\nIts SQL is kept nowhere else.`;
   }
   if (name === 'db.deleteConnection') {
     return `Forget ${connection}?\n\nIts password is removed from this app, with the history kept for it. The database itself is not touched.`;

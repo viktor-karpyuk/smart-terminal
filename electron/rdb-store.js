@@ -213,6 +213,11 @@ class RdbStore {
     const existing = id ? this.db.prepare('SELECT * FROM rdb_connection WHERE id = ?').get(id) : null;
     if (id && !existing) throw new Error('That connection is not known any more');
     let password = existing?.password ?? '';
+    // A copy of a connection keeps the password of the one it was copied from, without the form ever having held it.
+    if (!existing && input?.copyPasswordFrom) {
+      const source = this.db.prepare('SELECT password FROM rdb_connection WHERE id = ?').get(String(input.copyPasswordFrom));
+      if (source) password = source.password;
+    }
     if (typeof input?.password === 'string' && input.password !== '') password = this.secrets.encrypt(input.password);
     else if (input?.clearPassword === true) password = '';
     if (clean.engine === 'sqlite') password = '';
