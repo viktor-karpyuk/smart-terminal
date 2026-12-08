@@ -1261,6 +1261,14 @@ declare global {
         /** The dock's number (the taskbar's elsewhere): how much is waiting on you. */
         setBadge(count: number): Promise<void>;
       };
+      /** A ceiling on what the sessions take of the machine. See electron/resource-governor.js. */
+      resources: {
+        limits(limits: { cores: number; memoryGb: number }): Promise<{ cores: number; memoryBytes: number; machine: { cores: number; memoryBytes: number } }>;
+        machine(): Promise<{ cores: number; memoryBytes: number }>;
+        /** Which of this window's terminals to hold in the background; none lets them all go. */
+        hold(ptyIds: string[]): void;
+        onUsage(handler: (usage: import('./lib/housekeeping').ResourceUsage) => void): () => void;
+      };
       /** What is on disk and can be given back. See electron/housekeeping.js. */
       housekeeping: {
         inventory(): Promise<HousekeepingInventory>;

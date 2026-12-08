@@ -369,6 +369,13 @@ contextBridge.exposeInMainWorld('api', {
   },
 
   /** What is on disk and can be given back: sessions, build caches, the Code Reviewer's clones, old installers. */
+  /** A ceiling on what the sessions take of the machine. See electron/resource-governor.js. */
+  resources: {
+    limits: (limits) => ipcRenderer.invoke('resources:limits', limits),
+    machine: () => ipcRenderer.invoke('resources:machine'),
+    hold: (ptyIds) => ipcRenderer.send('resources:hold', ptyIds),
+    onUsage: (handler) => on('resources:usage', handler),
+  },
   housekeeping: {
     inventory: () => ipcRenderer.invoke('housekeeping:inventory'),
     measure: (paths, force = false) => ipcRenderer.invoke('housekeeping:measure', { paths, force }),

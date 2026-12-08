@@ -527,6 +527,9 @@ export interface Settings {
   pauseOnMinimize: boolean;
   /** Keep at most this many Claude sessions running; the rest, minimized ones first, are paused. 0 is no cap. */
   maxRunningClaude: number;
+  /** The most cores the sessions may take between them, and the most memory in GB. 0 is no limit. */
+  limitCores: number;
+  limitMemoryGb: number;
   /**
    * The clusters, when the Kubernetes extension is on.
    *

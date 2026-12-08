@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { pickToPause } from '../lib/housekeeping';
+import { governResources, pickToPause, type ResourceUsage } from '../lib/housekeeping';
 import { FOLLOW_APP, resolveTerminalTheme, setExtensionPalettes, type TerminalPalette } from '../terminals/themes';
 import { featureOn, setTerminalFeatures } from '../terminals/features';
 import { revealLine } from '../lib/editorReveal';
@@ -129,6 +129,8 @@ const DEFAULT_SETTINGS: Settings = {
   sidebarShowMonitor: true,
   pauseOnMinimize: false,
   maxRunningClaude: 0,
+  limitCores: 0,
+  limitMemoryGb: 0,
   sidebarShowClusters: true,
   sidebarShowReviewer: true,
   sidebarShowJenkins: true,
@@ -574,6 +576,8 @@ interface State {
   /** Named sets of sessions that belong to the same piece of work, shared by every window. */
   groups: SessionGroup[];
   historyOpen: boolean;
+  /** What the sessions take of the machine, as last measured; null until a limit is set. */
+  resourceUsage: ResourceUsage | null;
   /** The list of every group and what is in it, from the Groups menu. */
   groupsOpen: boolean;
   setGroupsOpen(open: boolean): void;
@@ -985,6 +989,7 @@ export const useStore = create<State>((set, get) => ({
   sessionSizes: {},
   groups: [],
   historyOpen: false,
+  resourceUsage: null,
   groupsOpen: false,
   housekeepingStatus: 'fine',
   remote: { enabled: false, running: false, error: null, viewers: [] },
@@ -1467,6 +1472,42 @@ export const useStore = create<State>((set, get) => ({
       if (count === saidUnsaved) return;
       saidUnsaved = count;
       window.api.system.unsaved(count);
+    });
+
+    /*
+     * The limits on what the sessions take of the machine. The main process
+     * measures; this window decides about its own sessions, because only it
+     * knows which of them are on screen.
+     */
+    let holdingCpu = false;
+    let saidStuck = 0;
+    void window.api.resources.limits({ cores: settings.limitCores ?? 0, memoryGb: settings.limitMemoryGb ?? 0 });
+    window.api.resources.onUsage((usage) => {
+      const state = get();
+      set({ resourceUsage: usage });
+      const away = new Set([...state.minimized.map((m) => m.sessionId), ...state.minimizedSections.flatMap((m) => m.tabs)]);
+      const front = new Set(allLeaves(state.layout).map((leaf) => leaf.active).filter(Boolean) as string[]);
+      const decided = governResources(
+        usage,
+        Object.values(state.sessions).map((s) => ({
+          id: s.id,
+          ptyId: s.ptyId,
+          kind: s.kind,
+          running: s.status === 'running',
+          visible: front.has(s.id) && !away.has(s.id),
+          busy: s.busy,
+        })),
+        holdingCpu,
+      );
+      holdingCpu = decided.holding;
+      window.api.resources.hold(decided.hold);
+      for (const id of decided.pause) void get().pauseSession(id, 'cap');
+      // Said once in a while, where it will be read: nothing more can be given back without touching what is on screen.
+      if (decided.stuck && Date.now() - saidStuck > 10 * 60_000 && state.activeSessionId) {
+        saidStuck = Date.now();
+        const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+        announce(state.activeSessionId, `\r\n\x1b[38;5;244m── the sessions hold ${gb(usage.used.memoryBytes)} GB, over your limit of ${gb(usage.limits.memoryBytes)} GB; what is left is on screen or mid-turn, so nothing more was paused ──\x1b[0m\r\n`);
+      }
     });
 
     /*
@@ -3153,6 +3194,10 @@ export const useStore = create<State>((set, get) => ({
     }
     if (after.recordConversations !== before.recordConversations) {
       window.api.history.setRecordDefault(after.recordConversations);
+    }
+    if (after.limitCores !== before.limitCores || after.limitMemoryGb !== before.limitMemoryGb) {
+      void window.api.resources.limits({ cores: after.limitCores, memoryGb: after.limitMemoryGb });
+      if (!after.limitCores && !after.limitMemoryGb) set({ resourceUsage: null });
     }
 
     if (after.terminalFeaturesOff !== before.terminalFeaturesOff) syncTerminalExtension(after, get().extensions);

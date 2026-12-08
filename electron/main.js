@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const os = require('node:os');
+const { ResourceGovernor } = require('./resource-governor');
 const path = require('node:path');
 const { app, BrowserWindow, ipcMain, dialog, protocol, session, shell, net, Notification, safeStorage, clipboard, ClipboardItem, powerMonitor } = require('electron');
 const { DatabaseSync } = require('node:sqlite');
@@ -1191,6 +1192,9 @@ function offerWorktreeCleanup(options) {
 }
 
 /** Menu commands act on the window in front. */
+/** Holds the sessions to the cores and the memory the settings give them. */
+let resourceGovernor = null;
+
 /** Each window's groups and their sessions, as its page last said them: what the Groups menu lists. */
 const groupsByWindow = new Map();
 let menuTimer = null;
@@ -1362,6 +1366,7 @@ function createWindow(windowId = randomUUID(), bounds = null) {
   win.on('closed', () => {
     windows.delete(windowId);
     groupsByWindow.delete(windowId);
+    resourceGovernor?.forgetWindow(windowId);
     /*
      * This window is closed; the next one under this id has not agreed to
      * anything. Cmd+Shift+T deliberately rebuilds a window under the same id, so
@@ -3346,6 +3351,14 @@ function registerIpc() {
   ipcMain.on('system:open-external', (_e, url) => {
     if (/^https?:\/\//.test(url)) shell.openExternal(url);
   });
+  ipcMain.handle('resources:machine', () => resourceGovernor?.machine ?? { cores: os.cpus().length, memoryBytes: os.totalmem() });
+  // One set of limits for the app: the window that changed them last is the one that is believed.
+  ipcMain.handle('resources:limits', (_event, limits) => resourceGovernor?.setLimits(limits ?? {}) ?? null);
+  ipcMain.on('resources:hold', (event, ptyIds) => {
+    const windowId = windowIdOf(event);
+    if (windowId) resourceGovernor?.hold(windowId, ptyIds);
+  });
+
   ipcMain.on('system:groups', (event, list) => {
     const windowId = windowIdOf(event);
     if (!windowId) return;
@@ -3499,6 +3512,10 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   workspace = new JsonStore('workspace.json', { layout: null, sessions: [], settings: {} });
   migrateWorkspaceIntoDb();
   retireLegacyWorkspace();
+  resourceGovernor = new ResourceGovernor({
+    ptys: () => (ptys?.list() ?? []).map((one) => ({ id: one.id, pid: one.proc?.pid ?? one.pid })),
+    emit: (payload) => send('resources:usage', payload),
+  });
   ptys = new PtyManager((channel, payload) => {
     // Every chunk a session prints resets its quiet clock, which is how autopilot
     // tells a session that is still thinking from one that has stopped.
@@ -4444,6 +4461,8 @@ app.on('will-quit', () => {
   pfService?.stop();
   // A `claude -p` nobody can see would go on spending on the person's account.
   reviewService?.stop();
+  // Nothing is left in the background class by an app that is gone.
+  resourceGovernor?.stop();
   jenkinsService?.stop();
   // Open connections are closed rather than left for each server to time out.
   rdbService?.stop();

@@ -187,6 +187,72 @@ function Segmented<T extends string | number>({
   );
 }
 
+/**
+ * How much of the machine the sessions may take: so many cores, so much
+ * memory, the way a container runtime's resources are set. The sliders run to
+ * what this machine has, and say what the sessions hold right now.
+ */
+function ResourceLimits() {
+  const settings = useStore((s) => s.settings);
+  const updateSettings = useStore((s) => s.updateSettings);
+  const usage = useStore((s) => s.resourceUsage);
+  const [machine, setMachine] = useState<{ cores: number; memoryBytes: number } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void window.api.resources.machine().then((found) => alive && setMachine(found));
+    return () => { alive = false; };
+  }, []);
+  if (!machine) return null;
+  const totalGb = Math.max(1, Math.round(machine.memoryBytes / 1024 ** 3));
+  const cores = settings.limitCores ?? 0;
+  const memory = settings.limitMemoryGb ?? 0;
+  const now = usage
+    ? `Now: ${usage.used.cores.toFixed(1)} cores, ${(usage.used.memoryBytes / 1024 ** 3).toFixed(1)} GB.`
+    : '';
+  return (
+    <Group title="Resources">
+      <Row
+        label="CPU limit"
+        hint={
+          cores
+            ? `The sessions share ${cores} of ${machine.cores} cores. Past that, the ones not on screen are moved to the system's background priority until the load is back under. ${usage?.over.cores ? 'Over the limit now. ' : ''}${now}`
+            : `No limit: the sessions may use all ${machine.cores} cores.`
+        }
+      >
+        <Slider
+          value={cores}
+          min={0}
+          max={machine.cores}
+          step={1}
+          format={(v) => (v ? `${v} core${v === 1 ? '' : 's'}` : 'no limit')}
+          onChange={(limitCores) => updateSettings({ limitCores })}
+        />
+      </Row>
+      <Row
+        label="Memory limit"
+        hint={
+          memory
+            ? `The sessions share ${memory} of ${totalGb} GB. Past that, Claude sessions not on screen are paused, the heaviest first; each comes back on the same conversation. ${usage?.over.memory ? 'Over the limit now. ' : ''}${cores ? '' : now}`
+            : `No limit: the sessions may use all ${totalGb} GB.`
+        }
+      >
+        <Slider
+          value={memory}
+          min={0}
+          max={totalGb}
+          step={1}
+          format={(v) => (v ? `${v} GB` : 'no limit')}
+          onChange={(limitMemoryGb) => updateSettings({ limitMemoryGb })}
+        />
+      </Row>
+      <p className="settings-note">
+        A session on screen is never slowed or paused. These are not a container's hard limits — the sessions are ordinary
+        processes of yours — so a single program on screen can still go past them.
+      </p>
+    </Group>
+  );
+}
+
 function Slider({
   value,
   min,
@@ -653,6 +719,7 @@ function TerminalSection() {
 
       <TerminalExtensionGroup />
 
+      <ResourceLimits />
       <Group title="Memory">
         <Toggle
           label="Pause Claude sessions when minimized"
