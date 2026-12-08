@@ -43,13 +43,14 @@ const FONT_CANDIDATES = [
 /** What follows the chosen font, so a missing glyph still lands somewhere sane. */
 const FALLBACK = '"SF Mono", Menlo, ui-monospace, monospace';
 
-type Section = 'look' | 'terminal' | 'files' | 'sessions' | 'conversations';
+type Section = 'look' | 'terminal' | 'files' | 'sessions' | 'resources' | 'conversations';
 
 const SECTIONS: Array<[Section, string, string]> = [
   ['look', 'Look', 'Theme, accent, text size'],
   ['terminal', 'Terminal', 'Font, cursor, colours'],
   ['files', 'Files', 'Icons and previews'],
   ['sessions', 'Sessions', 'Naming, messages, monitor'],
+  ['resources', 'Resources', 'CPU and memory limits'],
   ['conversations', 'Conversations', 'What is kept'],
 ];
 
@@ -98,6 +99,7 @@ export function AppearancePanel() {
             {section === 'terminal' && <TerminalSection />}
             {section === 'files' && <FilesSection />}
             {section === 'sessions' && <SessionsSection />}
+            {section === 'resources' && <ResourcesSection />}
             {section === 'conversations' && <ConversationsSection />}
           </div>
         </div>
@@ -184,6 +186,51 @@ function Segmented<T extends string | number>({
         </button>
       ))}
     </div>
+  );
+}
+
+/** What the sessions may take of the machine, and what is given back when they are not being looked at. */
+function ResourcesSection() {
+  const settings = useStore((s) => s.settings);
+  const updateSettings = useStore((s) => s.updateSettings);
+  return (
+    <>
+      <ResourceLimits />
+      <Group title="Memory">
+        <Toggle
+          label="Pause Claude sessions when minimized"
+          hint="A minimized tab gives its process back and comes back on the same conversation when restored. One mid-turn finishes first. A group can say otherwise from its own menu."
+          checked={settings.pauseOnMinimize}
+          onChange={(pauseOnMinimize) => updateSettings({ pauseOnMinimize })}
+        />
+        <Row
+          label="Running Claude sessions, at most"
+          hint={settings.maxRunningClaude ? `Past ${settings.maxRunningClaude}, minimized ones are paused, the longest quiet first. A visible one is never paused.` : 'No cap. Set one and the health job says when it is crossed.'}
+        >
+          <Slider
+            value={settings.maxRunningClaude}
+            min={0}
+            max={40}
+            step={1}
+            format={(v) => (v ? `${v}` : 'no cap')}
+            onChange={(maxRunningClaude) => updateSettings({ maxRunningClaude })}
+          />
+        </Row>
+        <Row
+          label="Scrollback"
+          hint={`For new sessions. About ${(settings.scrollback * 0.0026).toFixed(0)} MB in each one that fills it; a Claude session's transcript is kept in full regardless.`}
+        >
+          <Slider
+            value={settings.scrollback}
+            min={1000}
+            max={50000}
+            step={1000}
+            format={(v) => `${(v / 1000).toFixed(0)}k lines`}
+            onChange={(scrollback) => updateSettings({ scrollback })}
+          />
+        </Row>
+      </Group>
+    </>
   );
 }
 
@@ -718,42 +765,6 @@ function TerminalSection() {
       </Group>
 
       <TerminalExtensionGroup />
-
-      <ResourceLimits />
-      <Group title="Memory">
-        <Toggle
-          label="Pause Claude sessions when minimized"
-          hint="A minimized tab gives its process back and comes back on the same conversation when restored. One mid-turn finishes first. A group can say otherwise from its own menu."
-          checked={settings.pauseOnMinimize}
-          onChange={(pauseOnMinimize) => updateSettings({ pauseOnMinimize })}
-        />
-        <Row
-          label="Running Claude sessions, at most"
-          hint={settings.maxRunningClaude ? `Past ${settings.maxRunningClaude}, minimized ones are paused, the longest quiet first. A visible one is never paused.` : 'No cap. Set one and the health job says when it is crossed.'}
-        >
-          <Slider
-            value={settings.maxRunningClaude}
-            min={0}
-            max={40}
-            step={1}
-            format={(v) => (v ? `${v}` : 'no cap')}
-            onChange={(maxRunningClaude) => updateSettings({ maxRunningClaude })}
-          />
-        </Row>
-        <Row
-          label="Scrollback"
-          hint={`For new sessions. About ${(settings.scrollback * 0.0026).toFixed(0)} MB in each one that fills it; a Claude session's transcript is kept in full regardless.`}
-        >
-          <Slider
-            value={settings.scrollback}
-            min={1000}
-            max={50000}
-            step={1000}
-            format={(v) => `${(v / 1000).toFixed(0)}k lines`}
-            onChange={(scrollback) => updateSettings({ scrollback })}
-          />
-        </Row>
-      </Group>
     </>
   );
 }
