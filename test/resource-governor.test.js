@@ -119,3 +119,10 @@ test('over the CPU line, what is not on screen is held, and stays held until the
   const never = governResources(usage({ used: { cores: 1.8, memoryBytes: 1 * GB } }), sessions, false);
   assert.deepEqual(never.hold, [], 'under the line and not holding: nothing is held');
 });
+
+test('the default is three tenths of the machine, in whole cores and GB, and never nothing', () => {
+  const { defaultLimits } = require('../.test-build/lib/housekeeping.js');
+  assert.deepEqual(defaultLimits({ cores: 16, memoryBytes: 64 * GB }), { limitCores: 5, limitMemoryGb: 19 });
+  assert.deepEqual(defaultLimits({ cores: 8, memoryBytes: 16 * GB }), { limitCores: 2, limitMemoryGb: 5 });
+  assert.deepEqual(defaultLimits({ cores: 2, memoryBytes: 2 * GB }), { limitCores: 1, limitMemoryGb: 1 });
+});

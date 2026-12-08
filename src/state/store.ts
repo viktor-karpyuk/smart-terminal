@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { governResources, pickToPause, type ResourceUsage } from '../lib/housekeeping';
+import { defaultLimits, governResources, pickToPause, type ResourceUsage } from '../lib/housekeeping';
 import { FOLLOW_APP, resolveTerminalTheme, setExtensionPalettes, type TerminalPalette } from '../terminals/themes';
 import { featureOn, setTerminalFeatures } from '../terminals/features';
 import { revealLine } from '../lib/editorReveal';
@@ -129,8 +129,8 @@ const DEFAULT_SETTINGS: Settings = {
   sidebarShowMonitor: true,
   pauseOnMinimize: false,
   maxRunningClaude: 0,
-  limitCores: 0,
-  limitMemoryGb: 0,
+  limitCores: -1,
+  limitMemoryGb: -1,
   sidebarShowClusters: true,
   sidebarShowReviewer: true,
   sidebarShowJenkins: true,
@@ -1481,7 +1481,19 @@ export const useStore = create<State>((set, get) => ({
      */
     let holdingCpu = false;
     let saidStuck = 0;
-    void window.api.resources.limits({ cores: settings.limitCores ?? 0, memoryGb: settings.limitMemoryGb ?? 0 });
+    if ((settings.limitCores ?? -1) < 0 || (settings.limitMemoryGb ?? -1) < 0) {
+      // Never chosen: the default share of this machine, from here on a setting like any other.
+      void window.api.resources.machine().then((machine) => {
+        const share = defaultLimits(machine);
+        const now = get().settings;
+        get().updateSettings({
+          limitCores: (now.limitCores ?? -1) < 0 ? share.limitCores : now.limitCores,
+          limitMemoryGb: (now.limitMemoryGb ?? -1) < 0 ? share.limitMemoryGb : now.limitMemoryGb,
+        });
+      });
+    } else {
+      void window.api.resources.limits({ cores: settings.limitCores, memoryGb: settings.limitMemoryGb });
+    }
     window.api.resources.onUsage((usage) => {
       const state = get();
       set({ resourceUsage: usage });
@@ -3196,8 +3208,8 @@ export const useStore = create<State>((set, get) => ({
       window.api.history.setRecordDefault(after.recordConversations);
     }
     if (after.limitCores !== before.limitCores || after.limitMemoryGb !== before.limitMemoryGb) {
-      void window.api.resources.limits({ cores: after.limitCores, memoryGb: after.limitMemoryGb });
-      if (!after.limitCores && !after.limitMemoryGb) set({ resourceUsage: null });
+      void window.api.resources.limits({ cores: Math.max(0, after.limitCores), memoryGb: Math.max(0, after.limitMemoryGb) });
+      if (after.limitCores <= 0 && after.limitMemoryGb <= 0) set({ resourceUsage: null });
     }
 
     if (after.terminalFeaturesOff !== before.terminalFeaturesOff) syncTerminalExtension(after, get().extensions);

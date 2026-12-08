@@ -14,6 +14,7 @@ import {
   type Corners,
   type InterfaceTheme,
 } from '../lib/looks';
+import { RESOURCE_DEFAULT_SHARE, defaultLimits } from '../lib/housekeeping';
 import type { Settings } from '../state/types';
 
 /**
@@ -335,8 +336,10 @@ function ResourceLimits() {
   }, []);
   if (!machine) return null;
   const totalGb = Math.max(1, Math.round(machine.memoryBytes / 1024 ** 3));
-  const cores = settings.limitCores ?? 0;
-  const memory = settings.limitMemoryGb ?? 0;
+  const cores = Math.max(0, settings.limitCores ?? 0);
+  const memory = Math.max(0, settings.limitMemoryGb ?? 0);
+  const share = defaultLimits(machine);
+  const isDefault = cores === share.limitCores && memory === share.limitMemoryGb;
   const step = totalGb > 16 ? Math.max(1, Math.round(totalGb / 8)) : 1;
   const memoryTicks = [...new Set([1, ...Array.from({ length: Math.floor(totalGb / step) }, (_, index) => (index + 1) * step), totalGb])];
   return (
@@ -376,6 +379,16 @@ function ResourceLimits() {
         onChange={(limitMemoryGb) => updateSettings({ limitMemoryGb })}
       />
       <p className="settings-note">
+        {isDefault ? (
+          <>This is the default: {Math.round(RESOURCE_DEFAULT_SHARE * 100)}% of this machine. </>
+        ) : (
+          <>
+            <button className="link-btn" onClick={() => updateSettings(share)}>
+              Back to the default
+            </button>{' '}
+            ({Math.round(RESOURCE_DEFAULT_SHARE * 100)}% of this machine: {share.limitCores} core{share.limitCores === 1 ? '' : 's'}, {share.limitMemoryGb} GB).{' '}
+          </>
+        )}
         A session on screen is never slowed or paused. These are not a container's hard limits — the sessions are ordinary
         processes of yours — so a single program on screen can still go past them.
       </p>

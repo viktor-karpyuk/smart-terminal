@@ -159,6 +159,17 @@ export function pickToPause(sessions: { id: string; minimized: boolean; busy: bo
     .map((s) => s.id);
 }
 
+/** The share of the machine the sessions get until somebody says otherwise. */
+export const RESOURCE_DEFAULT_SHARE = 0.3;
+
+/** That share of this machine, in whole cores and whole GB, and never less than one of either. */
+export function defaultLimits(machine: { cores: number; memoryBytes: number }): { limitCores: number; limitMemoryGb: number } {
+  return {
+    limitCores: Math.max(1, Math.round(machine.cores * RESOURCE_DEFAULT_SHARE)),
+    limitMemoryGb: Math.max(1, Math.round((machine.memoryBytes / 1024 ** 3) * RESOURCE_DEFAULT_SHARE)),
+  };
+}
+
 /** What the main process measured of the sessions, against the limits set. See electron/resource-governor.js. */
 export interface ResourceUsage {
   machine: { cores: number; memoryBytes: number };
