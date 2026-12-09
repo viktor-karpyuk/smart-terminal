@@ -1776,3 +1776,44 @@ test('a long repository list is paged, and a page past the end comes back inside
   assert.doesNotMatch(R.repoTable(repos), /Page \d of/, 'one page: no page buttons');
   assert.equal(R.repoTable(repos.slice(0, 5)).includes('repo-pager'), false, 'a short list has no pager at all');
 });
+
+test('the terminal button follows the pull request in front, and says what the app told it', async () => {
+  const T = fromPanel(['termKey', 'termHere', 'termButton', 'tellTermAt', 'noteTerm']);
+  const calls = [];
+  let answer = { ok: true, has: false, open: false };
+  T.host = { call: (name, args) => { calls.push([name, args]); return Promise.resolve(answer); } };
+  T.document = { querySelector: () => null };
+  T.state = { view: 'dashboard' };
+
+  // Off a pull request there is nothing to show, and the app is told so once.
+  T.tellTermAt();
+  T.tellTermAt();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['review.terminalAt', {}]]);
+
+  // On one: named by repository and number; the button offers to open a session.
+  Object.assign(T.state, { view: 'pr', repoId: 'r1', prId: 8 });
+  T.tellTermAt();
+  await new Promise((done) => setImmediate(done));
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), ['review.terminalAt', { repoId: 'r1', prId: 8 }]);
+  assert.match(T.termButton(), /data-act="terminal"/);
+  assert.match(T.termButton(), /Open a Claude session on this pull request/);
+  assert.doesNotMatch(T.termButton(), / on"/);
+
+  // The app says it is open, then hidden with the session still there.
+  T.noteTerm({ key: 'r1#8', has: true, open: true });
+  assert.match(T.termButton(), /term-btn on"/);
+  T.noteTerm({ key: 'r1#8', has: true, open: false });
+  assert.match(T.termButton(), /still running/);
+
+  // Another pull request does not inherit it, even before the app has answered.
+  T.state.prId = 9;
+  assert.match(T.termButton(), /Open a Claude session/);
+  answer = { ok: true, has: true, open: true };
+  T.tellTermAt();
+  await new Promise((done) => setImmediate(done));
+  assert.match(T.termButton(), /term-btn on"/);
+  // An answer that arrives after moving on is not taken for the pull request now in front.
+  T.noteTerm({ key: 'r1#8', has: true, open: true });
+  T.state.prId = 10;
+  assert.doesNotMatch(T.termButton(), / on"/);
+});

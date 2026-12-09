@@ -554,6 +554,8 @@
   .keys-row { display: grid; grid-template-columns: 70px 1fr; gap: 10px; align-items: center; padding: 3px 0; }
   .keys-row .kbd { justify-self: start; }
   .keys-hint { align-self: center; font-size: 0.917rem; }
+  .term-btn { align-self: center; margin-right: 10px; display: inline-flex; align-items: center; gap: 6px; }
+  .term-btn.on { border-color: var(--accent); color: var(--accent); }
   .form-actions { position: sticky; bottom: 0; z-index: 3; margin-top: 18px; padding: 10px 0 12px; background: var(--bg); border-top: 1px solid var(--border); }
   .field { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 10px; align-items: start; margin: 8px 0; }
   .field > label { padding-top: 5px; color: var(--text-dim); }
@@ -1753,6 +1755,7 @@
     document.documentElement.style.setProperty('--ui-font', uiFont() + 'px');
     drawTop();
     drawPrTabs();
+    tellTermAt();
     drawAddressAsk();
     var main = $('main');
     state.wide = isWide();
@@ -2905,6 +2908,37 @@
   }
 
   /** The pull request's own tabs, and the body under them that scrolls. */
+  /*
+   * This pull request's own terminal: a Claude session standing in the clone,
+   * shown by the app in a strip under this panel. The panel only asks for it
+   * and says which pull request it is on; the app tells back whether there is
+   * one and whether it is showing, and that is all the button knows.
+   */
+  function termKey() { return state.view === 'pr' && state.repoId && state.prId ? state.repoId + '#' + state.prId : null; }
+  function termHere() { return state.term && state.term.key === termKey() ? state.term : { has: false, open: false }; }
+  function termButton() {
+    var t = termHere();
+    return '<button class="btn small term-btn' + (t.open ? ' on' : '') + '" data-act="terminal" title="' + (t.open ? 'Hide this pull request’s terminal' : t.has ? 'Show this pull request’s terminal — its session is still running' : 'Open a Claude session on this pull request, here') + ' (t)">' +
+      (t.has ? '<span class="dot' + (t.open ? '' : ' busy') + '"></span>' : '') + 'Terminal</button>';
+  }
+  /** Said whenever the pull request in front changes, so the strip follows it — or goes, off a pull request. */
+  function tellTermAt() {
+    var key = termKey();
+    if (state.termTold === key) return;
+    state.termTold = key;
+    host.call('review.terminalAt', key ? { repoId: state.repoId, prId: state.prId } : {}).then(function (r) {
+      if (r && r.ok !== false && termKey() === key) noteTerm({ key: key, has: r.has, open: r.open });
+    }, function () {});
+  }
+  function noteTerm(next) {
+    var was = state.term || {};
+    state.term = { key: next.key || null, has: Boolean(next.has), open: Boolean(next.open) };
+    if (was.key === state.term.key && was.has === state.term.has && was.open === state.term.open) return;
+    // Only the button: redrawing the page under somebody typing in the strip would take their place in it.
+    var button = document.querySelector('.term-btn');
+    if (button && state.term.key === termKey()) button.outerHTML = termButton();
+  }
+
   function drawPrTabsAndBody(v, runs) {
     var counts = {
       review: (v.findings || []).filter(function (f) { return !f.publishedId && !f.dismissedAt && !f.closedAt; }).length,
@@ -2915,7 +2949,7 @@
     var html = '<div class="subtabs">' + [['review', 'Review'], ['code', 'Code'], ['commits', 'Commits'], ['conversation', 'Conversation'], ['history', 'History'], ['workshop', 'Workshop']].map(function (t, i) {
       return '<button class="tab' + (state.prTab === t[0] ? ' on' : '') + '" data-act="pr-tab" data-tab="' + t[0] + '" title="' + (i + 1) + '">' + t[1] + (counts[t[0]] ? '<span class="count">' + counts[t[0]] + '</span>' : '') + '</button>';
     }).join('') + '<span class="spacer"></span>' + (runs.length ? '<span class="chip accent" style="align-self:center"><span class="dot busy"></span>' + runs.length + ' running</span>' : '') +
-      '<button class="link faint keys-hint" data-act="keys-open" title="Keyboard shortcuts"><span class="kbd">?</span> keys</button></div>';
+      termButton() + '<button class="link faint keys-hint" data-act="keys-open" title="Keyboard shortcuts"><span class="kbd">?</span> keys</button></div>';
     // Only this scrolls: the header and the tabs above it stay where they are.
     html += '<div class="prbody' + (state.prTab === 'code' || state.prTab === 'commits' ? ' fills' : '') + '" id="prbody">';
     if (state.prTab === 'review') html += drawReviewTab(v);
@@ -6358,6 +6392,7 @@
       if (event.key === 'Escape') { event.preventDefault(); actions.back(); return; }
       var tab = ['review', 'code', 'commits', 'conversation', 'history', 'workshop'][Number(event.key) - 1];
       if (tab) { event.preventDefault(); actions['pr-tab']({ getAttribute: function () { return tab; } }); return; }
+      if (event.key === 't' && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); actions.terminal(); return; }
     }
     if (state.view === 'pr' && state.prTab === 'code') {
       // A focused button or link takes its own Enter; this is for Enter with nothing in particular focused.
@@ -6522,7 +6557,7 @@
   /** Every shortcut on one card, so they can be found without reading the source. `?` opens and closes it. */
   var KEYS = [
     ['Anywhere', [['?', 'This list'], ['/', 'Search the board']]],
-    ['A pull request', [['1 – 6', 'Review, Code, Commits, Conversation, History, Workshop'], ['Esc', 'Back']]],
+    ['A pull request', [['1 – 6', 'Review, Code, Commits, Conversation, History, Workshop'], ['t', 'This pull request’s terminal'], ['Esc', 'Back']]],
     ['Code', [['[  ]', 'Previous or next file'], ['n  p', 'Next or previous finding'], ['⏎', 'Viewed, and on to the next file not yet viewed'], ['v', 'Viewed on or off, moving on when it marks'], ['c', 'Show or hide comments']]]
   ];
   function toggleKeys(show) {
@@ -7792,6 +7827,7 @@
     'retry-start': function () { $('main').innerHTML = '<div class="loading">Loading…</div>'; start(); },
     // Through call(): the host answers a failure as {ok:false}, which a bare .catch never sees.
     shell: function (el) { call('shell', prArgs({ where: el.getAttribute('data-where') })).catch(fail); },
+    terminal: function () { call('terminal', prArgs({})).then(function (r) { noteTerm({ key: termKey(), has: r.has, open: r.open }); }, fail); },
     'ask-failure': function () {
       var err = state.workshopError;
       if (!err) return;
@@ -7999,6 +8035,11 @@
   host.on('showing', function (payload) {
     state.showing = !payload || payload.showing !== false;
     if (state.showing && !state.started) start();
+  });
+
+  /* The pull request's terminal was opened, hidden or ended from the app's side. */
+  host.on('terminal', function (payload) {
+    if (payload) noteTerm(payload);
   });
 
   /* Where the menu is: in the app's sidebar, or here across the top. */

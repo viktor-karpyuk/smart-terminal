@@ -394,6 +394,9 @@ test('the reviewer routes by name, and asks only before what cannot be undone', 
   assert.equal(H.route('review.merge'), 'review');
   assert.equal(H.route('review.shell'), 'app');
   assert.equal(H.route('review.ask'), 'app');
+  // The pull request's own terminal, inside the panel, and the panel saying which PR it shows.
+  assert.equal(H.route('review.terminal'), 'app');
+  assert.equal(H.route('review.terminalAt'), 'app');
   assert.equal(H.route('review.constructor'), null);
   assert.equal(H.route('review.__proto__'), null);
   assert.equal(H.route('review.exec'), null);
@@ -783,7 +786,7 @@ test('a cluster is added by the cloud’s own command, built from parts a shell 
 });
 
 test('a door to a session needs what its brief reads, not a terminal alone', () => {
-  for (const [name, extra] of [['kube.ask', 'kube.read'], ['kube.askPlan', 'kube.read'], ['review.ask', 'review'], ['review.shell', 'review'], ['spring.ask', 'spring'], ['spring.debugger', 'spring']]) {
+  for (const [name, extra] of [['kube.ask', 'kube.read'], ['kube.askPlan', 'kube.read'], ['review.ask', 'review'], ['review.shell', 'review'], ['review.terminal', 'review'], ['review.terminalAt', 'review'], ['spring.ask', 'spring'], ['spring.debugger', 'spring']]) {
     assert.equal(H.permitted({ permissions: ['terminal'] }, name), false, `${name} with a terminal alone`);
     assert.equal(H.permitted({ permissions: ['terminal', extra] }, name), true, `${name} with ${extra} too`);
   }

@@ -308,6 +308,21 @@ export interface ExtensionViewPanel {
    * the frame being rebuilt.
    */
   resume?: unknown;
+  /**
+   * Terminals of the panel's own, drawn inside it — the reviewer's, one per
+   * pull request. Real sessions that are not tabs: not in the layout, and not
+   * saved, for the same reason a folder's terminal is not.
+   */
+  term?: PanelTerminals;
+  /** How tall the strip they are shown in is, in pixels. This one is kept. */
+  termHeight?: number;
+}
+
+export interface PanelTerminals {
+  /** Which subject the panel is showing now — a pull request's key — or none. */
+  at: string | null;
+  /** The session each subject has, and whether its strip is open. */
+  byKey: Record<string, { sessionId: string; open: boolean; title: string }>;
 }
 
 /**
