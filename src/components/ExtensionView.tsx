@@ -6,6 +6,8 @@ import { leafOfTab, parentOf } from '../state/layout';
 import type { ExtensionPanelView } from '../global';
 import { JenkinsNav, ReviewerNav } from './Sidebar';
 import { startDrag } from '../lib/resize';
+import { TerminalSlot } from './TerminalSlot';
+import { focusTerminal } from '../terminals/registry';
 import {
   buildCommand,
   execCommand,
@@ -673,6 +675,14 @@ function Frame({
     async function reviewAction(verb: string, args: Record<string, unknown>) {
       const store = useStore.getState();
       const ids = { repoId: String(args.repoId ?? ''), prId: args.prId ? Number(args.prId) : undefined };
+      // Which pull request the panel is on — or none, which has no folder to look up and must still be heard.
+      if (verb === 'terminalAt') {
+        const at = ids.repoId && ids.prId ? `${ids.repoId}#${ids.prId}` : null;
+        store.panelSessionAt(panelId, at);
+        const panel = useStore.getState().panels[panelId];
+        const held = at && panel?.kind === 'extension' ? panel.term?.byKey[at] : undefined;
+        return { ok: true, has: Boolean(held), open: Boolean(held?.open) };
+      }
       const paths = await window.api.review.call('paths', ids);
       if (!paths.ok) return paths;
       if (verb === 'shell') {
@@ -682,6 +692,51 @@ function Frame({
         const sessionId = await store.openShellNear(panelId, title, `cd ${shellQuote(dir, 'The folder')}`, below(panelId));
         if (!sessionId) return { ok: false, error: 'the app could not open a terminal' };
         return { ok: true, sessionId };
+      }
+      /*
+       * The pull request's own terminal, inside the panel.
+       *
+       * A Claude session standing in the clone, one per pull request, drawn in
+       * a strip at the bottom of the reviewer rather than in a pane of its own:
+       * it is asked about the PR being read, so it stays with that PR — shown
+       * when the PR is in front, out of the way when another is.
+       */
+      const key = ids.prId ? `${ids.repoId}#${ids.prId}` : null;
+      const termOf = () => {
+        const panel = useStore.getState().panels[panelId];
+        const term = panel?.kind === 'extension' ? panel.term : undefined;
+        const held = key ? term?.byKey[key] : undefined;
+        return { has: Boolean(held), open: Boolean(held?.open) };
+      };
+      /** The PR's session, made and told where it stands the first time. */
+      const consult = async (): Promise<string | null> => {
+        if (!key) return null;
+        const made = await store.openPanelSession(panelId, key, {
+          cwd: String(paths.clone ?? ''),
+          title: `PR #${ids.prId}`,
+          profileId: signedInProfile(),
+        });
+        if (!made) return null;
+        if (made.fresh) {
+          const brief = await window.api.review.call('brief', { ...ids, about: 'consult' });
+          if (brief.ok) await window.api.analysis.handOver(made.sessionId, String(brief.text ?? ''));
+        }
+        return made.sessionId;
+      };
+      if (verb === 'terminal') {
+        if (!key) return { ok: false, error: 'a terminal here belongs to a pull request' };
+        store.panelSessionAt(panelId, key);
+        const now = termOf();
+        // Asked for by name, or the other way from how it is.
+        const want = typeof args.open === 'boolean' ? args.open : !now.open;
+        if (!want) {
+          store.showPanelSession(panelId, key, false);
+          return { ok: true, ...termOf() };
+        }
+        const sessionId = await consult();
+        if (!sessionId) return { ok: false, error: 'the app could not open a session' };
+        requestAnimationFrame(() => focusTerminal(sessionId));
+        return { ok: true, sessionId, ...termOf() };
       }
       // Something that failed in the workshop is worked on there; the reviewer, not the panel, writes what it says.
       const failure = args.failure && typeof args.failure === 'object' ? (args.failure as Record<string, unknown>) : null;
@@ -695,6 +750,17 @@ function Frame({
         note: about && typeof args.note === 'string' ? args.note.slice(0, 2000) : undefined,
       });
       if (!brief.ok) return brief;
+      if (key && !failure && !about) {
+        // A question about the PR or one of its findings goes to the PR's own session, where the earlier ones were asked.
+        const sessionId = await consult();
+        if (!sessionId) return { ok: false, error: 'the app could not open a session' };
+        store.panelSessionAt(panelId, key);
+        requestAnimationFrame(() => focusTerminal(sessionId));
+        // The PR alone was already said when the session was made; a finding is new to it.
+        if (!args.findingId) return { ok: true, sessionId, delivered: true };
+        const handed = await window.api.analysis.handOver(sessionId, String(brief.text ?? ''));
+        return { ok: true, sessionId, delivered: handed.delivered ?? false };
+      }
       const inWorkshop = Boolean(failure) && Boolean(paths.workshop);
       const sessionId = await claudeFor(panelId, {
         cwd: String((inWorkshop ? paths.workshop : paths.clone) ?? ''),
@@ -1160,6 +1226,21 @@ function Frame({
     updateSettings({ extensionNavHidden: { ...(settings.extensionNavHidden ?? {}), [view.id]: hidden } });
   };
 
+  // The session of whatever the panel is showing, when it has one and its strip is open.
+  const term = useStore((s) => {
+    const panel = s.panels[panelId];
+    return panel?.kind === 'extension' ? panel.term : undefined;
+  });
+  const termHeight = useStore((s) => {
+    const panel = s.panels[panelId];
+    return (panel?.kind === 'extension' ? panel.termHeight : undefined) ?? 300;
+  });
+  const termHeld = term?.at ? term.byKey[term.at] : undefined;
+  // The panel draws the button; it is told whenever what the button says changed.
+  useEffect(() => {
+    tell('terminal', { key: term?.at ?? null, has: Boolean(termHeld), open: Boolean(termHeld?.open) });
+  }, [term?.at, termHeld?.sessionId, termHeld?.open]);
+
   return (
     <div className={`extension-view${hasNav ? ' has-nav' : ''}`} hidden={!showing}>
       {hasNav && navHidden && (
@@ -1246,8 +1327,83 @@ function Frame({
           </button>
         </div>
       )}
-      <div className="extension-frame-slot" ref={slot} />
+      <div className="extension-main">
+        <div className="extension-frame-slot" ref={slot} />
+        {term?.at && termHeld?.open && (
+          <PanelTerminal panelId={panelId} subject={term.at} sessionId={termHeld.sessionId} title={termHeld.title} height={termHeight} />
+        )}
+      </div>
     </div>
+  );
+}
+
+/**
+ * A panel's own terminal, in a strip along its bottom.
+ *
+ * A real session in a real terminal — the registry's, the same one a tab
+ * shows — placed by the app under the frame. The frame still has no pty and no
+ * way to reach one: it asked for the strip by naming a pull request, and what
+ * runs in it and what it is told were the app's to decide.
+ */
+function PanelTerminal({ panelId, subject, sessionId, title, height }: { panelId: string; subject: string; sessionId: string; title: string; height: number }) {
+  const status = useStore((s) => s.sessions[sessionId]?.status);
+  const busy = useStore((s) => Boolean(s.sessions[sessionId]?.busy));
+  return (
+    <>
+      <div
+        className="files-terminal-resizer"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize the terminal"
+        onPointerDown={(event) => {
+          event.preventDefault();
+          const startY = event.clientY;
+          startDrag((move) => {
+            const room = (event.currentTarget.parentElement?.clientHeight ?? 800) - 120;
+            useStore.getState().setPanelSessionHeight(panelId, Math.min(Math.max(140, room), Math.max(140, height + startY - move.clientY)));
+          });
+        }}
+      />
+      <div className="files-terminal panel-terminal" style={{ height }}>
+        <header className="files-terminal-head">
+          <span className={`panel-terminal-dot${busy ? ' is-busy' : ''}${status === 'running' ? '' : ' is-off'}`} />
+          <span className="files-terminal-name">Claude · {title}{status === 'paused' ? ' · paused' : status === 'exited' ? ' · ended' : ''}</span>
+          {status === 'paused' && (
+            <button className="files-terminal-copy" title="Pick it up on the same conversation" onClick={() => void useStore.getState().resumeSession(sessionId)}>
+              Resume
+            </button>
+          )}
+          {status === 'exited' && (
+            <button className="files-terminal-copy" title="Start it again on the same conversation" onClick={() => void useStore.getState().restartSession(sessionId)}>
+              Restart
+            </button>
+          )}
+          <button
+            className="files-terminal-copy"
+            title="Move it to a tab of its own"
+            onClick={() => useStore.getState().popPanelSession(panelId, subject)}
+          >
+            Open as a tab
+          </button>
+          <button
+            className="files-terminal-copy"
+            title="Hide it; the session keeps running"
+            onClick={() => useStore.getState().showPanelSession(panelId, subject, false)}
+          >
+            Hide
+          </button>
+          <button
+            className="tab-close"
+            title="End this session"
+            aria-label="End this session"
+            onClick={() => useStore.getState().closePanelSession(panelId, subject)}
+          >
+            ×
+          </button>
+        </header>
+        <TerminalSlot key={sessionId} sessionId={sessionId} />
+      </div>
+    </>
   );
 }
 

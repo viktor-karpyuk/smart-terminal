@@ -27,7 +27,7 @@ import type {
   PendingClose,
   SessionGroup,
 } from './types';
-import type { DropSide, JenkinsPlace, LayoutNode, Profile, ReviewerPlace, Session, SessionKind, Settings } from './types';
+import type { DropSide, ExtensionViewPanel, JenkinsPlace, LayoutNode, Profile, ReviewerPlace, Session, SessionKind, Settings } from './types';
 import type {
   AuthStatus,
   DirEntry,
@@ -157,6 +157,23 @@ const DEFAULT_SETTINGS: Settings = {
  */
 export function asFilePanel(panel: Panel | undefined | null): FilePanel | null {
   return panel?.kind === 'files' ? panel : null;
+}
+
+/** The sessions a panel is drawing inside itself right now: a folder's terminal, a pull request's. */
+export function sessionsShownIn(panel: Panel | undefined | null): string[] {
+  if (panel?.kind === 'files') return panel.terminalId ? [panel.terminalId] : [];
+  if (panel?.kind !== 'extension' || !panel.term?.at) return [];
+  const held = panel.term.byKey[panel.term.at];
+  return held?.open ? [held.sessionId] : [];
+}
+
+/** The panel a session is drawn inside, and under which subject — or nothing, for a session that is a tab. */
+export function panelHolding(panels: Record<string, Panel>, sessionId: string): { panelId: string; key: string } | null {
+  for (const panel of Object.values(panels)) {
+    if (panel.kind !== 'extension' || !panel.term) continue;
+    for (const [key, held] of Object.entries(panel.term.byKey)) if (held.sessionId === sessionId) return { panelId: panel.id, key };
+  }
+  return null;
 }
 
 /** What to call a section holding a panel — the dock and the tab strip both ask. */
@@ -692,6 +709,17 @@ interface State {
   closePanel(panelId: string): void;
   togglePanelTerminal(panelId: string): Promise<void>;
   setPanelTerminalHeight(panelId: string, height: number): void;
+  /** A Claude session of an extension panel's own, shown inside it: the one this subject has, or a new one. */
+  openPanelSession(panelId: string, key: string, options: { cwd: string; title: string; profileId?: string }): Promise<{ sessionId: string; fresh: boolean } | null>;
+  /** Which subject the panel is showing, so the strip shows that one's session or none. */
+  panelSessionAt(panelId: string, key: string | null): void;
+  /** Fold a subject's strip away or bring it back; the session keeps running. */
+  showPanelSession(panelId: string, key: string, open: boolean): void;
+  /** End a subject's session. */
+  closePanelSession(panelId: string, key: string): void;
+  setPanelSessionHeight(panelId: string, height: number): void;
+  /** Make a subject's session a tab like any other, beside the panel; the subject starts a new one when asked again. */
+  popPanelSession(panelId: string, key: string): void;
   setPanelRoot(panelId: string, root: string): void;
   /** Open Git in the content row, beside the files. */
   openGit(panelId: string): Promise<void>;
@@ -1038,7 +1066,7 @@ export const useStore = create<State>((set, get) => ({
         // a fresh shell, instead of showing a slot with nothing behind it.
         // A search is not restored either: a folder that opens into the middle of
         // one nobody remembers making is a folder that looks empty.
-        .map((panel) => [panel.id, panel.kind === 'files' ? { ...panel, terminalId: null, find: '' } : panel]),
+        .map((panel) => [panel.id, panel.kind === 'files' ? { ...panel, terminalId: null, find: '' } : panel.kind === 'extension' ? { ...panel, term: undefined } : panel]),
     );
     // What each extension panel asked to be given back, handed to its frame when the frame says it is ready.
     for (const panel of Object.values(basePanels)) {
@@ -1502,6 +1530,8 @@ export const useStore = create<State>((set, get) => ({
       set({ resourceUsage: usage, resourceHistory: [...state.resourceHistory.slice(-59), usage.used] });
       const away = new Set([...state.minimized.map((m) => m.sessionId), ...state.minimizedSections.flatMap((m) => m.tabs)]);
       const front = new Set(allLeaves(state.layout).map((leaf) => leaf.active).filter(Boolean) as string[]);
+      // A terminal drawn inside a panel is on screen when its panel is.
+      for (const id of [...front]) for (const inside of sessionsShownIn(state.panels[id])) front.add(inside);
       const decided = governResources(
         usage,
         Object.values(state.sessions).map((s) => ({
@@ -1673,6 +1703,15 @@ export const useStore = create<State>((set, get) => ({
     set((state) => {
       const sessions = { ...state.sessions };
       delete sessions[sessionId];
+      const holder = panelHolding(state.panels, sessionId);
+      let panels = state.panels;
+      if (holder) {
+        // It was a panel's own: the panel stops pointing at a session that is gone.
+        const panel = state.panels[holder.panelId] as ExtensionViewPanel;
+        const byKey = { ...panel.term!.byKey };
+        delete byKey[holder.key];
+        panels = { ...state.panels, [holder.panelId]: { ...panel, term: { ...panel.term!, byKey } } };
+      }
       const layout = removeTab(state.layout, sessionId);
       const leaves = allLeaves(layout);
       const activeLeafId = leaves.some((l) => l.id === state.activeLeafId)
@@ -1680,6 +1719,7 @@ export const useStore = create<State>((set, get) => ({
         : (leaves[0]?.id ?? '');
       return {
         sessions,
+        panels,
         layout,
         activeLeafId,
         zoomedLeafId: leaves.some((l) => l.id === state.zoomedLeafId) ? state.zoomedLeafId : null,
@@ -2415,9 +2455,105 @@ export const useStore = create<State>((set, get) => ({
     schedulePersist(get);
   },
 
+  async openPanelSession(panelId, key, options) {
+    const held = () => {
+      const panel = get().panels[panelId];
+      return panel?.kind === 'extension' ? panel : null;
+    };
+    const panel = held();
+    if (!panel) return null;
+    const show = (sessionId: string, title: string) =>
+      set((prev) => {
+        const current = prev.panels[panelId];
+        if (current?.kind !== 'extension') return prev;
+        const term = current.term ?? { at: key, byKey: {} };
+        return { panels: { ...prev.panels, [panelId]: { ...current, term: { at: term.at ?? key, byKey: { ...term.byKey, [key]: { sessionId, open: true, title } } } } } };
+      });
+    const has = panel.term?.byKey[key];
+    if (has && get().sessions[has.sessionId]) {
+      show(has.sessionId, has.title);
+      return { sessionId: has.sessionId, fresh: false };
+    }
+    // The same gap a folder's terminal has: a second press while the first is still spawning.
+    const opening = `${panelId}\n${key}`;
+    if (openingTerminal.has(opening)) return null;
+    const state = get();
+    const profile =
+      state.profiles.find((p) => p.id === options.profileId) ??
+      state.profiles.find((p) => p.id === state.settings.defaultProfileId) ??
+      state.profiles[0];
+    if (!profile) return null;
+    const sessionId = crypto.randomUUID();
+    openingTerminal.add(opening);
+    try {
+      // `spawnInto`, never `newSession`: it is part of the panel and must not become a tab.
+      await spawnInto(set, get, { sessionId, profile, kind: 'claude', cwd: options.cwd || profile.cwd || state.homedir, customTitle: options.title });
+    } finally {
+      openingTerminal.delete(opening);
+    }
+    if (!held()) {
+      get().closeSession(sessionId);
+      return null;
+    }
+    show(sessionId, options.title);
+    return { sessionId, fresh: true };
+  },
+
+  panelSessionAt(panelId, key) {
+    set((prev) => {
+      const panel = prev.panels[panelId];
+      if (panel?.kind !== 'extension') return prev;
+      const term = panel.term ?? { at: null, byKey: {} };
+      if (term.at === key) return prev;
+      return { panels: { ...prev.panels, [panelId]: { ...panel, term: { ...term, at: key } } } };
+    });
+  },
+
+  showPanelSession(panelId, key, open) {
+    set((prev) => {
+      const panel = prev.panels[panelId];
+      const held = panel?.kind === 'extension' ? panel.term?.byKey[key] : undefined;
+      if (panel?.kind !== 'extension' || !panel.term || !held || held.open === open) return prev;
+      return { panels: { ...prev.panels, [panelId]: { ...panel, term: { ...panel.term, byKey: { ...panel.term.byKey, [key]: { ...held, open } } } } } };
+    });
+  },
+
+  closePanelSession(panelId, key) {
+    const panel = get().panels[panelId];
+    const held = panel?.kind === 'extension' ? panel.term?.byKey[key] : undefined;
+    // `closeSession` takes it out of the panel as well.
+    if (held) get().closeSession(held.sessionId);
+  },
+
+  popPanelSession(panelId, key) {
+    const state = get();
+    const panel = state.panels[panelId];
+    const held = panel?.kind === 'extension' ? panel.term?.byKey[key] : undefined;
+    const leaf = leafOfTab(state.layout, panelId);
+    if (panel?.kind !== 'extension' || !panel.term || !held || !leaf) return;
+    const byKey = { ...panel.term.byKey };
+    delete byKey[key];
+    set((prev) => ({
+      panels: { ...prev.panels, [panelId]: { ...panel, term: { ...panel.term!, byKey } } },
+      layout: insertTab(prev.layout, leaf.id, held.sessionId),
+    }));
+    get().focusSession(held.sessionId);
+  },
+
+  setPanelSessionHeight(panelId, height) {
+    set((prev) => {
+      const panel = prev.panels[panelId];
+      if (panel?.kind !== 'extension') return prev;
+      return { panels: { ...prev.panels, [panelId]: { ...panel, termHeight: Math.round(height) } } };
+    });
+    schedulePersist(get);
+  },
+
   closePanel(panelId) {
     const panel = get().panels[panelId];
     if (!panel) return;
+    // A pull request's sessions were drawn in this panel and nowhere else.
+    if (panel.kind === 'extension') for (const held of Object.values(panel.term?.byKey ?? {})) get().closeSession(held.sessionId);
     // Its terminal goes with it: nothing else can reach that session, so leaving
     // it running would be a shell nobody can see and nobody can stop.
     const shell = asFilePanel(panel)?.terminalId;
@@ -4138,6 +4274,20 @@ export const useStore = create<State>((set, get) => ({
 
   goToSession(sessionId) {
     if (!get().sessions[sessionId]) return;
+    const holder = panelHolding(get().panels, sessionId);
+    if (holder) {
+      // Drawn inside a panel: bring the panel forward and its strip up; the panel is told to show that subject.
+      get().restoreMinimized(holder.panelId);
+      get().focusSession(holder.panelId);
+      // The reviewer is sent to that pull request, or it would say it is on another and the strip would follow it there.
+      const [repoId, prId] = holder.key.split('#');
+      const panel = get().panels[holder.panelId];
+      if (panel?.kind === 'extension' && panel.viewId === REVIEWER_VIEW && Number(prId)) get().openReviewerAt({ view: 'pr', repoId, prId: Number(prId) });
+      get().panelSessionAt(holder.panelId, holder.key);
+      get().showPanelSession(holder.panelId, holder.key, true);
+      requestAnimationFrame(() => focusTerminal(sessionId));
+      return;
+    }
     get().restoreMinimized(sessionId);
     get().focusSession(sessionId);
   },

@@ -208,6 +208,11 @@ test('the conflict check, the review and the PR\'s files and commits read the li
   assert.ok(commits.commits.some((commit) => commit.subject === 'after the move'));
   // The brief a session gets names the remote to diff against.
   assert.match(s.brief({ repoId: repo.id, prId: 7 }), /git diff forgejo\/main\.\.\.forgejo\/feature/);
+  // The pull request's own terminal is told where it stands and to wait, not to start a review.
+  const consult = s.brief({ repoId: repo.id, prId: 7, about: 'consult' });
+  assert.match(consult, /git diff forgejo\/main\.\.\.forgejo\/feature/);
+  assert.match(consult, /wait for my question/);
+  assert.doesNotMatch(consult, /Read the diff first/);
 });
 
 test('the migration clash is read from the live forge, and the renumbering is pushed there, never to the archive', { skip }, async () => {

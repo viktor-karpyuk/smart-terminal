@@ -2891,6 +2891,9 @@ class ReviewService {
           'Help me judge whether it holds, by reading the code. Do not change files or push anything unless I ask.',
         );
       }
+    } else if (args.about === 'consult') {
+      // The pull request's own terminal: it is told where it stands and then waits, instead of starting a review nobody asked for.
+      lines.push('', 'I will ask you about it from here. Do not start reviewing: say in one line that you are ready, and wait for my question. Do not change files or push anything unless I ask.');
     } else {
       lines.push('', 'Help me review it. Read the diff first. Do not change files or push anything unless I ask.');
     }

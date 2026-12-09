@@ -4516,7 +4516,14 @@ button.ci-toast-main { cursor: pointer; }
 
 /* ---- A panel's own navigator (Code Reviewer, Jenkins) ------------------- */
 .extension-view.has-nav { flex-direction: row; }
-.extension-view.has-nav > .extension-frame-slot { flex: 1; min-width: 0; }
+.extension-view.has-nav > .extension-main { flex: 1; min-width: 0; }
+/* The frame, and under it the panel's own terminal when it has one. */
+.extension-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.panel-terminal { flex: none; }
+.panel-terminal .files-terminal-name { flex: 1; }
+.panel-terminal-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok, #3fb950); flex: none; }
+.panel-terminal-dot.is-busy { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.panel-terminal-dot.is-off { background: var(--text-faint, #666); }
 .extnav {
   position: relative;
   flex: 0 0 auto;

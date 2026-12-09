@@ -222,7 +222,8 @@ const REVIEW_WRITE = [
   'remind', 'sweepReminders', 'escalateNow', 'speak',
   'approve', 'unapprove', 'requestChanges', 'undoRequestChanges', 'decline', 'merge', 'cancelAutoMerge',
 ] as const;
-const REVIEW_APP = ['shell', 'ask'] as const;
+// `terminal` opens the pull request's own session inside the panel, and `terminalAt` says which pull request the panel is showing.
+const REVIEW_APP = ['shell', 'ask', 'terminal', 'terminalAt'] as const;
 
 /**
  * Something worth saying, to somebody, from any extension at all.
@@ -558,6 +559,8 @@ const ALSO_NEEDS: Record<string, string[]> = {
   'kube.askPlan': ['kube.read'],
   'review.ask': ['review'],
   'review.shell': ['review'],
+  'review.terminal': ['review'],
+  'review.terminalAt': ['review'],
   'spring.ask': ['spring'],
   'spring.shell': ['spring'],
   'spring.debugger': ['spring'],
