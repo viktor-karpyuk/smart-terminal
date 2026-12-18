@@ -176,7 +176,10 @@ const handles = new Map<string, TerminalHandle>();
  * it is kept here, up to a ceiling, and written when the terminal is made.
  */
 const early = new Map<string, { chunks: string[]; size: number }>();
-const EARLY_MAX = 4_000_000;
+// About what a 5000-line scrollback at 200 columns can show: anything older is
+// pushed out of the terminal the moment it is written, so keeping it only cost
+// memory — up to eight megabytes for every tab nobody had opened yet.
+const EARLY_MAX = 1_000_000;
 
 function keepEarly(id: string, data: string) {
   const kept = early.get(id) ?? { chunks: [], size: 0 };

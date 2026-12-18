@@ -23,6 +23,25 @@
 type Kept = { key: string; frame: HTMLIFrameElement };
 
 const kept = new Map<string, Kept>();
+
+/**
+ * How long a frame may wait in the lot before it is let go.
+ *
+ * The lot is for the moment between two homes, and a panel that is on screen
+ * but hidden already sleeps on its own (see useHibernation). One whose view
+ * unmounted — minimised, its pane gone — had no clock at all, so its document,
+ * and the renderer process an extension frame can take, stayed for as long as
+ * the app was open. After this long it is dropped, and made again if the
+ * panel comes back.
+ */
+const PARKED_MAX_MS = 10 * 60_000;
+const parkedTimers = new Map<string, number>();
+
+function unpark(panelId: string) {
+  const timer = parkedTimers.get(panelId);
+  if (timer !== undefined) window.clearTimeout(timer);
+  parkedTimers.delete(panelId);
+}
 let lot: HTMLDivElement | null = null;
 
 type Movable = Element & { moveBefore?: (node: Node, child: Node | null) => void };
@@ -61,6 +80,7 @@ export function attachFrame(
   slot: Element,
   make: () => HTMLIFrameElement,
 ): { frame: HTMLIFrameElement; reused: boolean } {
+  unpark(panelId);
   const held = kept.get(panelId);
   if (held && held.key === key) {
     place(slot, held.frame);
@@ -78,10 +98,16 @@ export function parkFrame(panelId: string, frame: HTMLIFrameElement) {
   const held = kept.get(panelId);
   if (!held || held.frame !== frame || !frame.isConnected) return;
   place(parkingLot(), frame);
+  unpark(panelId);
+  parkedTimers.set(panelId, window.setTimeout(() => {
+    parkedTimers.delete(panelId);
+    if (kept.get(panelId)?.frame.parentElement === parkingLot()) dropFrame(panelId);
+  }, PARKED_MAX_MS));
 }
 
 /** The panel really closed. */
 export function dropFrame(panelId: string) {
+  unpark(panelId);
   kept.get(panelId)?.frame.remove();
   kept.delete(panelId);
 }

@@ -176,6 +176,8 @@ class ReviewService {
     });
     // After each read of a list: migration numbers, and the pull requests opened here for another repository's fix that just closed.
     this.engine.onBranches = async (repoId) => {
+      // Nothing open moved since the last round: what follows would find what it found then (see branchesMoved).
+      if (!this.engine.branchesMoved(repoId)) return null;
       await this.crossfix.sweep(repoId).catch(() => []);
       // Conflict jobs of pull requests that closed or merge now, and their copies.
       try {

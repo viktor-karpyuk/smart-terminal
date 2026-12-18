@@ -215,6 +215,11 @@ class PtyManager {
     session.flushTimer = setTimeout(() => this.#flush(session), session.hidden ? HIDDEN_FRAME_MS : FRAME_MS);
   }
 
+  /** For tests: the same path output takes from a process. */
+  _queueForTest(session, chunk) {
+    this.#queue(session, chunk);
+  }
+
   /**
    * Whether anybody can see the terminal. Hidden, its output is batched into
    * longer frames; shown again, whatever is waiting goes at once so the screen

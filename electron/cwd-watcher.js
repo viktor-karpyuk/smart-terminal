@@ -6,8 +6,7 @@ const fs = require('node:fs');
 /** Where the tool is on this system: macOS and the Linux distributions do not agree, and a path that is not there fails every tick in silence. */
 const found = (name, places) => places.find((place) => fs.existsSync(place)) ?? name;
 const LSOF = found('lsof', ['/usr/sbin/lsof', '/usr/bin/lsof', '/bin/lsof']);
-const PGREP = found('pgrep', ['/usr/bin/pgrep', '/bin/pgrep']);
-const PS = found('ps', ['/bin/ps', '/usr/bin/ps']);
+const processTable = require('./process-table');
 
 /**
  * How often to ask, when something is actually happening.
@@ -221,9 +220,19 @@ function run(command, args) {
  * @returns {Promise<Map<number, {name: string, command: string}>>} by parent pid
  */
 async function childrenOf(pids) {
-  const children = (await run(PGREP, ['-P', pids])).split('\n').filter((line) => /^\d+$/.test(line));
-  if (!children.length) return new Map();
-  return parseChildren(await run(PS, ['-o', 'ppid=,args=', '-p', children.join(',')]));
+  /*
+   * Read from the process table the resource governor reads too (see
+   * process-table), rather than a `pgrep` and a `ps` of its own each tick.
+   * In pid order, so the newest child of a shell is the one kept, as `ps -p`
+   * listed them.
+   */
+  const parents = new Set(String(pids).split(',').map(Number).filter((pid) => pid > 0));
+  const table = await processTable.sample({ maxAgeMs: 2000 });
+  const lines = table
+    .filter((row) => parents.has(row.ppid) && row.args)
+    .sort((a, b) => a.pid - b.pid)
+    .map((row) => `${row.ppid} ${row.args}`);
+  return parseChildren(lines.join('\n'));
 }
 
 /**

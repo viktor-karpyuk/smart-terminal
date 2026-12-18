@@ -45,6 +45,53 @@ class Database {
     // The retention pass writes from a worker, briefly: a write here waits for it rather than failing.
     this.db.exec('PRAGMA busy_timeout = 3000;');
     this.#migrate();
+    this.#cacheStatements();
+  }
+
+  /*
+   * Every query here is written as `this.db.prepare(sql).run(…)`, which
+   * compiled the same SQL again on each call — for the ones on the hot paths,
+   * several times a second. Statements are kept by their text instead, a
+   * bounded number of them, so a hot query is compiled once.
+   */
+  #cacheStatements() {
+    const raw = this.db;
+    const compile = raw.prepare.bind(raw);
+    const kept = new Map();
+    raw.prepare = (sql) => {
+      let statement = kept.get(sql);
+      if (statement) {
+        kept.delete(sql);
+        kept.set(sql, statement);
+        return statement;
+      }
+      statement = compile(sql);
+      kept.set(sql, statement);
+      if (kept.size > 256) kept.delete(kept.keys().next().value);
+      return statement;
+    };
+  }
+
+  /**
+   * Run `work` in one transaction, or inside the one already open.
+   *
+   * For loops that write a little for many sessions: one commit for the lot
+   * rather than one each.
+   */
+  transaction(work) {
+    if (this.db.isTransaction === true || this.inTransaction) return work();
+    this.db.exec('BEGIN');
+    this.inTransaction = true;
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+      throw error;
+    } finally {
+      this.inTransaction = false;
+    }
   }
 
   #migrate() {
@@ -228,6 +275,9 @@ class Database {
         read_at       INTEGER
       );
       CREATE INDEX IF NOT EXISTS session_messages_to ON session_messages (to_session);
+      -- The message sweep asks for what is still undelivered every few seconds;
+      -- without this that was a scan of every message ever sent.
+      CREATE INDEX IF NOT EXISTS session_messages_pending ON session_messages (to_session, at) WHERE delivered_at IS NULL;
 
       CREATE TABLE IF NOT EXISTS windows (
         id          TEXT PRIMARY KEY,
@@ -544,7 +594,12 @@ class Database {
       );
   }
 
-  updateSession(id, patch = {}) {
+  /**
+   * `touch: false` leaves `last_active_at` alone: for writes that only keep
+   * the session's look (its group, size, colour) in step with the window,
+   * which say nothing about anyone having used it.
+   */
+  updateSession(id, patch = {}, { touch = true } = {}) {
     const columns = {
       title: 'title',
       lastCwd: 'last_cwd',
@@ -567,8 +622,12 @@ class Database {
       sets.push(`${column} = ?`);
       values.push(typeof patch[key] === 'boolean' ? Number(patch[key]) : patch[key]);
     }
-    sets.push('last_active_at = ?');
-    values.push(Date.now(), id);
+    if (touch) {
+      sets.push('last_active_at = ?');
+      values.push(Date.now());
+    }
+    if (!sets.length) return;
+    values.push(id);
     this.db.prepare(`UPDATE sessions SET ${sets.join(', ')} WHERE id = ?`).run(...values);
   }
 
@@ -927,7 +986,8 @@ class Database {
     const lo = from + start;
     const hi = from + lines.length - 1;
     const sizeOf = this.db.prepare('SELECT COALESCE(SUM(LENGTH(text)), 0) AS bytes FROM transcript_chunks WHERE session_id = ? AND seq BETWEEN ? AND ?');
-    this.db.exec('BEGIN');
+    // A savepoint, so this nests inside a caller's transaction (see `transaction`) and still undoes only itself.
+    this.db.exec('SAVEPOINT ingest');
     try {
       const replaced = sizeOf.get(sessionId, lo, hi).bytes;
       for (let i = start; i < lines.length; i += 1) {
@@ -939,9 +999,10 @@ class Database {
       this.db
         .prepare('UPDATE sessions SET transcript_bytes = MAX(0, COALESCE(transcript_bytes, 0) + ?) WHERE id = ?')
         .run(added - replaced, sessionId);
-      this.db.exec('COMMIT');
+      this.db.exec('RELEASE ingest');
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.db.exec('ROLLBACK TO ingest');
+      this.db.exec('RELEASE ingest');
       throw error;
     }
     /*
@@ -2051,8 +2112,32 @@ class Database {
    * without this the file never shrinks, which reads as the deletion not working.
    */
   reclaim() {
+    /*
+     * Incremental from here on: the one VACUUM that switches the mode is this
+     * one, which somebody asked for, and after it freed pages can be handed
+     * back a few at a time (see `freeSomePages`) instead of piling up — half
+     * of a real 1.6 GB database was pages freed by retention and never returned.
+     */
+    this.db.exec('PRAGMA auto_vacuum = INCREMENTAL');
     this.db.exec('VACUUM');
     this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  }
+
+  /**
+   * Hand back up to `pages` free pages, if the file is in incremental mode.
+   * A few megabytes a call, so it never holds the database for long.
+   */
+  freeSomePages(pages = 2048) {
+    try {
+      if (this.db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum !== 2) return 0;
+      const before = this.db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0;
+      if (!before) return 0;
+      this.db.exec(`PRAGMA incremental_vacuum(${Math.max(1, Math.floor(pages))})`);
+      const after = this.db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0;
+      return Math.max(0, before - after);
+    } catch {
+      return 0;
+    }
   }
 
   allSessionIds() {

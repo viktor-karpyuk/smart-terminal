@@ -1,6 +1,7 @@
 'use strict';
 const os = require('node:os');
 const { execFile } = require('node:child_process');
+const processTable = require('./process-table');
 
 /**
  * A ceiling on what the sessions take of the machine: so many cores, so much
@@ -122,9 +123,12 @@ class ResourceGovernor {
 
   async table() {
     if (this.sys.table) return this.sys.table();
-    return new Promise((resolve) => {
-      execFile('ps', ['-axo', 'pid=,ppid=,rss=,%cpu='], { encoding: 'utf8', timeout: 4000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => resolve(error ? [] : parseTable(stdout)));
-    });
+    // Shared with the folder watcher, which asks the same question more often.
+    try {
+      return (await processTable.sample({ maxAgeMs: 2500 })).map(({ pid, ppid, rss, cpu }) => ({ pid, ppid, rss, cpu }));
+    } catch {
+      return [];
+    }
   }
 
   async tick() {

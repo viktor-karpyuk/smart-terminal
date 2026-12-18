@@ -186,13 +186,23 @@ class ContextStore {
   }
 
   snapshotAll() {
-    for (const sessionId of this.tracked.keys()) {
-      try {
-        this.snapshot(sessionId);
-      } catch {
-        /* a transcript can be mid-write; the next tick picks it up */
+    const all = () => {
+      for (const sessionId of this.tracked.keys()) {
+        try {
+          this.snapshot(sessionId);
+        } catch {
+          /* a transcript can be mid-write; the next tick picks it up */
+        }
       }
-    }
+    };
+    // One commit for the whole tick, not one per session that said something.
+    if (this.db?.transaction) {
+      try {
+        this.db.transaction(all);
+      } catch {
+        /* the commit failed; every row is offered again next tick */
+      }
+    } else all();
   }
 
   /**
