@@ -23,10 +23,8 @@
 const net = require('node:net');
 const readline = require('node:readline');
 
-const SESSION_ID = process.env.SMART_TERMINAL_SESSION_ID || '';
-/** Proves to the app that this is that session: the team's tools act for it only with this. */
-const SECRET = process.env.SMART_TERMINAL_SESSION_SECRET || '';
-const BRIDGE = process.env.SMART_TERMINAL_BRIDGE || '';
+const { identity } = require('./mcp-identity');
+
 /** The app is local and answering from memory; a request that hangs is a bug, not slow. */
 const TIMEOUT_MS = 10000;
 
@@ -163,7 +161,7 @@ const TOOLS = [
 /** One round trip to the app. A fresh connection per call: these are rare and small. */
 function ask(op, payload = {}) {
   return new Promise((resolve) => {
-    if (!BRIDGE || !SESSION_ID) {
+    if (!identity().bridge || !identity().sessionId) {
       resolve({ ok: false, error: 'This session is not connected to Smart Terminal.' });
       return;
     }
@@ -179,12 +177,12 @@ function ask(op, payload = {}) {
       resolve(value);
     };
 
-    const socket = net.createConnection(BRIDGE);
+    const socket = net.createConnection(identity().bridge);
     const timer = setTimeout(() => done({ ok: false, error: 'Smart Terminal did not answer.' }), TIMEOUT_MS);
     timer.unref?.();
 
     socket.on('connect', () => {
-      socket.write(`${JSON.stringify({ op, from: SESSION_ID, ...payload })}\n`);
+      socket.write(`${JSON.stringify({ op, from: identity().sessionId, ...payload })}\n`);
     });
     let buffer = '';
     socket.on('data', (chunk) => {
@@ -260,7 +258,7 @@ async function callTool(name, args = {}) {
 
   if (name === 'list_peers' || name === 'list_peer_sessions' || name === 'send_to_peer_session') {
     const action = name === 'list_peers' ? 'peers' : name === 'list_peer_sessions' ? 'sessions' : 'send';
-    const reply = await ask('team', { secret: SECRET, action, peer: args.peer, target: args.session, message: args.message });
+    const reply = await ask('team', { secret: identity().secret, action, peer: args.peer, target: args.session, message: args.message });
     if (!reply.ok) return text(reply.error, true);
     return text(reply.detail);
   }

@@ -59,6 +59,7 @@ const {
 } = require('./extensions');
 const { withCatalog } = require('./extensions');
 const { ScrollbackStore } = require('./scrollback-store');
+const { McpHttp } = require('./mcp-http');
 const { RemoteServer, RecentOutput } = require('./remote-server');
 const { Tailscale } = require('./tailscale');
 const { registry: makeRegistry } = require('./extension-registry');
@@ -323,6 +324,12 @@ const told = new Map();
 const TELL_COOLDOWN_MS = 30 * 60 * 1000;
 let fileWatcher = null;
 let mcpConfigPath = null;
+/** The sessions' MCP server inside the app, over HTTP; null until it is listening, and then sessions use it instead of a process each. */
+let mcpHttp = null;
+/** A session's own MCP config: where the app's server is, and its secret to prove who it is. */
+function sessionMcpConfig(sessionId) {
+  return path.join(app.getPath('userData'), 'mcp', `${String(sessionId).replace(/[^\w-]/g, '')}.json`);
+}
 /** The app's own plugin, handed to each session with `--plugin-dir`. */
 let pluginPath = null;
 
@@ -1488,7 +1495,16 @@ function forgetPty(ptyId) {
    * after the new one was given its secret. Forgetting it then left the
    * session unable to prove who it is to any of the app's own tools.
    */
-  if (owner && ![...sessionByPty.values()].includes(owner)) sessionSecrets.forget(owner);
+  if (owner && ![...sessionByPty.values()].includes(owner)) {
+    sessionSecrets.forget(owner);
+    // Its tools' server and the config that pointed at it go with it.
+    mcpHttp?.forget(owner);
+    try {
+      fs.rmSync(sessionMcpConfig(owner), { force: true });
+    } catch {
+      /* already gone */
+    }
+  }
   windowByPty.delete(ptyId);
   foregroundByPty.delete(ptyId);
 }
@@ -1971,7 +1987,28 @@ function registerIpc() {
     // only to grouped ones: a session can be put in a group at any time, and
     // adding its tools would otherwise mean restarting it. What it may reach is
     // decided when it asks, never here.
-    if (kind === 'claude' && mcpConfigPath && options.sessionId) {
+    // One secret per start: the same one goes into the environment below and, when the app's own server is up, into the config.
+    const sessionSecret = options.sessionId ? sessionSecrets.issue(options.sessionId) : '';
+    if (kind === 'claude' && options.sessionId && mcpHttp?.url()) {
+      /*
+       * The app's own server, over HTTP: no process per session. The config is
+       * this session's alone — its secret is in it — readable by this user only,
+       * and removed when the session ends.
+       */
+      const file = sessionMcpConfig(options.sessionId);
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(
+          file,
+          `${JSON.stringify({ mcpServers: { 'smart-terminal': { type: 'http', url: mcpHttp.url(), headers: { Authorization: `Bearer ${options.sessionId}:${sessionSecret}` } } } }, null, 2)}\n`,
+          { mode: 0o600 },
+        );
+        extraArgs.push('--mcp-config', file);
+      } catch (error) {
+        console.log(`[mcp] could not write ${file}: ${error.message}; using a process for this session`);
+        if (mcpConfigPath) extraArgs.push('--mcp-config', mcpConfigPath);
+      }
+    } else if (kind === 'claude' && mcpConfigPath && options.sessionId) {
       extraArgs.push('--mcp-config', mcpConfigPath);
     }
 
@@ -2012,7 +2049,7 @@ function registerIpc() {
       env: {
         SMART_TERMINAL_SESSION_ID: options.sessionId || '',
         // Known to this session and to the app, and in no roster: how a session proves it is the one it says it is.
-        SMART_TERMINAL_SESSION_SECRET: options.sessionId ? sessionSecrets.issue(options.sessionId) : '',
+        SMART_TERMINAL_SESSION_SECRET: sessionSecret,
         // How a hook finds its way home. The MCP server is told the same path
         // through its own config; a hook is a plain child of Claude, so the
         // only way it can be told is the environment the shell was given.
@@ -4485,6 +4522,23 @@ function startMessaging() {
   } catch (error) {
     console.log(`[messages] could not write the MCP config: ${error.message}`);
     mcpConfigPath = null;
+  }
+
+  // And the same server inside the app, over HTTP, so a session needs no process of its own for its tools.
+  // Until it is listening — or if it cannot listen — sessions start with the process above, as they always have.
+  try {
+    fs.rmSync(path.join(dir, 'mcp'), { recursive: true, force: true }); // configs of sessions that are not running any more
+  } catch {
+    /* nothing to tidy */
+  }
+  if (process.env.SMART_TERMINAL_MCP_PROCESS !== '1') {
+    const server = new McpHttp({ bridge: socketPath, verify: (id, secret) => sessionSecrets.verify(id, secret) });
+    server
+      .start()
+      .then(() => {
+        mcpHttp = server;
+      })
+      .catch((error) => console.log(`[mcp] the in-app server could not listen (${error.message}); sessions use a process each`));
   }
 
   /*
