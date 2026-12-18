@@ -51,3 +51,45 @@ test('project structure: modules found, marks and SDKs kept, recents remembered'
   assert.equal(ps.recents()[0].name, 'all');
   assert.equal(ps.buildFileIn(root), path.join(root, 'pom.xml'));
 });
+
+test('a build-configs project: modules beside it, versions resolved, module dependencies, missing modules', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'ps-side-'));
+  const build = path.join(base, 'build');
+  for (const dir of ['build', 'common', 'agent-ms/src/main/java']) fs.mkdirSync(path.join(base, dir), { recursive: true });
+  fs.writeFileSync(
+    path.join(build, 'pom.xml'),
+    `<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.3.4</version></parent>
+     <groupId>tl</groupId><artifactId>timelog-build</artifactId><version>2.1.0</version><packaging>pom</packaging>
+     <properties><java.version>21</java.version><mapstruct.version>1.6.2</mapstruct.version></properties>
+     <modules><module>../common</module><module>../agent-ms</module><module>../gone-ms</module></modules>
+     <dependencyManagement><dependencies><dependency><groupId>org.mapstruct</groupId><artifactId>mapstruct</artifactId><version>\${mapstruct.version}</version></dependency></dependencies></dependencyManagement></project>`,
+  );
+  fs.writeFileSync(path.join(base, 'common/pom.xml'), '<project><parent><groupId>tl</groupId><artifactId>timelog-build</artifactId><version>2.1.0</version></parent><artifactId>common</artifactId><version>2.5.3</version></project>');
+  fs.writeFileSync(
+    path.join(base, 'agent-ms/pom.xml'),
+    `<project><parent><groupId>tl</groupId><artifactId>timelog-build</artifactId><version>2.1.0</version></parent><artifactId>agent-ms</artifactId><version>2.1</version>
+     <dependencies>
+       <dependency><groupId>tl</groupId><artifactId>common</artifactId><version>2.5.3</version></dependency>
+       <dependency><groupId>org.mapstruct</groupId><artifactId>mapstruct</artifactId></dependency>
+       <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
+     </dependencies></project>`,
+  );
+  const ps = new ProjectStructure({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ps-data-')) });
+  const found = ps.project(build);
+  assert.deepEqual(found.modules.map((m) => m.relative).sort(), ['.', '../agent-ms', '../common']);
+  assert.deepEqual(found.missing.map((one) => one.name), ['../gone-ms']);
+  const agent = found.modules.find((m) => m.relative === '../agent-ms');
+  assert.equal(agent.javaVersion, '21');
+  assert.equal(agent.springBoot, '3.3.4');
+  assert.equal(agent.parentModule, '.');
+  const libs = Object.fromEntries(agent.libraries.map((lib) => [lib.artifactId, lib]));
+  assert.equal(libs.common.module, '../common');
+  assert.equal(libs.mapstruct.version, '1.6.2');
+  assert.equal(libs.mapstruct.managedBy, 'timelog-build');
+  assert.equal(libs['spring-boot-starter-web'].managedBy, 'spring-boot');
+  assert.equal(agent.output.artifact, 'target/agent-ms-2.1.jar');
+  // A mark inside a module beside the project is kept; one anywhere else outside it is not.
+  ps.set(build, { marks: { '../agent-ms/generated': 'excluded', '../elsewhere/x': 'excluded' }, moduleLevel: { '../agent-ms': '17' } });
+  assert.deepEqual(ps.get(build).marks, { '../agent-ms/generated': 'excluded' });
+  assert.deepEqual(ps.get(build).moduleLevel, { '../agent-ms': '17' });
+});

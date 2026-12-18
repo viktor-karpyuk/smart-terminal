@@ -485,6 +485,42 @@ export interface ProjectConfig {
   marks: Record<string, FolderMark>;
   /** A module's own JDK, by its path from the root. */
   moduleSdk: Record<string, string>;
+  /** A module's own language level, by its path from the root. */
+  moduleLevel: Record<string, string>;
+  /** Files left out of a module, IntelliJ's "Exclude files": `*.log;tmp*`. */
+  excludeFiles: Record<string, string>;
+  /** Where IntelliJ would put compiled classes; Maven builds into each module's target/ either way. */
+  compilerOutput: string | null;
+}
+export interface ProjectLibrary {
+  key: string;
+  groupId: string;
+  artifactId: string;
+  version: string | null;
+  scopes: string[];
+  modules: string[];
+  managedBy: string | null;
+  files: Record<'classes' | 'sources' | 'javadoc', { path: string; exists: boolean }> | null;
+}
+export interface ProjectFacet {
+  kind: 'Spring' | 'Web' | 'JPA';
+  module: string;
+}
+export interface ProjectArtifact {
+  module: string;
+  name: string;
+  path: string;
+  built: boolean;
+  size: number | null;
+  builtAt: number | null;
+}
+export interface ProjectDependency {
+  groupId: string;
+  artifactId: string;
+  version: string | null;
+  scope: string;
+  managedBy: string | null;
+  module: string | null;
 }
 export interface ProjectModule {
   dir: string;
@@ -499,6 +535,12 @@ export interface ProjectModule {
   dependencies: Array<{ groupId: string; artifactId: string; version: string | null; scope: string }>;
   modules: string[];
   roots: Record<string, FolderMark>;
+  displayName?: string | null;
+  description?: string | null;
+  springBoot?: string | null;
+  libraries?: ProjectDependency[];
+  output?: { classes: string; testClasses: string; artifact: string } | null;
+  parentModule?: string | null;
 }
 
 /** What the debugger says happened. */
@@ -1309,7 +1351,15 @@ declare global {
       project: {
         get(root: string): Promise<{ ok: boolean; config: ProjectConfig; sdks: Array<{ home: string; name: string }> }>;
         set(root: string, patch: Partial<ProjectConfig>): Promise<{ ok: boolean; config: ProjectConfig }>;
-        modules(root: string): Promise<{ ok: boolean; error?: string; modules: ProjectModule[] }>;
+        modules(root: string): Promise<{
+          ok: boolean;
+          error?: string;
+          modules: ProjectModule[];
+          missing?: Array<{ from: string; name: string; dir: string }>;
+          libraries?: ProjectLibrary[];
+          facets?: ProjectFacet[];
+          artifacts?: ProjectArtifact[];
+        }>;
         sdks(): Promise<{ ok: boolean; detected: Array<{ home: string; name: string; version: string; vendor?: string }>; added: Array<{ home: string; name: string }> }>;
         addSdk(home: string, name?: string | null): Promise<{ ok: boolean; error?: string; sdks?: Array<{ home: string; name: string }> }>;
         removeSdk(home: string): Promise<{ ok: boolean; sdks: Array<{ home: string; name: string }> }>;
