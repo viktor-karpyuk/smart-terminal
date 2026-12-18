@@ -74,7 +74,7 @@ class ReviewGit {
   }
 
   async run(dir, args, { timeout = TIMEOUT } = {}) {
-    const env = { ...process.env, PATH: await this.resolvePath(), GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true' };
+    const env = { ...process.env, PATH: await this.resolvePath(), GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true' };
     if (!process.env.GIT_SSH_COMMAND) env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new';
     return new Promise((resolve) => {
       execFile('git', ['-c', 'core.quotePath=false', ...args], { cwd: dir, env, timeout, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {

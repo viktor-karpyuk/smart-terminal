@@ -1122,6 +1122,7 @@ declare global {
         write(id: string, data: string): void;
         resize(id: string, cols: number, rows: number): void;
         flow(id: string, paused: boolean): void;
+        shown(id: string, visible: boolean): void;
         saveScrollback(id: string, text: string): void;
         readScrollback(id: string): Promise<string | null>;
         forgetScrollback(id: string): void;

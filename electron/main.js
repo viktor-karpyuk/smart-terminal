@@ -2067,6 +2067,7 @@ function registerIpc() {
     orgRelay?.resized(id, cols, rows);
   });
   ipcMain.on('pty:flow', (_e, { id, paused }) => ptys.flow(id, paused));
+  ipcMain.on('pty:shown', (_e, { id, visible }) => ptys.shown(id, visible));
 
   /*
    * What each terminal was showing, for after a restart. Only while the
@@ -4221,16 +4222,7 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   });
 
   autopilot = new Autopilot({
-    readTurn: (sessionId) => {
-      const row = db.getSession(sessionId);
-      if (!row?.claudeSessionId) return null;
-      const profile = profiles.get(row.profileId);
-      const found = locateTranscript(profile?.configDir ?? null, row.claudeSessionId, [
-        row.lastCwd,
-        row.startCwd,
-      ]);
-      return found ? readTurnState(found.file) : null;
-    },
+    readTurn: (sessionId) => turnStateOf(sessionId),
     send: (sessionId, text) => {
       for (const [ptyId, owner] of sessionByPty) {
         if (owner !== sessionId) continue;
@@ -4850,15 +4842,36 @@ function claudeIsUp(sessionId) {
   return false;
 }
 
+/**
+ * Where each session's transcript was last found. Finding it again costs a
+ * database read and a walk of Claude's project folders, and the roster, the
+ * message sweep and autopilot all ask every few seconds; it only moves when the
+ * conversation changes or the file goes.
+ */
+const transcriptBySession = new Map();
+
 function turnStateOf(sessionId) {
   const row = db.getSession(sessionId);
-  if (!row?.claudeSessionId) return null;
+  if (!row?.claudeSessionId) {
+    transcriptBySession.delete(sessionId);
+    return null;
+  }
+  const known = transcriptBySession.get(sessionId);
+  if (known?.conversation === row.claudeSessionId) {
+    const turn = readTurnState(known.file);
+    if (turn || fs.existsSync(known.file)) return turn;
+  }
   const profile = profiles.get(row.profileId);
   const found = locateTranscript(profile?.configDir ?? null, row.claudeSessionId, [
     row.lastCwd,
     row.startCwd,
   ]);
-  return found ? readTurnState(found.file) : null;
+  if (!found) {
+    transcriptBySession.delete(sessionId);
+    return null;
+  }
+  transcriptBySession.set(sessionId, { conversation: row.claudeSessionId, file: found.file });
+  return readTurnState(found.file);
 }
 
 /**
