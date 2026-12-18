@@ -10,6 +10,9 @@ const path = require('path');
 function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = () => {}, groups = []) {
   const isMac = process.platform === 'darwin';
   const action = (id) => () => send('menu:action', { id });
+  // Off macOS the terminal reads Ctrl+letter as the shell's (Ctrl+D is EOF, Ctrl+W deletes a word),
+  // so the app's keys take Shift there, and the few that already had Shift take Alt as well.
+  const key = (accel) => (isMac ? accel : accel.replace(/^CmdOrCtrl\+(Shift\+)?/, (_, shift) => (shift ? 'Ctrl+Alt+Shift+' : 'Ctrl+Shift+')));
 
   /** @type {Electron.MenuItemConstructorOptions[]} */
   const template = [
@@ -43,12 +46,12 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         { role: 'cut' },
         // Copy is not a role: a terminal's selection is drawn, not part of the
         // document, so the system copy would find nothing to take.
-        { label: 'Copy', accelerator: 'CmdOrCtrl+C', click: action('copy') },
+        { label: 'Copy', accelerator: key('CmdOrCtrl+C'), click: action('copy') },
         // Paste stays a role so the text reaches the terminal as a real paste
         // event, which is what makes it arrive bracketed.
-        { role: 'paste' },
+        { role: 'paste', ...(isMac ? {} : { accelerator: 'Ctrl+Shift+V' }) },
         { type: 'separator' },
-        { label: 'Select All', accelerator: 'CmdOrCtrl+A', click: action('select-all') },
+        { label: 'Select All', accelerator: key('CmdOrCtrl+A'), click: action('select-all') },
         { type: 'separator' },
         /*
          * Save is the app's, not the editor's. The editor binds ⌘S too, but a
@@ -56,7 +59,7 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
          * editor — and the person who just clicked the tree, the tab strip or
          * the terminal underneath and pressed ⌘S meant the file all the same.
          */
-        { label: 'Save', accelerator: 'CmdOrCtrl+S', click: action('save') },
+        { label: 'Save', accelerator: key('CmdOrCtrl+S'), click: action('save') },
       ],
     },
     {
@@ -68,22 +71,22 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         {
           label: 'Reopen Closed Window',
           // Not ⇧⌘T: that is New Shell, and of two items with one key only one answers it.
-          accelerator: 'CmdOrCtrl+Alt+Shift+T',
+          accelerator: isMac ? 'Cmd+Alt+Shift+T' : 'Ctrl+Alt+Shift+N',
           click: () => reopenWindow(),
         },
         { type: 'separator' },
-        { label: 'New Claude Session', accelerator: 'CmdOrCtrl+T', click: action('new-claude') },
-        { label: 'New Shell', accelerator: 'CmdOrCtrl+Shift+T', click: action('new-shell') },
-        { label: 'Duplicate Session', accelerator: 'CmdOrCtrl+Shift+K', click: action('duplicate') },
+        { label: 'New Claude Session', accelerator: key('CmdOrCtrl+T'), click: action('new-claude') },
+        { label: 'New Shell', accelerator: key('CmdOrCtrl+Shift+T'), click: action('new-shell') },
+        { label: 'Duplicate Session', accelerator: key('CmdOrCtrl+Shift+K'), click: action('duplicate') },
         { type: 'separator' },
-        { label: 'Close Session', accelerator: 'CmdOrCtrl+W', click: action('close') },
+        { label: 'Close Session', accelerator: key('CmdOrCtrl+W'), click: action('close') },
         { label: 'Reopen Closed Session', accelerator: 'CmdOrCtrl+Alt+T', click: action('reopen-closed') },
-        { label: 'Restart Session', accelerator: 'CmdOrCtrl+R', click: action('restart') },
-        { label: 'Run Claude in This Tab', accelerator: 'CmdOrCtrl+Return', click: action('run-claude') },
+        { label: 'Restart Session', accelerator: key('CmdOrCtrl+R'), click: action('restart') },
+        { label: 'Run Claude in This Tab', accelerator: key('CmdOrCtrl+Return'), click: action('run-claude') },
         { type: 'separator' },
-        { label: 'Rename Session…', accelerator: 'CmdOrCtrl+E', click: action('rename') },
+        { label: 'Rename Session…', accelerator: key('CmdOrCtrl+E'), click: action('rename') },
         { type: 'separator' },
-        { label: 'History…', accelerator: 'CmdOrCtrl+Y', click: action('history') },
+        { label: 'History…', accelerator: key('CmdOrCtrl+Y'), click: action('history') },
       ],
     },
     {
@@ -138,8 +141,8 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
     {
       label: 'Layout',
       submenu: [
-        { label: 'Split Right', accelerator: 'CmdOrCtrl+D', click: action('split-right') },
-        { label: 'Split Down', accelerator: 'CmdOrCtrl+Shift+D', click: action('split-down') },
+        { label: 'Split Right', accelerator: key('CmdOrCtrl+D'), click: action('split-right') },
+        { label: 'Split Down', accelerator: key('CmdOrCtrl+Shift+D'), click: action('split-down') },
         { type: 'separator' },
         { label: 'Focus Left', accelerator: 'CmdOrCtrl+Alt+Left', click: action('focus-left') },
         { label: 'Focus Right', accelerator: 'CmdOrCtrl+Alt+Right', click: action('focus-right') },
@@ -161,14 +164,14 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         { label: 'Maximize Pane', accelerator: 'CmdOrCtrl+Alt+Enter', click: action('toggle-zoom') },
         { label: 'Set Section Aside', accelerator: 'CmdOrCtrl+Alt+M', click: action('minimize-pane') },
         { label: 'Bring Back Last Set Aside', accelerator: 'CmdOrCtrl+Alt+Shift+M', click: action('restore-last') },
-        { label: 'Toggle Sidebar', accelerator: 'CmdOrCtrl+B', click: action('toggle-sidebar') },
+        { label: 'Toggle Sidebar', accelerator: key('CmdOrCtrl+B'), click: action('toggle-sidebar') },
       ],
     },
     {
       label: 'View',
       submenu: [
-        { label: 'Find in Terminal', accelerator: 'CmdOrCtrl+F', click: action('find') },
-        { label: 'Clear Terminal', accelerator: 'CmdOrCtrl+K', click: action('clear') },
+        { label: 'Find in Terminal', accelerator: key('CmdOrCtrl+F'), click: action('find') },
+        { label: 'Clear Terminal', accelerator: key('CmdOrCtrl+K'), click: action('clear') },
         { type: 'separator' },
         { label: 'Bigger Text', accelerator: 'CmdOrCtrl+=', click: action('font-bigger') },
         // The same command under the shifted and numpad keys, since one label can
@@ -180,7 +183,8 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         { label: 'Reset Text Size', accelerator: 'CmdOrCtrl+0', click: action('font-reset') },
         { type: 'separator' },
         { role: 'toggleDevTools' },
-        { role: 'reload' },
+        // Off macOS Ctrl+R is now nobody's but the shell's; a stray one must not reload every terminal.
+        { role: 'reload', ...(isMac ? {} : { accelerator: 'F5' }) },
       ],
     },
     {

@@ -330,6 +330,20 @@ export function ensureTerminal(id: string, options: CreateOptions): TerminalHand
   parkingLot().appendChild(host);
   term.open(host);
 
+  // Off macOS the app's shortcuts are Ctrl+Shift, Ctrl+Alt, Ctrl+Tab and Alt+digit (electron/menu.js).
+  // xterm would turn those into escape sequences and swallow them; returning false leaves them to the menu.
+  if (window.api.platform !== 'darwin') {
+    term.attachCustomKeyEventHandler(
+      (event) =>
+        !(
+          (event.ctrlKey && event.shiftKey && !event.key.startsWith('Arrow')) ||
+          (event.ctrlKey && event.altKey) ||
+          (event.ctrlKey && event.key === 'Tab') ||
+          (event.altKey && !event.ctrlKey && /^[1-9]$/.test(event.key))
+        ),
+    );
+  }
+
   /**
    * The right-click menu, raised as an event rather than drawn here.
    *
