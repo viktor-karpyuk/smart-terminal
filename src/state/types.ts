@@ -274,6 +274,12 @@ export interface FilePanel {
   terminalOpen: boolean;
   /** Its terminal, moved out of the folder into a tab of the workbench: the arrow on that tab puts it back. */
   terminalOut?: string | null;
+  /** The project's own session, docked at the right: a normal Claude session that knows the project. */
+  sideSessionId?: string | null;
+  sideOpen?: boolean;
+  sideWidth?: number;
+  /** Its conversation, so it can be continued after a restart. */
+  sideConversation?: string | null;
   /** Its Build window is open, as a tab of its strip: the builds run on this project. */
   buildOpen?: boolean;
   /** How tall, in pixels. Per panel: two folders are not worked on the same way. */
@@ -544,6 +550,10 @@ export interface Settings {
   recordCommandOutput: boolean;
   /** Days a conversation is kept; null keeps everything. Older rows and saved copies are removed. */
   conversationRetentionDays: number | null;
+  /** How far a session sees into the others' history: its project's sessions, or all of them. */
+  sessionHistoryReach?: 'project' | 'all';
+  /** How a project's session works: when asked, or as an agent that acts on its own. */
+  projectSessionMode?: 'onDemand' | 'agent';
   /** Interface appearance. `system` follows the OS setting. */
   theme: 'system' | 'light' | 'dark';
   /**
@@ -901,6 +911,8 @@ export interface IdeHandoffSession {
   id: string;
   /** The folder panel whose terminal it is, so the panel finds it again on the other side. */
   panelId: string;
+  /** Where in the panel: its terminal at the foot, or its project session at the right. */
+  slot?: 'terminal' | 'side';
   ptyId: string | null;
   session: Session;
   screen: string;

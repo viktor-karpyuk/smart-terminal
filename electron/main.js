@@ -59,6 +59,7 @@ const {
 } = require('./extensions');
 const { withCatalog } = require('./extensions');
 const { ScrollbackStore } = require('./scrollback-store');
+const sessionHistory = require('./session-history');
 const { RemoteServer, RecentOutput } = require('./remote-server');
 const { Tailscale } = require('./tailscale');
 const { registry: makeRegistry } = require('./extension-registry');
@@ -350,6 +351,15 @@ const windowByPty = new Map();
  * nothing it said is lost on the way.
  */
 const windowKinds = new Map();
+/*
+ * A project's session: a normal Claude session, opened from a folder's side
+ * stripe, told about its project when it starts and able to ask the IDE what is
+ * open. By session id: { root, mode }. And what the IDE last said it shows.
+ */
+const projectSessions = new Map();
+const ideShowing = new Map();
+/** How far a session sees into the others' history: 'project' or 'all'. */
+let historyReach = 'project';
 const handoffs = new Map();
 const heldPtyOutput = new Map();
 /** Mirrors the renderer's preference, so an adopted session starts recording too. */
@@ -2048,6 +2058,12 @@ function registerIpc() {
       const wanted = String(options.autocompact).trim().toLowerCase();
       if (wanted === 'auto' || /^\d+k?$/.test(wanted)) extraArgs.push('--autocompact', wanted);
     }
+    // A project's session is told what it is for, once, at the end of its system prompt.
+    if (kind === 'claude' && options.project && typeof options.project.root === 'string') {
+      const mode = options.project.mode === 'agent' ? 'agent' : 'onDemand';
+      if (options.sessionId) projectSessions.set(options.sessionId, { root: options.project.root, mode });
+      if (typeof options.project.prompt === 'string' && options.project.prompt.trim()) extraArgs.push('--append-system-prompt', options.project.prompt.slice(0, 8000));
+    }
 
     const result = ptys.create({
       profile,
@@ -2793,6 +2809,7 @@ function registerIpc() {
     // Same reason: the account the advisor spends on is read when it is asked.
     if ('advisorProfileId' in (state.settings ?? {})) advisorProfileId = state.settings.advisorProfileId;
     if ('tellSessions' in (state.settings ?? {})) tellSessions = Boolean(state.settings.tellSessions);
+    if (state.settings?.sessionHistoryReach) historyReach = state.settings.sessionHistoryReach === 'all' ? 'all' : 'project';
     // Written on every change: a crash then costs at most the last few hundred ms.
     db.saveWorkspace(windowId, {
       layout: state.layout,
@@ -3976,6 +3993,15 @@ function registerIpc() {
    * window takes once it has started. A project already in an IDE window is
    * not opened twice: that window comes to the front instead.
    */
+  // What a folder is showing, for its project's session: the file in front and the ones open.
+  ipcMain.on('ide:showing', (_e, { sessionId, active, open } = {}) => {
+    if (typeof sessionId !== 'string' || !sessionId) return;
+    ideShowing.set(sessionId, {
+      active: typeof active === 'string' ? active : null,
+      open: Array.isArray(open) ? open.filter((one) => typeof one === 'string').slice(0, 50) : [],
+    });
+  });
+
   ipcMain.handle('window:open-ide', (event, payload = {}) => {
     const from = windowIdOf(event);
     if (!from || !payload.root || !Array.isArray(payload.panels) || !payload.panels.length) return { ok: false, error: 'Nothing to take out.' };
@@ -4714,6 +4740,26 @@ function startMessaging() {
     onTimelogbook: (request) => (timelogbookService ? timelogbookService.handleSession(request) : { ok: false, error: 'Timelogbook is not running.' }),
     onKubrik: (request) => (kubrikService ? kubrikService.handleSession(request) : { ok: false, error: 'Kubrik OS is not running.' }),
     onTeam: (request) => (teamService ? teamService.handleSession(request) : { ok: false, error: 'This app is not signed in to a company\'s team server.' }),
+    onHistory: (request) => {
+      const id = request.session?.id;
+      const root = projectSessions.get(id)?.root ?? db.getSession(id)?.startCwd ?? null;
+      if (!root && historyReach !== 'all') return { ok: false, error: 'Smart Terminal does not know which project this session is for.' };
+      return sessionHistory.answer(db, { id, root }, historyReach, request);
+    },
+    onIde: (request) => {
+      const id = request.session?.id;
+      const project = projectSessions.get(id);
+      const showing = ideShowing.get(id);
+      const root = project?.root ?? db.getSession(id)?.startCwd ?? null;
+      const lines = [
+        `Project: ${root ?? 'unknown'}`,
+        `How to work: ${project?.mode === 'agent' ? 'as an agent — act on your own within the project, and say what you did' : 'on demand — do what you are asked, and ask before anything beyond it'}`,
+        `History you can read: ${historyReach === 'all' ? 'every session on this machine' : 'the sessions of this project'} (history_sessions, history_search, history_read)`,
+        showing?.active ? `In front: ${showing.active}` : 'In front: no file',
+        showing?.open?.length ? `Open: ${showing.open.join(', ')}` : null,
+      ].filter(Boolean);
+      return { ok: true, text: lines.join('\n') };
+    },
     verifySession: (id, secret) => sessionSecrets.verify(id, secret),
     // Sessions the app knows but is not running. Without this, a message to a
     // session that has ended comes back as "no such session", which is false and

@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { ProjectSessionSide, RightStripe } from './ProjectSession';
 import { BuildMark, buildWords } from './BuildMark';
 import { listenFolderNotice, tellFolder } from '../lib/folderNotice';
 import { belongsTo, onBuildEnded, useModuleBuild } from '../lib/buildStatus';
@@ -478,6 +479,9 @@ export function FilesPanel({ panelId }: { panelId: string }) {
       {/* Its tool windows, docked at its foot: Services, Find, Debug. */}
       <ToolDock panelId={panelId} />
       </div>
+      {/* The project's own session, at the right, and the stripe that opens it. */}
+      <ProjectSessionSide panelId={panelId} />
+      <RightStripe panelId={panelId} />
     </div>
   );
 }

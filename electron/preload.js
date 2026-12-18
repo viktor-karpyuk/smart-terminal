@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('api', {
     giveBack: (payload) => ipcRenderer.invoke('window:return-ide', payload),
     take: () => ipcRenderer.invoke('window:take-handoff'),
     onHandoff: (handler) => on('window:handoff', handler),
+    /** What a folder shows, told to its project's session. */
+    showing: (sessionId, active, open) => ipcRenderer.send('ide:showing', { sessionId, active, open }),
   },
   newWindow: () => ipcRenderer.send('window:new'),
   /** Open the last window that was closed, with everything that was in it. */

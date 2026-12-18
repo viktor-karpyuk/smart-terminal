@@ -190,7 +190,7 @@ const SECTION_KEYS: Record<Section, Array<keyof Settings>> = {
   files: ['fileIcons', 'folderColour', 'folderStyle', 'tree', 'previewScripts'],
   code: ['codeStyle', 'editorFontSize'],
   languages: ['languageConfig', 'languagesOff'],
-  sessions: ['askSessionName', 'nameMaxChars', 'sessionMessaging', 'sessionSuggestions', 'sessionAlerts', 'tellSessions', 'autocompact', 'advisorProfileId'],
+  sessions: ['projectSessionMode', 'sessionHistoryReach', 'askSessionName', 'nameMaxChars', 'sessionMessaging', 'sessionSuggestions', 'sessionAlerts', 'tellSessions', 'autocompact', 'advisorProfileId'],
   resources: ['limitCores', 'limitMemoryGb', 'maxRunningClaude', 'pauseOnMinimize', 'scrollback', 'hibernateMinutes'],
   conversations: ['recordConversations', 'recordCommandOutput'],
 };
@@ -1448,6 +1448,15 @@ function SessionsSection() {
           checked={settings.askSessionName}
           onChange={(askSessionName) => updateSettings({ askSessionName })}
         />
+      </Group>
+
+      <Group title="Project session" hint="The session at the right of a project — a normal session that knows what is open in the IDE and can read the other sessions' history.">
+        <Row label="How it works" hint={settings.projectSessionMode === 'agent' ? 'Acts on its own within the project, keeps going until done, and is told when a build fails. Pushing or publishing still asks.' : 'Does what it is asked, and asks before anything beyond it.'}>
+          <Segmented value={settings.projectSessionMode ?? 'onDemand'} options={[['onDemand', 'On demand'], ['agent', 'Agent']]} onChange={(projectSessionMode) => updateSettings({ projectSessionMode })} />
+        </Row>
+        <Row label="History it can read" hint="What every session sees with history_sessions, history_search and history_read. All of it stays on this machine.">
+          <Segmented value={settings.sessionHistoryReach ?? 'project'} options={[['project', "This project's sessions"], ['all', 'Every session']]} onChange={(sessionHistoryReach) => updateSettings({ sessionHistoryReach })} />
+        </Row>
       </Group>
 
       <Group title="Names">

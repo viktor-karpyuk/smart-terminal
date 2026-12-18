@@ -72,6 +72,7 @@ import {
 import { NAME_MAX_DEFAULT, sessionLabel } from '../lib/labels';
 import { mediaKind } from '../lib/media';
 import { setLanguageRules } from '../lib/languages/host';
+import { onBuildEnded } from '../lib/buildStatus';
 
 /** Panels whose terminal is being started, so a second press cannot start another. */
 const openingTerminal = new Set<string>();
@@ -106,6 +107,8 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultProfileId: null,
   recordConversations: true,
   conversationRetentionDays: null,
+  sessionHistoryReach: 'project',
+  projectSessionMode: 'onDemand',
   recordCommandOutput: true,
   autocompact: '',
   limitPattern:
@@ -1225,7 +1228,7 @@ export const useStore = create<State>((set, get) => ({
         // a fresh shell, instead of showing a slot with nothing behind it.
         // A search is not restored either: a folder that opens into the middle of
         // one nobody remembers making is a folder that looks empty.
-        .map((panel) => [panel.id, panel.kind === 'files' ? { ...panel, terminalId: null, find: '' } : panel.kind === 'extension' ? { ...panel, term: undefined } : panel]),
+        .map((panel) => [panel.id, panel.kind === 'files' ? { ...panel, terminalId: null, sideSessionId: null, find: '' } : panel.kind === 'extension' ? { ...panel, term: undefined } : panel]),
     );
     // What each extension panel asked to be given back, handed to its frame when the frame says it is ready.
     for (const panel of Object.values(basePanels)) {
@@ -5304,6 +5307,8 @@ async function spawnInto(
     resumeCommand?: boolean;
     /** Where the session first opened, as a second place to look for its conversation. */
     startCwd?: string;
+    /** A project's session: what it is told about its project when it starts. */
+    project?: { root: string; mode: 'onDemand' | 'agent'; prompt: string } | null;
   },
 ) {
   const { sessionId, profile, kind, cwd, customTitle } = args;
@@ -5391,6 +5396,7 @@ async function spawnInto(
           : {}),
       // A copy: the old conversation is read, and this one is written under the new id above.
       ...(args.forkFrom && claudeSessionId && !args.resumeSessionId ? { forkFrom: args.forkFrom } : {}),
+      ...(args.project ? { project: args.project } : {}),
     });
     /*
      * The tab may be gone: starting takes a moment, and closing one that says
@@ -5520,13 +5526,15 @@ function bundleOf(panelId: string) {
   const docked = (panel.dockTools ?? []).map((id) => state.panels[id]).filter((one): one is Panel => Boolean(one));
   // The terminal docked under it, still running; one taken out into the workbench as a tab of its own stays there.
   const shellId = panel.terminalId && !panel.terminalOut && state.sessions[panel.terminalId] ? panel.terminalId : null;
-  const sessions: IdeHandoffSession[] = shellId
-    ? [{ id: shellId, panelId, ptyId: state.sessions[shellId].ptyId, session: state.sessions[shellId], screen: screenOf(shellId) }]
-    : [];
+  const sideId = panel.sideSessionId && state.sessions[panel.sideSessionId] ? panel.sideSessionId : null;
+  const sessions: IdeHandoffSession[] = [
+    ...(shellId ? [{ id: shellId, panelId, slot: 'terminal' as const, ptyId: state.sessions[shellId].ptyId, session: state.sessions[shellId], screen: screenOf(shellId) }] : []),
+    ...(sideId ? [{ id: sideId, panelId, slot: 'side' as const, ptyId: state.sessions[sideId].ptyId, session: state.sessions[sideId], screen: screenOf(sideId) }] : []),
+  ];
   const buffers = panel.open
     .map((path) => state.buffers[path])
     .filter((buffer): buffer is Buffer => Boolean(buffer && !buffer.loading && buffer.text !== buffer.savedText));
-  const moved: FilePanel = { ...panel, terminalId: shellId, terminalOut: shellId ? panel.terminalOut ?? null : null };
+  const moved: FilePanel = { ...panel, terminalId: shellId, terminalOut: shellId ? panel.terminalOut ?? null : null, sideSessionId: sideId };
   return { panel: moved, panels: [moved, ...docked], buffers, sessions };
 }
 
@@ -5621,7 +5629,7 @@ function applyHandoff(handoff: IdeHandoff) {
     // Each terminal back under the folder it belonged to: a window's boot leaves a folder's terminal empty.
     for (const one of handoff.sessions) {
       const owner = panels[one.panelId];
-      if (owner?.kind === 'files') panels[one.panelId] = { ...owner, terminalId: one.id };
+      if (owner?.kind === 'files') panels[one.panelId] = one.slot === 'side' ? { ...owner, sideSessionId: one.id } : { ...owner, terminalId: one.id };
     }
     let layout = prev.layout;
     let activeLeafId = prev.activeLeafId;
@@ -5643,3 +5651,74 @@ function applyHandoff(handoff: IdeHandoff) {
   for (const panel of arriving) if (panel.kind === 'files') void useStore.getState().followFolderGit(panel.id);
   schedulePersist(() => useStore.getState());
 }
+
+/* ---------- A project's own session, at the right of its folder ---------- */
+
+/** What a project's session is told when it starts: what it is for, what it can see, and how to work. */
+function projectPrompt(root: string, projectFile: string | null | undefined, mode: 'onDemand' | 'agent', reach: 'project' | 'all') {
+  return [
+    `You are the session of the project at ${root}${projectFile ? ` (opened from ${projectFile})` : ''}, docked beside it in Smart Terminal's IDE.`,
+    'You are a normal session. What is different is what you can see:',
+    '- ide_context: the file in front and the files open in the IDE right now. Ask it before acting on "this file" or "the open one".',
+    `- history_sessions, history_search, history_read: the other sessions this machine has kept — ${reach === 'all' ? 'every one of them' : "this project's"} — what was asked, answered and run in them. Look there for earlier work, decisions and failures before redoing anything, and say which session you found it in.`,
+    mode === 'agent'
+      ? 'How to work: as an agent. Take the next step on your own within this project and keep going until the task is done; say what you did as you go. Build failures in this project are sent to you: look at why and fix them. Anything that publishes outside this machine — pushing, opening a pull request, deploying — still needs the person to say yes.'
+      : 'How to work: on demand. Do what you are asked; ask before going beyond it.',
+  ].join('\n');
+}
+
+/** Open the project's session at the right of a folder, start it, or put it away. `fresh` starts a new conversation instead of continuing the last. */
+export async function toggleProjectSession(panelId: string, { fresh = false }: { fresh?: boolean } = {}) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files' || !panel.root) return;
+  const live = panel.sideSessionId && state.sessions[panel.sideSessionId];
+  if (live && !fresh) {
+    state.patchPanel(panelId, { sideOpen: !panel.sideOpen });
+    return;
+  }
+  if (live && fresh) state.closeSession(panel.sideSessionId!);
+  const profile = state.profiles.find((p) => p.id === state.settings.defaultProfileId) ?? state.profiles[0];
+  if (!profile) return;
+  const mode = state.settings.projectSessionMode ?? 'onDemand';
+  const reach = state.settings.sessionHistoryReach ?? 'project';
+  const sessionId = crypto.randomUUID();
+  const resume = !fresh && panel.sideConversation ? panel.sideConversation : undefined;
+  state.patchPanel(panelId, { sideSessionId: sessionId, sideOpen: true });
+  await spawnInto(useStore.setState as never, useStore.getState, {
+    sessionId,
+    profile,
+    kind: 'claude',
+    cwd: panel.root,
+    customTitle: null,
+    ...(resume ? { resumeSessionId: resume } : {}),
+    autopilot: mode === 'agent',
+    project: { root: panel.root, mode, prompt: projectPrompt(panel.root, panel.projectFile, mode, reach) },
+  });
+  const started = useStore.getState().sessions[sessionId];
+  if (started?.claudeSessionId) useStore.getState().patchPanel(panelId, { sideConversation: started.claudeSessionId });
+  tellShowing(panelId);
+}
+
+/** Tell a folder's project session what the folder shows: the file in front, the files open. */
+export function tellShowing(panelId: string) {
+  const panel = useStore.getState().panels[panelId];
+  if (!panel || panel.kind !== 'files' || !panel.sideSessionId) return;
+  window.api.ideWindow.showing(panel.sideSessionId, panel.active ?? null, panel.open ?? []);
+}
+
+// An agent hears about a build that failed in its project, without being asked to look.
+onBuildEnded((task) => {
+  if (task.status !== 'failed') return;
+  const state = useStore.getState();
+  if ((state.settings.projectSessionMode ?? 'onDemand') !== 'agent') return;
+  for (const panel of Object.values(state.panels)) {
+    if (panel.kind !== 'files' || !panel.root || !panel.sideSessionId) continue;
+    const session = state.sessions[panel.sideSessionId];
+    if (!session?.ptyId || !(task.cwd === panel.root || task.cwd.startsWith(`${panel.root}/`))) continue;
+    const sideId = panel.sideSessionId;
+    const what = `The build "${task.title}"${task.module ? ` of ${task.module}` : ''} failed${task.error ? `: ${task.error}` : ''} (${task.command}, in ${task.cwd}). Find out why and fix it.`;
+    state.sendInput(sideId, what);
+    window.setTimeout(() => useStore.getState().sendInput(sideId, '\r'), 150);
+  }
+});
