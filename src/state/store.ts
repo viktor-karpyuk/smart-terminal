@@ -1228,7 +1228,7 @@ export const useStore = create<State>((set, get) => ({
         // a fresh shell, instead of showing a slot with nothing behind it.
         // A search is not restored either: a folder that opens into the middle of
         // one nobody remembers making is a folder that looks empty.
-        .map((panel) => [panel.id, panel.kind === 'files' ? { ...panel, terminalId: null, sideSessionId: null, find: '' } : panel.kind === 'extension' ? { ...panel, term: undefined } : panel]),
+        .map((panel) => [panel.id, panel.kind === 'files' ? { ...panel, terminalId: null, sideSessionId: null, sideSessions: [], find: '' } : panel.kind === 'extension' ? { ...panel, term: undefined } : panel]),
     );
     // What each extension panel asked to be given back, handed to its frame when the frame says it is ready.
     for (const panel of Object.values(basePanels)) {
@@ -5526,15 +5526,16 @@ function bundleOf(panelId: string) {
   const docked = (panel.dockTools ?? []).map((id) => state.panels[id]).filter((one): one is Panel => Boolean(one));
   // The terminal docked under it, still running; one taken out into the workbench as a tab of its own stays there.
   const shellId = panel.terminalId && !panel.terminalOut && state.sessions[panel.terminalId] ? panel.terminalId : null;
-  const sideId = panel.sideSessionId && state.sessions[panel.sideSessionId] ? panel.sideSessionId : null;
+  const sideIds = sideSessionsOf(panel, state.sessions);
+  const sideId = panel.sideSessionId && sideIds.includes(panel.sideSessionId) ? panel.sideSessionId : (sideIds[0] ?? null);
   const sessions: IdeHandoffSession[] = [
     ...(shellId ? [{ id: shellId, panelId, slot: 'terminal' as const, ptyId: state.sessions[shellId].ptyId, session: state.sessions[shellId], screen: screenOf(shellId) }] : []),
-    ...(sideId ? [{ id: sideId, panelId, slot: 'side' as const, ptyId: state.sessions[sideId].ptyId, session: state.sessions[sideId], screen: screenOf(sideId) }] : []),
+    ...sideIds.map((id) => ({ id, panelId, slot: 'side' as const, ptyId: state.sessions[id].ptyId, session: state.sessions[id], screen: screenOf(id) })),
   ];
   const buffers = panel.open
     .map((path) => state.buffers[path])
     .filter((buffer): buffer is Buffer => Boolean(buffer && !buffer.loading && buffer.text !== buffer.savedText));
-  const moved: FilePanel = { ...panel, terminalId: shellId, terminalOut: shellId ? panel.terminalOut ?? null : null, sideSessionId: sideId };
+  const moved: FilePanel = { ...panel, terminalId: shellId, terminalOut: shellId ? panel.terminalOut ?? null : null, sideSessionId: sideId, sideSessions: sideIds };
   return { panel: moved, panels: [moved, ...docked], buffers, sessions };
 }
 
@@ -5629,7 +5630,11 @@ function applyHandoff(handoff: IdeHandoff) {
     // Each terminal back under the folder it belonged to: a window's boot leaves a folder's terminal empty.
     for (const one of handoff.sessions) {
       const owner = panels[one.panelId];
-      if (owner?.kind === 'files') panels[one.panelId] = one.slot === 'side' ? { ...owner, sideSessionId: one.id } : { ...owner, terminalId: one.id };
+      if (owner?.kind !== 'files') continue;
+      if (one.slot === 'side') {
+        const list = [...new Set([...(owner.sideSessions ?? []), one.id])];
+        panels[one.panelId] = { ...owner, sideSessions: list, sideSessionId: owner.sideSessionId && list.includes(owner.sideSessionId) ? owner.sideSessionId : one.id };
+      } else panels[one.panelId] = { ...owner, terminalId: one.id };
     }
     let layout = prev.layout;
     let activeLeafId = prev.activeLeafId;
@@ -5667,44 +5672,146 @@ function projectPrompt(root: string, projectFile: string | null | undefined, mod
   ].join('\n');
 }
 
-/** Open the project's session at the right of a folder, start it, or put it away. `fresh` starts a new conversation instead of continuing the last. */
+/** The sessions docked in a folder that are still there, in order. */
+export function sideSessionsOf(panel: FilePanel, sessions: Record<string, Session>): string[] {
+  const ids = [...(panel.sideSessions ?? []), ...(panel.sideSessionId ? [panel.sideSessionId] : [])];
+  return [...new Set(ids)].filter((id) => sessions[id]);
+}
+
+function patchFolder(panelId: string, patch: Partial<FilePanel>) {
+  useStore.getState().patchPanel(panelId, patch);
+}
+
+/** The Sessions tool window: shown or put away. Opening it with nothing in it offers to start or continue one. */
 export async function toggleProjectSession(panelId: string, { fresh = false }: { fresh?: boolean } = {}) {
   const state = useStore.getState();
   const panel = state.panels[panelId];
   if (!panel || panel.kind !== 'files' || !panel.root) return;
-  const live = panel.sideSessionId && state.sessions[panel.sideSessionId];
-  if (live && !fresh) {
-    state.patchPanel(panelId, { sideOpen: !panel.sideOpen });
+  if (fresh) {
+    await startProjectSession(panelId);
     return;
   }
-  if (live && fresh) state.closeSession(panel.sideSessionId!);
+  const live = sideSessionsOf(panel, state.sessions);
+  if (!live.length && !(panel.sideKept ?? []).length && !panel.sideOpen) {
+    await startProjectSession(panelId);
+    return;
+  }
+  patchFolder(panelId, { sideOpen: !panel.sideOpen, ...(live.length && !live.includes(panel.sideSessionId ?? '') ? { sideSessionId: live[0] } : {}) });
+}
+
+/**
+ * A new session for the project, docked in its folder: in a group when one is
+ * given, continuing a conversation when one is given.
+ */
+export async function startProjectSession(panelId: string, { groupId = null, resume }: { groupId?: string | null; resume?: string } = {}) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files' || !panel.root) return;
   const profile = state.profiles.find((p) => p.id === state.settings.defaultProfileId) ?? state.profiles[0];
   if (!profile) return;
   const mode = state.settings.projectSessionMode ?? 'onDemand';
   const reach = state.settings.sessionHistoryReach ?? 'project';
   const sessionId = crypto.randomUUID();
-  const resume = !fresh && panel.sideConversation ? panel.sideConversation : undefined;
-  state.patchPanel(panelId, { sideSessionId: sessionId, sideOpen: true });
+  patchFolder(panelId, { sideSessions: [...sideSessionsOf(panel, state.sessions), sessionId], sideSessionId: sessionId, sideOpen: true });
   await spawnInto(useStore.setState as never, useStore.getState, {
     sessionId,
     profile,
     kind: 'claude',
     cwd: panel.root,
     customTitle: null,
+    groupId,
     ...(resume ? { resumeSessionId: resume } : {}),
     autopilot: mode === 'agent',
     project: { root: panel.root, mode, prompt: projectPrompt(panel.root, panel.projectFile, mode, reach) },
   });
   const started = useStore.getState().sessions[sessionId];
-  if (started?.claudeSessionId) useStore.getState().patchPanel(panelId, { sideConversation: started.claudeSessionId });
+  if (started?.claudeSessionId) {
+    const now = useStore.getState().panels[panelId];
+    if (now?.kind === 'files') {
+      const kept = (now.sideKept ?? []).filter((one) => one.conversation !== started.claudeSessionId);
+      patchFolder(panelId, { sideConversation: started.claudeSessionId, sideKept: [{ conversation: started.claudeSessionId, title: null, groupId }, ...kept].slice(0, 12) });
+    }
+  }
+  if (groupId) applyGroupAppearance(useStore.getState);
   tellShowing(panelId);
+}
+
+/** Put a session docked here in front. */
+export function showSideSession(panelId: string, sessionId: string) {
+  patchFolder(panelId, { sideSessionId: sessionId, sideOpen: true });
+  useStore.getState().markActivity?.(sessionId);
+}
+
+/** Close one of the folder's sessions; the next one takes the front. */
+export function closeSideSession(panelId: string, sessionId: string) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files') return;
+  state.requestClose(sessionId);
+  // Asked about first when it is running; gone from the list once it is gone.
+  const tidy = () => {
+    const now = useStore.getState();
+    const current = now.panels[panelId];
+    if (!current || current.kind !== 'files') return;
+    const left = sideSessionsOf(current, now.sessions);
+    patchFolder(panelId, { sideSessions: left, sideSessionId: left.includes(current.sideSessionId ?? '') ? current.sideSessionId : (left[0] ?? null) });
+  };
+  tidy();
+  window.setTimeout(tidy, 400);
+}
+
+/** A session from the workbench, brought into the folder: its tab goes, it is docked here. */
+export function bringIntoSide(panelId: string, sessionId: string) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files' || !state.sessions[sessionId]) return;
+  useStore.setState((prev) => {
+    const layout = removeTab(prev.layout, sessionId);
+    const leaves = allLeaves(layout);
+    return {
+      layout,
+      activeLeafId: leaves.some((leaf) => leaf.id === prev.activeLeafId) ? prev.activeLeafId : (leaves[0]?.id ?? ''),
+      minimized: prev.minimized.filter((entry) => entry.sessionId !== sessionId),
+    };
+  });
+  patchFolder(panelId, { sideSessions: [...sideSessionsOf(panel, state.sessions), sessionId], sideSessionId: sessionId, sideOpen: true });
+  tellShowing(panelId);
+}
+
+/** And back out: a tab of the workbench again, in the pane in front. */
+export function sendToWorkbench(panelId: string, sessionId: string) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files') return;
+  const left = sideSessionsOf(panel, state.sessions).filter((id) => id !== sessionId);
+  patchFolder(panelId, { sideSessions: left, sideSessionId: left[0] ?? null });
+  useStore.setState((prev) => {
+    const leafId = findLeaf(prev.layout, prev.activeLeafId) ? prev.activeLeafId : (allLeaves(prev.layout)[0]?.id ?? '');
+    return { layout: insertTab(prev.layout, leafId, sessionId), activeLeafId: leafId };
+  });
+  schedulePersist(() => useStore.getState());
+}
+
+/** A group made of sessions docked in a folder. Not `createGroup`, which gathers its members into a pane of their own. */
+export function groupSideSessions(sessionIds: string[], name: string) {
+  const id = crypto.randomUUID();
+  const used = new Set(useStore.getState().groups.map((g) => g.color));
+  const color = GROUP_COLORS.find((c) => !used.has(c)) ?? GROUP_COLORS[0];
+  useStore.setState((state) => ({
+    groups: [...state.groups, { id, name, color, fontSize: null, collapsed: false, arrangement: 'tabs' as const }],
+    sessions: withGroup(state.sessions, sessionIds, id),
+  }));
+  window.api.groups.save(useStore.getState().groups);
+  applyGroupAppearance(useStore.getState);
+  schedulePersist(() => useStore.getState());
+  return id;
 }
 
 /** Tell a folder's project session what the folder shows: the file in front, the files open. */
 export function tellShowing(panelId: string) {
   const panel = useStore.getState().panels[panelId];
-  if (!panel || panel.kind !== 'files' || !panel.sideSessionId) return;
-  window.api.ideWindow.showing(panel.sideSessionId, panel.active ?? null, panel.open ?? []);
+  if (!panel || panel.kind !== 'files') return;
+  for (const id of panel.sideSessions ?? []) window.api.ideWindow.showing(id, panel.active ?? null, panel.open ?? []);
 }
 
 // An agent hears about a build that failed in its project, without being asked to look.

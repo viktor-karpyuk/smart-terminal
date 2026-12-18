@@ -280,6 +280,13 @@ export interface FilePanel {
   sideWidth?: number;
   /** Its conversation, so it can be continued after a restart. */
   sideConversation?: string | null;
+  /** Every session docked in the folder's Sessions tool window; `sideSessionId` is the one in front. */
+  sideSessions?: string[];
+  /** Where the Sessions tool window docks: at the right, or along the foot. */
+  sidePlace?: 'right' | 'bottom';
+  sideHeight?: number;
+  /** The conversations it had, so a restart can offer them back. */
+  sideKept?: Array<{ conversation: string; title: string | null; groupId: string | null }>;
   /** Its Build window is open, as a tab of its strip: the builds run on this project. */
   buildOpen?: boolean;
   /** How tall, in pixels. Per panel: two folders are not worked on the same way. */

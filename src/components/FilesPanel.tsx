@@ -476,11 +476,13 @@ export function FilesPanel({ panelId }: { panelId: string }) {
         )}
       </div>
       </div>
+      {/* The project's sessions, when they dock along the foot. */}
+      <ProjectSessionSide panelId={panelId} place="bottom" />
       {/* Its tool windows, docked at its foot: Services, Find, Debug. */}
       <ToolDock panelId={panelId} />
       </div>
-      {/* The project's own session, at the right, and the stripe that opens it. */}
-      <ProjectSessionSide panelId={panelId} />
+      {/* The project's sessions at the right, and the stripe with one button for each. */}
+      <ProjectSessionSide panelId={panelId} place="right" />
       <RightStripe panelId={panelId} />
     </div>
   );

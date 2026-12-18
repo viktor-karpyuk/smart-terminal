@@ -2062,7 +2062,19 @@ function registerIpc() {
     if (kind === 'claude' && options.project && typeof options.project.root === 'string') {
       const mode = options.project.mode === 'agent' ? 'agent' : 'onDemand';
       if (options.sessionId) projectSessions.set(options.sessionId, { root: options.project.root, mode });
-      if (typeof options.project.prompt === 'string' && options.project.prompt.trim()) extraArgs.push('--append-system-prompt', options.project.prompt.slice(0, 8000));
+      // Through a file: the launch line is typed into a shell, and a prompt with new lines and apostrophes in it
+      // does not survive being quoted for one.
+      if (typeof options.project.prompt === 'string' && options.project.prompt.trim()) {
+        try {
+          const dir = path.join(app.getPath('userData'), 'project-prompts');
+          fs.mkdirSync(dir, { recursive: true });
+          const file = path.join(dir, `${String(options.sessionId || randomUUID()).replace(/[^\w-]/g, '')}.txt`);
+          fs.writeFileSync(file, options.project.prompt.slice(0, 8000));
+          extraArgs.push('--append-system-prompt-file', file);
+        } catch (error) {
+          console.log(`[project-session] could not write its prompt: ${error.message}`);
+        }
+      }
     }
 
     const result = ptys.create({

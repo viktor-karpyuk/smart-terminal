@@ -5906,3 +5906,15 @@ body.is-col-resizing { cursor: col-resize; user-select: none; }
 .project-side-chip.is-agent { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--text); }
 .project-side-body { flex: 1; min-height: 0; display: flex; }
 .project-side-body > * { flex: 1; min-width: 0; }
+/* One button per docked session, by group. */
+.side-stripe-item { display: flex; flex-direction: column; }
+.side-stripe-divider { display: block; height: 1px; margin: 4px 8px; background: var(--border); }
+.tool-rail.is-right .activity.tool-window[data-grouped]::after { content: ''; position: absolute; right: -4px; top: 8px; bottom: 8px; width: 3px; border-radius: 2px; background: var(--group); }
+.side-menu { display: grid; min-width: 240px; padding: 4px; }
+.side-swatch { display: inline-block; width: 9px; height: 9px; margin-right: 7px; border-radius: 2px; vertical-align: 0; }
+.project-side.is-bottom { width: auto; border-left: 0; border-top: 1px solid var(--border); flex: none; }
+.project-side-resizer.is-bottom { left: 0; right: 0; top: -3px; bottom: auto; width: auto; height: 6px; cursor: row-resize; }
+.project-side-chip.is-button { border: 0; cursor: pointer; }
+.project-side-chip.is-button:hover { color: var(--text); }
+.project-side-chip.is-group { background: color-mix(in srgb, var(--group) 22%, transparent); color: var(--text); }
+.project-side-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--text-dim); padding: 20px; text-align: center; }
