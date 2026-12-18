@@ -1743,7 +1743,10 @@ input[type='checkbox'] { accent-color: var(--accent); }
 .confirm p { margin: 0; font-size: var(--fs-md); line-height: 1.5; color: var(--text-dim); }
 /* The half of a confirmation that cannot be undone, said in the colour that means so. */
 .confirm p.confirm-warn { color: var(--warn); }
-.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+.confirm-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding-top: 4px; }
+.confirm-dont-ask { margin-right: auto; display: inline-flex; align-items: center; gap: 6px; flex: none; white-space: nowrap; font-size: var(--fs-sm); color: var(--text-dim); }
+/* Every input has the text-field look (padding, border, full width); a checkbox wants none of it. */
+.confirm-dont-ask input { width: auto; margin: 0; padding: 0; border: 0; flex: none; }
 
 .usage-error { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); border-radius: var(--r-lg); background: var(--bg-panel); }
 .usage-error-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-md); color: var(--danger); }

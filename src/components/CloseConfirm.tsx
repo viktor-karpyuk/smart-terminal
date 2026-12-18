@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
 import { sessionLabel } from '../lib/labels';
@@ -24,20 +25,60 @@ export function CloseConfirm() {
     return ids.length > 0 && ids.every((id) => s.sessions[id]?.kind !== 'claude');
   });
 
+  const updateSettings = useStore((s) => s.updateSettings);
+  const [dontAsk, setDontAsk] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  // Read while rendering the dialog's first frame, before its button takes focus: typing goes back there after.
+  const before = useRef<HTMLElement | null>(null);
+  if (pending && !box.current) before.current = document.activeElement as HTMLElement | null;
+  const close = () => {
+    if (dontAsk) updateSettings({ askBeforeClosing: false });
+    confirmClose();
+  };
+
+  // Enter closes, Escape keeps, the arrows move between the two buttons.
+  useEffect(() => {
+    if (!pending) return;
+    setDontAsk(false);
+    const back = before.current;
+    const onKey = (event: KeyboardEvent) => {
+      const buttons = [...(box.current?.querySelectorAll<HTMLButtonElement>('.confirm-actions button') ?? [])];
+      if (event.key === 'Escape') cancelClose();
+      else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        buttons[(at + (event.key === 'ArrowLeft' ? buttons.length - 1 : 1)) % buttons.length]?.focus();
+      } else if (event.key === 'Enter' && !(event.target instanceof HTMLButtonElement)) buttons.at(-1)?.click();
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      if (back?.isConnected) back.focus();
+    };
+  }, [pending, cancelClose]);
+
   if (!pending) return null;
   return (
     <div className="modal-backdrop" onMouseDown={cancelClose}>
-      <div className="confirm" onMouseDown={(event) => event.stopPropagation()}>
+      <div className="confirm" ref={box} onMouseDown={(event) => event.stopPropagation()}>
         {pending.groupId ? (
           <GroupBody groupId={pending.groupId} sessionIds={pending.sessionIds} />
         ) : (
           <SessionBody sessionId={pending.sessionIds[0]} />
         )}
         <div className="confirm-actions">
-          <button className="ghost-btn" onClick={cancelClose} autoFocus>
+          {!pending.groupId && (
+            <label className="confirm-dont-ask">
+              <input type="checkbox" checked={dontAsk} onChange={(event) => setDontAsk(event.target.checked)} />
+              Don't ask again
+            </label>
+          )}
+          <button className="ghost-btn" onClick={cancelClose}>
             Keep {pending.sessionIds.length > 1 ? 'them' : 'it'}
           </button>
-          <button className="danger-btn" onClick={confirmClose}>
+          <button className="danger-btn" onClick={close} autoFocus>
             {pending.groupId
               ? `Close ${pending.sessionIds.length} session${pending.sessionIds.length === 1 ? '' : 's'}`
               : onlyShells

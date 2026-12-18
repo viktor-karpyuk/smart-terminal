@@ -190,7 +190,7 @@ const SECTION_KEYS: Record<Section, Array<keyof Settings>> = {
   files: ['fileIcons', 'folderColour', 'folderStyle', 'tree', 'previewScripts'],
   code: ['codeStyle', 'editorFontSize'],
   languages: ['languageConfig', 'languagesOff'],
-  sessions: ['askSessionName', 'nameMaxChars', 'sessionMessaging', 'sessionSuggestions', 'sessionAlerts', 'tellSessions', 'autocompact', 'advisorProfileId'],
+  sessions: ['askSessionName', 'askBeforeClosing', 'nameMaxChars', 'sessionMessaging', 'sessionSuggestions', 'sessionAlerts', 'tellSessions', 'autocompact', 'advisorProfileId'],
   resources: ['limitCores', 'limitMemoryGb', 'maxRunningClaude', 'pauseOnMinimize', 'scrollback', 'hibernateMinutes'],
   conversations: ['recordConversations', 'recordCommandOutput'],
 };
@@ -1447,6 +1447,15 @@ function SessionsSection() {
           hint="Otherwise the app names it. Its name is still offered as the suggestion."
           checked={settings.askSessionName}
           onChange={(askSessionName) => updateSettings({ askSessionName })}
+        />
+      </Group>
+
+      <Group title="Closing">
+        <Toggle
+          label="Ask before closing a session"
+          hint="Closing a whole group is always asked about."
+          checked={settings.askBeforeClosing}
+          onChange={(askBeforeClosing) => updateSettings({ askBeforeClosing })}
         />
       </Group>
 

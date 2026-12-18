@@ -503,6 +503,8 @@ export interface Settings {
    * was for anybody who does not care.
    */
   askSessionName: boolean;
+  /** Ask before closing a running session. Groups are always asked about. */
+  askBeforeClosing: boolean;
   /** At most this many characters of a name on a tab or in a list; the whole name is in its tooltip. */
   nameMaxChars: number;
   /**

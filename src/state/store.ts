@@ -81,6 +81,7 @@ export const DEFAULT_SETTINGS: Settings = {
   // editors change size the first time they run a build that has this in it.
   editorFontSize: 12.5,
   askSessionName: true,
+  askBeforeClosing: true,
   nameMaxChars: NAME_MAX_DEFAULT,
   previewScripts: false,
   fontFamily: '"JetBrains Mono", "SF Mono", Menlo, "Fira Code", ui-monospace, monospace',
@@ -5043,8 +5044,8 @@ export const useStore = create<State>((set, get) => ({
   requestClose(sessionId) {
     const session = get().sessions[sessionId];
     if (!session) return;
-    // A finished session has nothing left to lose, so it just goes.
-    if (session.status === 'exited') {
+    // A finished session has nothing left to lose, so it just goes; so does any, once asked not to ask.
+    if (session.status === 'exited' || !get().settings.askBeforeClosing) {
       get().closeSession(sessionId);
       return;
     }
