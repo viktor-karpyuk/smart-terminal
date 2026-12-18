@@ -1744,7 +1744,8 @@ function createWindow(windowId = randomUUID(), bounds = null) {
       kubeStreamOwners.delete(streamId);
     }
     // A window the app took down on its way out is meant to come back next launch.
-    if (isQuitting) return;
+    // Off macOS closing the last window is how the app is quit, and this runs before before-quit could say so.
+    if (isQuitting || (process.platform !== 'darwin' && windows.size === 0)) return;
     /*
      * Closing a window ends its sessions; they are not coming back with it.
      *

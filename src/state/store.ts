@@ -986,6 +986,8 @@ function landingLeaf(layout: LayoutNode, wanted?: string | null): string | null 
   return allLeaves(layout)[0]?.id ?? null;
 }
 
+const resizeTimers = new Map<string, number>();
+
 function schedulePersist(get: () => State) {
   window.clearTimeout(persistTimer);
   persistTimer = window.setTimeout(() => {
@@ -3420,8 +3422,14 @@ export const useStore = create<State>((set, get) => ({
   },
 
   notifyResize(sessionId, cols, rows) {
-    const session = get().sessions[sessionId];
-    if (session?.ptyId) window.api.pty.resize(session.ptyId, cols, rows);
+    // Claude Code clears and redraws its whole conversation on every resize, so a dragged
+    // divider sends the last size once it settles instead of one per column crossed.
+    window.clearTimeout(resizeTimers.get(sessionId));
+    resizeTimers.set(sessionId, window.setTimeout(() => {
+      resizeTimers.delete(sessionId);
+      const session = get().sessions[sessionId];
+      if (session?.ptyId) window.api.pty.resize(session.ptyId, cols, rows);
+    }, 150));
   },
 
   markActivity(sessionId) {
@@ -5412,6 +5420,9 @@ async function spawnInto(
         },
       },
     }));
+    // The terminal may have been sized while the pty was starting, and that resize had no pty to reach.
+    const sized = getTerminal(sessionId)?.term;
+    if (sized) window.api.pty.resize(result.id, sized.cols, sized.rows);
     // A session that was left on autopilot comes back on it. The pty has to exist
     // first — there is nothing to watch until then.
     if (args.autopilot) window.api.pty.autopilot(sessionId, true);
