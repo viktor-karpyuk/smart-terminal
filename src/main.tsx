@@ -36,6 +36,27 @@ if (import.meta.env.DEV) {
   };
 }
 
+/*
+ * Animations stop when nobody can see them. A spinner or a busy pulse keeps
+ * the compositor producing a frame every vsync for as long as it runs, and a
+ * workbench with a dozen sessions working has a dozen of them — in a window
+ * that is minimized or behind another app as much as in front. Hidden, every
+ * animation pauses; out of focus, the busy pulses do (the dots keep their
+ * colour, so what is working still shows).
+ */
+function followWindowState() {
+  const root = document.documentElement;
+  const update = () => {
+    root.classList.toggle('is-window-hidden', document.visibilityState === 'hidden');
+    root.classList.toggle('is-window-blurred', !document.hasFocus());
+  };
+  document.addEventListener('visibilitychange', update);
+  window.addEventListener('focus', update);
+  window.addEventListener('blur', update);
+  update();
+}
+followWindowState();
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

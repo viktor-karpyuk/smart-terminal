@@ -205,6 +205,18 @@ class Database {
         UNIQUE (session_id, seq)
       );
 
+      -- How far each session's transcript has been read into transcript_chunks:
+      -- the byte offset and the rows written by then. Without it every launch
+      -- read and parsed every transcript from its first byte to find the four
+      -- rows that were new — seconds of the main process for one long session.
+      CREATE TABLE IF NOT EXISTS transcript_progress (
+        session_id    TEXT PRIMARY KEY,
+        file          TEXT NOT NULL,
+        offset        INTEGER NOT NULL,
+        rows          INTEGER NOT NULL,
+        with_commands INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS session_messages (
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
         from_session  TEXT NOT NULL,
@@ -978,12 +990,35 @@ class Database {
    * name. `forgetTranscript` is the other thing: somebody asked for the copy
    * to stop existing, so it also clears the switch.
    */
+  /** Where reading this session's transcript got to, or null to start from the top. */
+  ingestProgress(sessionId) {
+    const row = this.db
+      .prepare('SELECT file, offset, rows, with_commands AS withCommands FROM transcript_progress WHERE session_id = ?')
+      .get(sessionId);
+    return row ? { file: row.file, offset: row.offset, rows: row.rows, withCommands: Boolean(row.withCommands) } : null;
+  }
+
+  saveIngestProgress(sessionId, { file, offset, rows, withCommands }) {
+    this.db
+      .prepare(
+        `INSERT INTO transcript_progress (session_id, file, offset, rows, with_commands) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET file = excluded.file, offset = excluded.offset, rows = excluded.rows, with_commands = excluded.with_commands`,
+      )
+      .run(sessionId, file, offset, rows, withCommands ? 1 : 0);
+  }
+
+  forgetIngestProgress(sessionId) {
+    this.db.prepare('DELETE FROM transcript_progress WHERE session_id = ?').run(sessionId);
+  }
+
   resetTranscript(sessionId) {
+    this.forgetIngestProgress(sessionId);
     this.db.prepare('DELETE FROM transcript_chunks WHERE session_id = ?').run(sessionId);
     this.db.prepare('UPDATE sessions SET transcript_bytes = 0 WHERE id = ?').run(sessionId);
   }
 
   forgetTranscript(sessionId) {
+    this.forgetIngestProgress(sessionId);
     // Indexed by (session_id, seq); the trigger clears the search index with it.
     this.db.prepare('DELETE FROM transcript_chunks WHERE session_id = ?').run(sessionId);
     this.db
@@ -1011,7 +1046,7 @@ class Database {
   /** Drop every stored conversation, keeping the session index itself. */
   forgetAllTranscripts() {
     const { entries } = this.storageStats();
-    this.db.exec('DELETE FROM transcript_chunks;');
+    this.db.exec('DELETE FROM transcript_chunks; DELETE FROM transcript_progress;');
     this.db.prepare('UPDATE sessions SET store_transcript = 0, transcript_bytes = 0').run();
     this.reclaim();
     return entries;
@@ -1930,7 +1965,8 @@ class Database {
         this.db.prepare('DELETE FROM session_stats WHERE session_id NOT IN (SELECT id FROM sessions)').run().changes +
         this.db.prepare('DELETE FROM session_briefs WHERE session_id NOT IN (SELECT id FROM sessions)').run().changes +
         this.db.prepare('DELETE FROM session_messages WHERE to_session NOT IN (SELECT id FROM sessions)').run().changes +
-        this.db.prepare('DELETE FROM session_history WHERE session_id NOT IN (SELECT id FROM sessions)').run().changes;
+        this.db.prepare('DELETE FROM session_history WHERE session_id NOT IN (SELECT id FROM sessions)').run().changes +
+        this.db.prepare('DELETE FROM transcript_progress WHERE session_id NOT IN (SELECT id FROM sessions)').run().changes;
       done.push({ op: 'orphans', rows: gone });
     }
 

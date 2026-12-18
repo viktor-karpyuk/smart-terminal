@@ -406,10 +406,22 @@ class ContextStore {
      * sequence number after the change would mean something different. So a
      * change starts the conversation again rather than continuing it.
      */
-    const state =
-      coords?.ingest?.file === file && coords.ingest.withCommands === withCommands
-        ? coords.ingest
-        : { file, offset: 0, rows: 0, withCommands };
+    const fits = (known) => known?.file === file && known.withCommands === withCommands;
+    let state = fits(coords?.ingest) ? coords.ingest : null;
+    /*
+     * Not followed yet in this run: start where the last run stopped. The row
+     * count comes with it, and the database checks it — a count past what it
+     * holds answers -1 below, and the reading starts over from the top.
+     */
+    if (!state) {
+      let saved = null;
+      try {
+        saved = db.ingestProgress?.(sessionId) ?? null;
+      } catch {
+        saved = null;
+      }
+      state = fits(saved) ? { ...saved } : { file, offset: 0, rows: 0, withCommands };
+    }
     if (coords) coords.ingest = state;
 
     const found = linesSince(file, state.offset);
@@ -460,7 +472,10 @@ class ContextStore {
       }
     }
     if (!rows.length) {
-      state.offset = nextOffset;
+      if (state.offset !== nextOffset) {
+        state.offset = nextOffset;
+        this.#remember(db, sessionId, state);
+      }
       return 0;
     }
 
@@ -474,11 +489,22 @@ class ContextStore {
     if (written < 0) {
       state.rows = 0;
       state.offset = 0;
+      try { db.forgetIngestProgress?.(sessionId); } catch { /* read from the top either way */ }
       return 0;
     }
     state.rows += rows.length;
     state.offset = nextOffset;
+    this.#remember(db, sessionId, state);
     return written;
+  }
+
+  /** Written down, so the next launch carries on from here instead of from the first byte. */
+  #remember(db, sessionId, state) {
+    try {
+      db.saveIngestProgress?.(sessionId, state);
+    } catch {
+      /* the worst case is one full read at the next launch */
+    }
   }
 
   /**
@@ -601,10 +627,39 @@ function locateTranscript(configDir, claudeSessionId, preferred = []) {
  * Entries that are neither user nor assistant (titles, modes, latches) are Claude's
  * own bookkeeping and say nothing about whose turn it is.
  */
+/**
+ * The last answer for each transcript, kept until the file changes.
+ *
+ * The roster, autopilot and the message sweep all ask this every few seconds
+ * for every session, and a quiet session's transcript is the same file each
+ * time: its size and modification time say so for the price of one stat.
+ */
+const turnStateCache = new Map();
+const TURN_STATE_CACHE_MAX = 256;
+
 function readTurnState(file, { tailBytes = 512 * 1024 } = {}) {
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    turnStateCache.delete(file);
+    return null;
+  }
+  const cached = turnStateCache.get(file);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.tailBytes === tailBytes) {
+    return cached.result;
+  }
+  const result = readTurnStateNow(file, stat.size, tailBytes);
+  if (turnStateCache.size >= TURN_STATE_CACHE_MAX && !turnStateCache.has(file)) {
+    turnStateCache.delete(turnStateCache.keys().next().value);
+  }
+  turnStateCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, tailBytes, result });
+  return result;
+}
+
+function readTurnStateNow(file, size, tailBytes) {
   let text;
   try {
-    const { size } = fs.statSync(file);
     const fd = fs.openSync(file, 'r');
     try {
       const from = Math.max(0, size - tailBytes);
@@ -618,26 +673,38 @@ function readTurnState(file, { tailBytes = 512 * 1024 } = {}) {
     return null;
   }
 
-  const turns = [];
+  /*
+   * From the end backwards, parsing only as far as the answer needs: the last
+   * turn, and for a finished one the way back to the last thing the human said.
+   * Parsing the whole tail forwards cost a JSON.parse per entry in half a
+   * megabyte, every time, to look at the last few.
+   */
+  const lines = text.split('\n');
+  let cursor = lines.length;
   // The first line of a mid-file read is usually half an entry; JSON.parse drops it.
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
+  const previousTurn = () => {
+    while (cursor > 0) {
+      cursor -= 1;
+      const line = lines[cursor];
+      if (!line.trim()) continue;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (entry.type === 'user' || entry.type === 'assistant') return entry;
     }
-    if (entry.type === 'user' || entry.type === 'assistant') turns.push(entry);
-  }
-  if (!turns.length) return null;
+    return null;
+  };
 
   const blocks = (entry) => {
     const content = entry.message?.content;
     return Array.isArray(content) ? content : [];
   };
 
-  const last = turns[turns.length - 1];
+  const last = previousTurn();
+  if (!last) return null;
   const lastBlocks = blocks(last);
 
   if (last.type === 'assistant' && lastBlocks.some((b) => b.type === 'tool_use')) {
@@ -653,8 +720,7 @@ function readTurnState(file, { tailBytes = 512 * 1024 } = {}) {
     // Did anything actually happen since the human last spoke? A turn that only
     // talked is how a session looks when it has run out of work.
     let didWork = false;
-    for (let i = turns.length - 1; i >= 0; i -= 1) {
-      const entry = turns[i];
+    for (let entry = last; entry; entry = previousTurn()) {
       if (entry.type === 'user' && !blocks(entry).some((b) => b.type === 'tool_result')) break;
       if (blocks(entry).some((b) => b.type === 'tool_use')) {
         didWork = true;
