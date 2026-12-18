@@ -3,7 +3,7 @@ import { PushDialog } from './components/PushDialog';
 import { isTab, tabFor, type HousekeepingTab } from './lib/housekeeping';
 import { CiToasts } from './components/CiNotices';
 import { startDrag } from './lib/resize';
-import { reapplyTerminalSizes, terminalLook, useStore } from './state/store';
+import { moveBackToWorkbench, openInIdeWindow, reapplyTerminalSizes, terminalLook, useStore } from './state/store';
 import { applyLook } from './lib/looks';
 import { allThemes, applyCodeStyle, codeStyleSheet, themeInForce } from './lib/languages/codeStyle';
 import { setLanguageRules } from './lib/languages/host';
@@ -18,6 +18,7 @@ import { frontFilesPanel } from './lib/fileActions';
 import { asFilePanel as asFiles } from './state/store';
 import { goToDeclarationInFocusedEditor } from './lib/languages/editorSupport';
 import { findLeaf } from './state/layout';
+import { IdeWindow } from './components/IdeWindow';
 import { GIT_TAB } from './state/types';
 import { applyAppearance, copySelection, focusedTerminalId, getTerminal, selectAllIn } from './terminals/registry';
 import { LayoutView } from './components/LayoutView';
@@ -179,6 +180,29 @@ export function App() {
   }, [languagesOff]);
 
   const zoomedLeaf = zoomedLeafId ? findLeaf(layout, zoomedLeafId) : null;
+
+  // A project in a window of its own: the IDE, and none of the workbench around it.
+  if (window.api.windowKind === 'ide') {
+    return (
+      <div className="app is-ide">
+        <IdeWindow />
+        <CiToasts />
+        <BackgroundTasks />
+        <SearchEverywhere />
+        <ClassDiagram />
+        <DiffDialog />
+        <ProjectStructureDialog />
+        <SessionContextMenu />
+        <TerminalMenu />
+        <TerminalNotice />
+        <TerminalPasteGuard />
+        {appearanceOpen && <AppearancePanel />}
+        {updatePanelOpen && <UpdatePanel />}
+        <CloseConfirm />
+        <PushDialog />
+      </div>
+    );
+  }
 
   return (
     <div className="app">
@@ -389,6 +413,16 @@ export function handleMenuAction(id: string) {
     case 'toggle-zoom':
       store.toggleZoom();
       break;
+    case 'open-ide': {
+      if (window.api.windowKind === 'ide') {
+        void moveBackToWorkbench();
+        break;
+      }
+      const leaf = findLeaf(store.layout, store.activeLeafId);
+      const front = leaf?.active ? store.panels[leaf.active] : null;
+      if (front?.kind === 'files') void openInIdeWindow(front.id);
+      break;
+    }
     case 'minimize-pane':
       store.minimizeSection(store.activeLeafId);
       break;

@@ -12,9 +12,21 @@ function on(channel, handler) {
 const windowId =
   process.argv.find((arg) => arg.startsWith('--smart-terminal-window='))?.split('=')[1] ?? 'main';
 
+/** What this window is: the whole workbench, or one project in an IDE window of its own. */
+const windowKind =
+  process.argv.find((arg) => arg.startsWith('--smart-terminal-window-kind='))?.split('=')[1] === 'ide' ? 'ide' : 'main';
+
 contextBridge.exposeInMainWorld('api', {
   platform: process.platform,
   windowId,
+  windowKind,
+  /** A project, out into an IDE window of its own; back into the workbench; and what one window hands the next. */
+  ideWindow: {
+    open: (payload) => ipcRenderer.invoke('window:open-ide', payload),
+    giveBack: (payload) => ipcRenderer.invoke('window:return-ide', payload),
+    take: () => ipcRenderer.invoke('window:take-handoff'),
+    onHandoff: (handler) => on('window:handoff', handler),
+  },
   newWindow: () => ipcRenderer.send('window:new'),
   /** Open the last window that was closed, with everything that was in it. */
   reopenWindow: () => ipcRenderer.send('window:reopen'),

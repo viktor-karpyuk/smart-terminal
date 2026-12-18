@@ -895,3 +895,36 @@ export interface TitleBarItems {
   cpu: boolean;
   ram: boolean;
 }
+
+/** A running terminal on its way to another window: the session, and its screen as it was when it left. */
+export interface IdeHandoffSession {
+  id: string;
+  /** The folder panel whose terminal it is, so the panel finds it again on the other side. */
+  panelId: string;
+  ptyId: string | null;
+  session: Session;
+  screen: string;
+}
+
+/** What a window writes for the IDE window it is making: the project's panels, and the window around them. */
+export interface IdeOpenPayload {
+  root: string;
+  layout: LayoutNode;
+  activeLeaf: string;
+  settings: Settings;
+  panels: Panel[];
+  buffers: Buffer[];
+  sessions: IdeHandoffSession[];
+  bounds?: { x?: number; y?: number; width: number; height: number } | null;
+}
+
+/** What one window hands the next: unsaved edits, running terminals and, going back, the panels themselves. */
+export interface IdeHandoff {
+  from: string;
+  closeFrom?: boolean;
+  panels?: Panel[];
+  buffers: Buffer[];
+  sessions: IdeHandoffSession[];
+  /** What each terminal printed while it was on the way, by pty. */
+  output: Record<string, string>;
+}

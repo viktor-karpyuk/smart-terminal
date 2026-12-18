@@ -5851,3 +5851,45 @@ body.is-col-resizing { cursor: col-resize; user-select: none; }
 .push-go .pb-ico { width: 13px; height: 13px; }
 .push-spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.35); border-top-color: #fff; animation: batch-spin .8s linear infinite; }
 @keyframes batch-spin { to { transform: rotate(360deg); } }
+
+/* ---------- A project in an IDE window of its own ---------- */
+.app.is-ide { display: flex; flex-direction: column; height: 100vh; }
+.ide-titlebar {
+  flex: 0 0 auto; height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 0 8px; background: var(--bg-panel); border-bottom: 1px solid var(--border); -webkit-app-region: drag;
+}
+/* Room for the traffic lights, which only macOS draws inside the window. */
+:root[data-platform='darwin'] .ide-titlebar, .ide-titlebar.is-mac { padding-left: 78px; }
+.ide-titlebar button, .ide-titlebar .gauge { -webkit-app-region: no-drag; }
+.ide-titlebar-left, .ide-titlebar-right { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ide-project-chip {
+  display: inline-flex; align-items: center; gap: 7px; padding: 3px 8px 3px 4px; border: 0; border-radius: var(--r-md);
+  background: transparent; color: var(--text); font: inherit; font-size: var(--fs-md); font-weight: 600; cursor: pointer; min-width: 0;
+}
+.ide-project-chip:hover, .ide-project-chip.is-open { background: var(--bg-hover); }
+.ide-project-badge {
+  flex: 0 0 auto; width: 20px; height: 20px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center;
+  color: #fff; font-size: 10px; font-weight: 700; letter-spacing: 0.02em;
+}
+.ide-project-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px; }
+.ide-titlebar .project-branch { font-size: var(--fs-md); padding: 3px 8px; max-width: 260px; }
+.ide-title-btn {
+  display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border: 0; border-radius: var(--r-md);
+  background: transparent; color: var(--text-dim); cursor: pointer;
+}
+.ide-title-btn:hover { background: var(--bg-hover); color: var(--text); }
+.ide-project-menu { display: grid; min-width: 260px; padding: 4px; }
+.ide-problem { color: var(--danger); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ide-body { flex: 1 1 auto; min-height: 0; display: flex; }
+.ide-project { flex: 1 1 auto; min-width: 0; display: flex; position: relative; }
+.ide-project > * { flex: 1 1 auto; min-width: 0; }
+.ide-empty { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--text-dim); }
+.ide-statusbar {
+  flex: 0 0 auto; height: 24px; display: flex; align-items: center; gap: 14px; padding: 0 12px;
+  background: var(--bg-panel); border-top: 1px solid var(--border); color: var(--text-dim); font-size: var(--fs-sm);
+}
+.ide-crumbs { display: inline-flex; align-items: center; min-width: 0; overflow: hidden; white-space: nowrap; }
+.ide-crumbs > span { display: inline-flex; align-items: center; }
+.ide-crumbs i { font-style: normal; margin: 0 6px; color: var(--text-faint); }
+.ide-crumbs .is-last { color: var(--text); }
+.ide-status-unsaved { color: var(--warn); }
