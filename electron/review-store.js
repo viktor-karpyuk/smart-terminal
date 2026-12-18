@@ -671,6 +671,8 @@ class ReviewStore {
       return value;
     } catch (error) {
       this.db.exec('ROLLBACK');
+      // A pref written inside it is undone, and so must be the copy of it.
+      this.prefsKept = null;
       throw error;
     }
   }
@@ -684,6 +686,8 @@ class ReviewStore {
   }
 
   run(sql, ...params) {
+    // Any write to the prefs forgets the copy prefs() keeps.
+    if (sql.includes('cr_pref')) this.prefsKept = null;
     return this.db.prepare(sql).run(...params);
   }
 
@@ -708,8 +712,17 @@ class ReviewStore {
     }
   }
 
+  /*
+   * Every pref, as one object, kept until a pref is written.
+   *
+   * The table also holds what is kept per pull request — reminders, conflict
+   * checks, cross-repo fixes — so on a real install it is hundreds of rows and
+   * megabytes of JSON, and the sweeps asked for all of it on every round:
+   * close to 100 ms of the main process each time. Callers only read it.
+   */
   prefs() {
-    return Object.fromEntries(this.all('SELECT k, v FROM cr_pref').map((row) => [row.k, row.v]));
+    if (!this.prefsKept) this.prefsKept = Object.freeze(Object.fromEntries(this.all('SELECT k, v FROM cr_pref').map((row) => [row.k, row.v])));
+    return this.prefsKept;
   }
 
   // --- repositories --------------------------------------------------------
