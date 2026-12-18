@@ -50,18 +50,18 @@ export function TitleBar() {
           button that names one of the things behind it is worse than one that
           names none.
         */}
-        {!settings.sidebarVisible && (
-          <button
-            className="icon-btn show-sidebar"
-            title="Show the sidebar (⌘B)"
-            aria-label="Show the sidebar"
-            onClick={() => updateSettings({ sidebarVisible: true })}
-          >
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.4">
-              <path d="M2 3.5h10M2 7h10M2 10.5h10" />
-            </svg>
-          </button>
-        )}
+        {/* Switches the sidebar's strip of icons on and off; its arrow opens the lists. */}
+        <button
+          className={`icon-btn show-sidebar${settings.sidebarVisible ? ' is-on' : ''}`}
+          title={settings.sidebarVisible ? 'Hide the sidebar (⌘B)' : 'Show the sidebar (⌘B)'}
+          aria-label={settings.sidebarVisible ? 'Hide the sidebar' : 'Show the sidebar'}
+          aria-pressed={settings.sidebarVisible}
+          onClick={() => updateSettings({ sidebarVisible: !settings.sidebarVisible })}
+        >
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.4">
+            <path d="M2 3.5h10M2 7h10M2 10.5h10" />
+          </svg>
+        </button>
         <AppMark />
         {activeProfile && (
           <span

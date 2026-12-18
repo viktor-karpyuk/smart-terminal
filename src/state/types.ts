@@ -623,6 +623,12 @@ export interface Settings {
    * twenty sessions and one folder wants a different sidebar from someone
    * reading four repositories.
    */
+  /**
+   * Whether the lists beside the activity bar are open. Off, the sidebar is
+   * only its strip of icons; the arrow at the top of the strip opens them, and
+   * so does any of the three list buttons.
+   */
+  sidebarPanelOpen: boolean;
   sidebarShowSessions: boolean;
   sidebarShowFolders: boolean;
   /** The fleet's health, as a list beside the other two. */
