@@ -87,6 +87,12 @@ const MIGRATIONS = [
      closed_at INTEGER,
      dismissed INTEGER NOT NULL DEFAULT 0
    );`,
+  // The prune asks, for each statement, whether any sample still names it: by (connection, qid),
+  // which the samples' key (connection, at, qid) cannot answer. And the old readings by time.
+  `CREATE INDEX IF NOT EXISTS rdb_statement_sample_qid ON rdb_statement_sample(connection, qid);
+   CREATE INDEX IF NOT EXISTS rdb_statement_sample_at ON rdb_statement_sample(at);
+   CREATE INDEX IF NOT EXISTS rdb_sample_at ON rdb_sample(at);
+   CREATE INDEX IF NOT EXISTS rdb_alert_open ON rdb_alert(connection, closed_at);`,
 ];
 
 const MAX_CONNECTIONS = 200;

@@ -159,3 +159,22 @@ test('reading in pieces sees the same rows as reading in one go', () => {
   assert.deepEqual(seen, written);
   assert.deepEqual(rowsSince(file, 0).rows, written);
 });
+
+test('a capped read stops at a line boundary and says there is more', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { linesSince } = require('../electron/jsonl-tail');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'tail-')), 'a.jsonl');
+  fs.writeFileSync(file, '{"a":"ñandú"}\n{"b":2}\n{"c":3}\n');
+  const first = linesSince(file, 0, { maxBytes: 20 });
+  assert.deepEqual(first.lines, ['{"a":"ñandú"}']);
+  assert.equal(first.capped, true);
+  const rest = linesSince(file, first.offset, { maxBytes: 1000 });
+  assert.deepEqual(rest.lines, ['{"b":2}', '{"c":3}']);
+  assert.equal(rest.capped, false);
+  assert.equal(rest.offset, fs.statSync(file).size);
+  // A line longer than the cap is read whole rather than never.
+  const long = linesSince(file, 0, { maxBytes: 4 });
+  assert.deepEqual(long.lines, ['{"a":"ñandú"}', '{"b":2}', '{"c":3}']);
+});

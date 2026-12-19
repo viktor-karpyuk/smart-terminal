@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, memo } from 'react';
 import { startDrag } from '../lib/resize';
 import { useShallow } from 'zustand/react/shallow';
 import { asFilePanel, JENKINS_VIEW, REVIEWER_VIEW, useStore, type JenkinsPlace, type ReviewerPlace } from '../state/store';
@@ -435,13 +435,16 @@ export function Sidebar() {
       return { running, paused };
     }),
   );
-  const togglePicked = (id: string) =>
-    setPicked((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const togglePicked = useCallback(
+    (id: string) =>
+      setPicked((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      }),
+    [],
+  );
   const pickAll = (status: 'running' | 'paused') => {
     const s = useStore.getState();
     const ids = allTabs(s.layout).filter((id) => {
@@ -2139,7 +2142,7 @@ function BuildLine() {
   );
 }
 
-function SidebarItem({ sessionId, picking = false, picked = false, onPick }: { sessionId: string; picking?: boolean; picked?: boolean; onPick?: (id: string) => void }) {
+function SidebarItemView({ sessionId, picking = false, picked = false, onPick }: { sessionId: string; picking?: boolean; picked?: boolean; onPick?: (id: string) => void }) {
   const nameMax = useNameMax();
   const session = useStore((s) => s.sessions[sessionId]);
   const homedir = useStore((s) => s.homedir);
@@ -2225,3 +2228,6 @@ function HousekeepingActivity() {
     </button>
   );
 }
+
+/** Memoized: a parent re-rendering with the same props leaves it alone. */
+const SidebarItem = memo(SidebarItemView);

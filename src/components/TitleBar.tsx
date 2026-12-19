@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { openQuickOpen } from './QuickOpen';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
@@ -24,13 +24,13 @@ export function TitleBar() {
   const zoomed = useStore((s) => s.zoomedLeafId);
   const profiles = useStore((s) => s.profiles);
   const authByProfile = useStore((s) => s.authByProfile);
-  // Selecting the session object itself keeps this stable, so dragging a divider
-  // or another pane streaming output no longer re-renders the title bar.
-  const activeSession = useStore((s) => {
+  // Only the account of the tab in front: the session object is replaced on every
+  // busy flip, which would re-render the whole title bar with it.
+  const activeProfileId = useStore((s) => {
     const leaf = findLeafShallow(s.layout, s.activeLeafId);
-    return leaf?.active ? (s.sessions[leaf.active] ?? null) : null;
+    return leaf?.active ? (s.sessions[leaf.active]?.profileId ?? null) : null;
   });
-  const activeProfile = profiles.find((p) => p.id === activeSession?.profileId);
+  const activeProfile = profiles.find((p) => p.id === activeProfileId);
   /*
    * The limits belong to an account, not to whichever tab is in front — and with
    * a folder or a Git view in front there is no session to ask. Falling back to
@@ -265,6 +265,44 @@ function sparkPoints(values: number[], top: number, w: number, h: number, slots 
 }
 
 /**
+ * The sessions, heaviest first. Its own component, mounted only while the panel
+ * is open: the button above would otherwise follow every change to every session.
+ */
+function PerfRows({ usage, onGo }: { usage: NonNullable<ReturnType<typeof useStore.getState>['resourceUsage']>; onGo: () => void }) {
+  const sessions = useStore((s) => s.sessions);
+  const homedir = useStore((s) => s.homedir);
+  const goTo = useStore((s) => s.goToSession);
+  const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)}`;
+  const rows = useMemo(() => {
+    const byPty = new Map(Object.values(sessions).filter((one) => one.ptyId).map((one) => [one.ptyId as string, one]));
+    return usage.sessions
+      .map((one) => ({ ...one, session: byPty.get(one.ptyId) }))
+      .filter((one) => one.session)
+      .sort((a, b) => b.cpu - a.cpu || b.rss - a.rss);
+  }, [usage, sessions]);
+  return (
+    <div className="perf-list">
+      {rows.length === 0 && <div className="groups-empty">No sessions are running.</div>}
+      {rows.map((row) => (
+        <button
+          key={row.ptyId}
+          className="perf-row"
+          title="Go to this session"
+          onClick={() => { onGo(); goTo((row.session as Session).id); }}
+        >
+          <span className="perf-name">
+            {sessionLabel(row.session as Session, homedir)}
+            {row.held && <i title="Held at background priority while the CPU limit is passed">background</i>}
+          </span>
+          <span className="perf-num">{(row.cpu / 100).toFixed(1)} <small>cores</small></span>
+          <span className="perf-num">{row.rss >= 1024 ** 3 ? `${gb(row.rss)} ` : `${Math.round(row.rss / 1024 ** 2)} `}<small>{row.rss >= 1024 ** 3 ? 'GB' : 'MB'}</small></span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/**
  * What the sessions are taking of the machine, live, in the title bar: the
  * cores over the last five minutes as a line, and cores and memory as numbers
  * against their limits. Clicking it lists the sessions, the heaviest first —
@@ -273,9 +311,6 @@ function sparkPoints(values: number[], top: number, w: number, h: number, slots 
 function PerformanceMonitor() {
   const usage = useStore((s) => s.resourceUsage);
   const history = useStore((s) => s.resourceHistory);
-  const sessions = useStore((s) => s.sessions);
-  const homedir = useStore((s) => s.homedir);
-  const goTo = useStore((s) => s.goToSession);
   const anchor = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const shown = useStore((s) => s.settings.titleBar);
@@ -284,11 +319,6 @@ function PerformanceMonitor() {
   const { used, limits, machine, over } = usage;
   const coreTop = Math.max(limits.cores || 0, ...history.map((one) => one.cores), 1);
   const memTop = limits.memoryBytes || machine.memoryBytes;
-  const byPty = new Map(Object.values(sessions).filter((one) => one.ptyId).map((one) => [one.ptyId as string, one]));
-  const rows = usage.sessions
-    .map((one) => ({ ...one, session: byPty.get(one.ptyId) }))
-    .filter((one) => one.session)
-    .sort((a, b) => b.cpu - a.cpu || b.rss - a.rss);
   const W = 64;
   const H = 16;
   return (
@@ -325,24 +355,7 @@ function PerformanceMonitor() {
             </div>
             <PerfBar label="CPU" used={used.cores} limit={limits.cores} total={machine.cores} text={`${used.cores.toFixed(1)} of ${limits.cores || machine.cores} cores`} />
             <PerfBar label="Memory" used={used.memoryBytes} limit={limits.memoryBytes} total={machine.memoryBytes} text={`${gb(used.memoryBytes)} of ${gb(memTop).replace(/\.0$/, '')} GB`} />
-            <div className="perf-list">
-              {rows.length === 0 && <div className="groups-empty">No sessions are running.</div>}
-              {rows.map((row) => (
-                <button
-                  key={row.ptyId}
-                  className="perf-row"
-                  title="Go to this session"
-                  onClick={() => { setOpen(false); goTo((row.session as Session).id); }}
-                >
-                  <span className="perf-name">
-                    {sessionLabel(row.session as Session, homedir)}
-                    {row.held && <i title="Held at background priority while the CPU limit is passed">background</i>}
-                  </span>
-                  <span className="perf-num">{(row.cpu / 100).toFixed(1)} <small>cores</small></span>
-                  <span className="perf-num">{row.rss >= 1024 ** 3 ? `${gb(row.rss)} ` : `${Math.round(row.rss / 1024 ** 2)} `}<small>{row.rss >= 1024 ** 3 ? 'GB' : 'MB'}</small></span>
-                </button>
-              ))}
-            </div>
+            <PerfRows usage={usage} onGo={() => setOpen(false)} />
             <button className="link-btn perf-settings" onClick={() => { setOpen(false); openSettingsOn('resources'); }}>
               Change the limits…
             </button>

@@ -439,7 +439,9 @@ let monitor = null;
 // One watcher for both the Git panel and the file tree: they are looking at the
 // same folder, and a file appearing is news to each of them. Ref-counted inside,
 // so either can hold the same root without blinding the other.
-const repos = new RepoWatcher({ emit: (root, kind) => send('tree:changed', { root, kind }) });
+// `dirs`: the folders whose listings changed (null: too many to say); `structural`:
+// whether any listing changed at all, or only what is inside files.
+const repos = new RepoWatcher({ emit: (root, kind, change) => send('tree:changed', { root, kind, ...change }) });
 /**
  * The kubectl processes that keep talking — a followed log, a forwarded port.
  *
@@ -623,7 +625,7 @@ function createRemoteServer() {
         return { ptyId, cols: size.cols, rows: size.rows, kind: size.kind, title: db.getSession(sessionId)?.title ?? '', replay: recentOutput.get(ptyId) };
       },
       write: (ptyId, data) => {
-        cwdWatcher?.wake();
+        if (typeof data === 'string' && data.includes('\r')) cwdWatcher?.wake();
         noteTyping(sessionByPty.get(ptyId));
         ptys.write(ptyId, data);
       },
@@ -666,7 +668,7 @@ function createOrgRelay() {
       return { ptyId, cols: size.cols, rows: size.rows, kind: size.kind, title: db.getSession(sessionId)?.title ?? '', replay: recentOutput.get(ptyId) };
     },
     write: (ptyId, data) => {
-      cwdWatcher?.wake();
+      if (typeof data === 'string' && data.includes('\r')) cwdWatcher?.wake();
       noteTyping(sessionByPty.get(ptyId));
       ptys.write(ptyId, data);
     },
@@ -1240,7 +1242,15 @@ function createJenkinsService() {
         });
         note.show();
       },
-      emit: (event) => send('jenkins:event', event),
+      emit: (event) => {
+        // A console is up to 400 KB every second and a half: only the window that
+        // follows it is sent it, not every window and every Jenkins frame in them.
+        const owner = event?.type === 'log' ? jenkinsLogOwners.get(event.id) : null;
+        const win = owner ? [...windows.values()].find((one) => !one.isDestroyed() && one.webContents.id === owner) : null;
+        if (owner && !win) jenkinsLogOwners.delete(event.id);
+        if (win) win.webContents.send('jenkins:event', event);
+        else send('jenkins:event', event);
+      },
     });
   } catch (error) {
     // Nothing else depends on it; an extension that cannot start says so and stays out of the way.
@@ -1473,6 +1483,9 @@ function createReviewService() {
 }
 
 /** Broadcast to every window; session events can concern any of them. */
+/** Which window follows which Jenkins console, by stream id: its log events go there only. */
+const jenkinsLogOwners = new Map();
+
 function send(channel, payload) {
   for (const win of windows.values()) {
     if (!win.isDestroyed()) win.webContents.send(channel, payload);
@@ -2182,9 +2195,10 @@ function registerIpc() {
   });
 
   ipcMain.on('pty:write', (_e, { id, data }) => {
-    // Typing is the cheapest possible hint that the picture is about to change,
-    // and it is what lets the cwd watcher idle without anyone noticing.
-    cwdWatcher?.wake();
+    // A command run is the cheapest possible hint that the picture is about to
+    // change, and it is what lets the cwd watcher idle without anyone noticing.
+    // Only Enter: every other key kept fifteen sessions' poll at full rate.
+    if (typeof data === 'string' && data.includes('\r')) cwdWatcher?.wake();
     noteTyping(sessionByPty.get(id));
     ptys.write(id, data);
   });
@@ -3658,6 +3672,10 @@ function registerIpc() {
   /** Jenkins: a table of verbs on the other side of one door, like Teams. */
   ipcMain.handle('jenkins:call', async (_e, { name, args } = {}) => {
     if (!jenkinsService) return { ok: false, error: 'Jenkins is not running.' };
+    if (name === 'followLog' && typeof args?.id === 'string') {
+      if (jenkinsLogOwners.size > 500) jenkinsLogOwners.clear();
+      jenkinsLogOwners.set(args.id, _e.sender.id);
+    }
     return jenkinsService.call(String(name ?? ''), args ?? {});
   });
 
@@ -4059,6 +4077,7 @@ function registerIpc() {
   });
   ipcMain.on('db:end-session', (_e, { sessionId, exitCode }) => {
     liveSessions.delete(sessionId);
+    adoptWaits.delete(sessionId);
     autopilot?.forget(sessionId);
     // Anything still queued for it would be delivered to nobody.
     db.dropMessagesFor(sessionId);
@@ -5086,7 +5105,7 @@ function handleHook(request) {
       for (const [ptyId, owner] of sessionByPty) {
         if (owner !== sessionId) continue;
         const cwd = cwdWatcher?.known?.get(ptyId)?.cwd ?? null;
-        if (cwd && housekeeping?.last) housekeeping.refreshWorktree(cwd).catch(() => {});
+        if (cwd && housekeeping?.last) housekeeping.refreshWorktreeSoon(cwd);
         break;
       }
     }
@@ -5263,6 +5282,9 @@ function migrateWorkspaceIntoDb() {
  * it. Noticing that a session is running one lets it be treated like any other:
  * continued later, moved to another account, read back.
  */
+/** Sessions running a Claude whose conversation has not been found yet, and when to look again. */
+const adoptWaits = new Map();
+
 function adoptStartedByHand({ id, cwd, foreground }) {
   if (!foreground || !foreground.includes('claude')) return;
 
@@ -5272,6 +5294,15 @@ function adoptStartedByHand({ id, cwd, foreground }) {
   if (!sessionId) return;
   const row = db.getSession(sessionId);
   if (!row || row.claudeSessionId) return;
+
+  /*
+   * A Claude sitting at its prompt has no transcript yet, and looking for one is a
+   * listing of its projects folder and a stat of every conversation in it. Asked
+   * every five seconds for as long as it sat there; now less and less often, up
+   * to once a minute, until one turns up.
+   */
+  const held = adoptWaits.get(sessionId);
+  if (held && Date.now() < held.next) return;
 
   const profile = profiles.get(row.profileId);
   const workdir = cwd || row.lastCwd || row.startCwd;
@@ -5283,7 +5314,12 @@ function adoptStartedByHand({ id, cwd, foreground }) {
     // transcript, and one conversation cannot belong to two terminals.
     taken: claimedConversations(sessionId),
   });
-  if (!found) return;
+  if (!found) {
+    const wait = Math.min(60_000, (held?.wait ?? 2500) * 2);
+    adoptWaits.set(sessionId, { wait, next: Date.now() + wait });
+    return;
+  }
+  adoptWaits.delete(sessionId);
 
   db.updateSession(sessionId, { claudeSessionId: found });
   // Now that there is a conversation, follow it like any other.

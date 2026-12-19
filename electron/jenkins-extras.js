@@ -63,6 +63,8 @@ const PURGE_CHUNK = 4;
 const NODE_DESCRIBES_MAX = 6;
 const WHY_CACHE_MS = 3000;
 const MAINTENANCE_MS = 20_000;
+/** Passes skipped after one that found nothing to index: five minutes' worth. */
+const QUIET_SKIPS = 14;
 const INDEX_BATCH = 20;
 const INDEX_BUDGET_MS = 150;
 
@@ -514,9 +516,18 @@ class Extras {
       }
     }
     if (this.db && maintain) {
+      /*
+       * Every 20 s while there are consoles to index; once nothing was found, every
+       * five minutes. Each pass scans every kept console and every index entry, and
+       * an archive with nothing new is most of the day.
+       */
+      let quiet = 0;
       this.timer = setInterval(() => {
         if (this.isClosed()) { this.stop(); return; }
-        void this.maintain().catch(() => { /* a nicety: it tries again next time */ });
+        if (quiet > 0) { quiet -= 1; return; }
+        void this.maintain()
+          .then((indexed) => { quiet = indexed ? 0 : QUIET_SKIPS; })
+          .catch(() => { /* a nicety: it tries again next time */ });
       }, MAINTENANCE_MS);
       this.timer.unref?.();
     }
@@ -745,8 +756,8 @@ class Extras {
 
   /** Housekeeping: index a few more, hide the index of consoles that are gone, keep the small tables small. */
   async maintain() {
-    if (!this.db) return;
-    await this.indexSome({ max: 40 });
+    if (!this.db) return 0;
+    const indexed = await this.indexSome({ max: 40 });
     // An evicted console takes its index entry with it, all of them at once; its notes, signature and failing step stay.
     this.#docKill("kind = 'log' AND NOT EXISTS (SELECT 1 FROM jk_log l WHERE l.server = jx_doc.server AND l.path = jx_doc.path AND l.number = jx_doc.number)", []);
     await this.purge({ budgetMs: 100 });
@@ -756,6 +767,7 @@ class Extras {
         this.db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE server = ? ORDER BY at ASC LIMIT ?)`).run(one.server, one.n - cap);
       }
     }
+    return indexed;
   }
 
   /** What `forget` forgets: a build's, a job's, or a server's — notes, signatures, failing steps, the index. */

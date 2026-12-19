@@ -6,6 +6,10 @@ const { app } = require('electron');
 const { linesSince } = require('./jsonl-tail');
 
 const SNAPSHOT_INTERVAL = 8000;
+/** How long one sweep may hold the main thread before leaving the rest for the next. */
+const SWEEP_BUDGET_MS = 40;
+/** The most of one transcript read in one go: a first follow of a long one comes in pieces. */
+const INGEST_CHUNK_BYTES = 4 * 1024 * 1024;
 
 /**
  * Claude Code stores a conversation as one JSONL file per session, under the
@@ -146,6 +150,7 @@ class ContextStore {
     this.db = db;
     this.tracked = new Map();
     this.timer = null;
+    this.turn = 0;
   }
 
   start() {
@@ -186,14 +191,28 @@ class ContextStore {
   }
 
   snapshotAll() {
+    /*
+     * All of this runs on the main thread, and fifteen busy sessions each have
+     * something new every tick. So a tick has a budget: past it, the sessions not
+     * reached keep their old mtime and go first next time, where the turn starts.
+     */
+    const ids = [...this.tracked.keys()];
+    const start = ids.length ? this.turn % ids.length : 0;
+    const began = Date.now();
     const all = () => {
-      for (const sessionId of this.tracked.keys()) {
+      for (let i = 0; i < ids.length; i += 1) {
+        const sessionId = ids[(start + i) % ids.length];
+        if (i > 0 && Date.now() - began > SWEEP_BUDGET_MS) {
+          this.turn = start + i;
+          return;
+        }
         try {
-          this.snapshot(sessionId);
+          this.snapshot(sessionId, { sweep: true });
         } catch {
           /* a transcript can be mid-write; the next tick picks it up */
         }
       }
+      this.turn = start;
     };
     // One commit for the whole tick, not one per session that said something.
     if (this.db?.transaction) {
@@ -214,7 +233,7 @@ class ContextStore {
    * not depend on it — that reads the account's own transcript, and only falls back
    * to the copy when one exists.
    */
-  snapshot(sessionId, { force = false } = {}) {
+  snapshot(sessionId, { force = false, sweep = false } = {}) {
     const coords = this.tracked.get(sessionId);
     if (!coords || !coords.record) return null;
 
@@ -225,7 +244,8 @@ class ContextStore {
     } catch {
       return null;
     }
-    if (!force && stat.mtimeMs === coords.lastMtime) return this.info(sessionId);
+    // The sweep throws the answer away, and reading it is a file read and a parse.
+    if (!force && stat.mtimeMs === coords.lastMtime) return sweep ? null : this.info(sessionId);
 
     const dir = snapshotPath(sessionId);
     fs.mkdirSync(dir, { recursive: true });
@@ -257,7 +277,7 @@ class ContextStore {
         /* a malformed row must not stop the snapshot loop */
       }
     }
-    return this.info(sessionId);
+    return sweep ? null : this.info(sessionId);
   }
 
   /**
@@ -434,8 +454,9 @@ class ContextStore {
     }
     if (coords) coords.ingest = state;
 
-    const found = linesSince(file, state.offset);
+    const found = linesSince(file, state.offset, { maxBytes: INGEST_CHUNK_BYTES });
     if (!found) return 0;
+    state.behind = found.capped;
     // A shorter file is not this one: the session restarted without its
     // conversation, so nothing counted before means anything now — and that
     // includes what is already stored, or the new conversation would be filed
@@ -444,15 +465,21 @@ class ContextStore {
       state.offset = 0;
       state.rows = 0;
       db.resetTranscript?.(sessionId);
-      return this.#restart(db, sessionId, file, state, withCommands);
+      const written = this.#restart(db, sessionId, file, state, withCommands);
+      if (state.behind && coords) coords.lastMtime = 0;
+      return written;
     }
-    return this.#write(db, sessionId, state, found.lines, withCommands, found.offset);
+    const written = this.#write(db, sessionId, state, found.lines, withCommands, found.offset);
+    // Read in pieces and not through yet: the next sweep carries on, changed or not.
+    if (state.behind && coords) coords.lastMtime = 0;
+    return written;
   }
 
   /** Read the file from the beginning, when an offset turned out not to fit. */
   #restart(db, sessionId, file, state, withCommands) {
-    const found = linesSince(file, 0);
+    const found = linesSince(file, 0, { maxBytes: INGEST_CHUNK_BYTES });
     if (!found) return 0;
+    state.behind = found.capped;
     return this.#write(db, sessionId, state, found.lines, withCommands, found.offset);
   }
 
@@ -499,6 +526,7 @@ class ContextStore {
     if (written < 0) {
       state.rows = 0;
       state.offset = 0;
+      state.behind = true;
       try { db.forgetIngestProgress?.(sessionId); } catch { /* read from the top either way */ }
       return 0;
     }

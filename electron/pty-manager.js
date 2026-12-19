@@ -12,9 +12,13 @@ const FRAME_MS = 16;
  * The frame for a terminal nobody can see. Its output still reaches the
  * renderer — the screen has to be right the moment it is shown — but a few
  * times a second is plenty for that, and it spares IPC and xterm's parser the
- * sixty trips a second that only a visible terminal can use.
+ * sixty trips a second that only a visible terminal can use. Half a second:
+ * fifteen busy sessions behind tabs were still forty messages a second, each one
+ * parsed and each one a chance to flip a title. Still short enough that a
+ * program asking the terminal a question (a cursor report, a colour query) is
+ * answered without noticing.
  */
-const HIDDEN_FRAME_MS = 200;
+const HIDDEN_FRAME_MS = 500;
 /** Past this much waiting output a hidden terminal is flushed anyway, so no frame grows without bound. */
 const HIDDEN_FLUSH_BYTES = 256 * 1024;
 /** The longest a program's output stays paused without the terminal asking again. */

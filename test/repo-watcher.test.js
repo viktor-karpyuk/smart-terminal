@@ -216,3 +216,24 @@ test('releasing something never watched is not an error', () => {
 });
 
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+test('a report names the folders that changed', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'd-')));
+  fs.mkdirSync(path.join(root, 'src'));
+  const seen = [];
+  const watcher = new RepoWatcher({ emit: (_r, kind, change) => seen.push({ kind, ...change }), settleMs: 700 });
+  watcher.watch(root);
+  try {
+    fs.writeFileSync(path.join(root, 'src', 'new.ts'), 'x');
+    // A loaded machine can deliver the folder's own creation late, as a burst of its own.
+    const deadline = Date.now() + 8000;
+    const named = () => seen.find((one) => one.dirs?.includes(path.join(root, 'src')));
+    while (!named() && Date.now() < deadline) await new Promise((done) => setTimeout(done, 100));
+    const report = named();
+    assert.ok(report, `src is among ${JSON.stringify(seen)}`);
+    assert.equal(report.kind, 'tree');
+    assert.equal(report.structural, true, 'a file appearing changes a listing');
+  } finally {
+    watcher.stop();
+  }
+});

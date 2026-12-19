@@ -667,6 +667,11 @@ class JenkinsService {
       if (left > 0 && left <= BACKOFF_MAX_MS) return;
       try {
         await this.poll(id);
+        const light = this.lightFailed?.get(id);
+        if (light) {
+          this.lightFailed.delete(id);
+          throw light;
+        }
         this.backoff.delete(id);
         this.#serverUp(id);
       } catch (error) {
@@ -1025,8 +1030,14 @@ class JenkinsService {
 
   async #pollOnce(id) {
     const index = this.indexes.get(id);
-    // Nobody looking: the whole server is read now and then, and what is running every time, which is one request.
-    const every = this.#hot_(id) ? (index ? this.#fullEvery(index) : 0) : IDLE_FULL_MS;
+    /*
+     * Nobody looking: the whole server is read now and then, and what is running
+     * every time, which is one request. A star or a follow keeps that second part
+     * every few seconds, but not the whole crawl: one starred job had a server of
+     * hundreds read end to end every ten seconds, all day, with no panel open.
+     */
+    const looking = this.#age(this.watched.get(id) ?? 0) < WATCH_MS;
+    const every = looking ? (index ? this.#fullEvery(index) : 0) : IDLE_FULL_MS;
     if (!index || this.#age(index.fullAt) >= every) await this.#crawl(id);
     else await this.#hot(id, index);
     await this.#recheck(id).catch(() => {});
@@ -1155,7 +1166,13 @@ class JenkinsService {
     }
     if (failure) {
       index.fullAt = 0;
-      if (failure.status !== 404 && failure.status !== 403) await this.#failed(id, api, failure, generation);
+      if (failure.status !== 404 && failure.status !== 403) {
+        // Counted by the tick like a crawl that failed: with stars and follows now
+        // looked at this way between whole crawls, a server going away must still
+        // be noticed as soon. The rest of this look still goes ahead.
+        this.lightFailed ??= new Map();
+        this.lightFailed.set(id, await this.#failed(id, api, failure, generation));
+      }
       return;
     }
     if ((this.generation.get(id) ?? 0) !== generation) return;

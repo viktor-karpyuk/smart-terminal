@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState, memo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import type { LeafNode } from '../state/types';
 import { useStore } from '../state/store';
@@ -28,7 +28,7 @@ import { Popover } from './Popover';
 import { sessionLabel } from '../lib/labels';
 import { panelLabel } from '../state/store';
 
-export function Pane({ leaf }: { leaf: LeafNode }) {
+function PaneView({ leaf }: { leaf: LeafNode }) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const caretRef = useRef<HTMLButtonElement>(null);
   const [dropSide, setDropSide] = useState<Side | null>(null);
@@ -138,9 +138,20 @@ export function Pane({ leaf }: { leaf: LeafNode }) {
     measure();
     const resize = new ResizeObserver(measure);
     resize.observe(strip);
-    const children = new MutationObserver(measure);
+    // A busy dot or a spinner coming and going in any tab is a mutation; they are
+    // measured once a frame, not once each — every measure is a forced layout.
+    let frame = 0;
+    const soon = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        measure();
+      });
+    };
+    const children = new MutationObserver(soon);
     children.observe(strip, { childList: true, subtree: true, characterData: true });
     return () => {
+      if (frame) cancelAnimationFrame(frame);
       resize.disconnect();
       children.disconnect();
     };
@@ -154,7 +165,26 @@ export function Pane({ leaf }: { leaf: LeafNode }) {
   }, [leaf.active, tight]);
 
   const isActive = activeLeafId === leaf.id;
-  const activeSession = useStore((s) => (leaf.active ? (s.sessions[leaf.active] ?? null) : null));
+  // Only what the pane shows: the session object itself is replaced on every busy
+  // flip and would re-render the whole tab strip with it.
+  const activeSession = useStore(
+    useShallow((s) => {
+      const one = leaf.active ? s.sessions[leaf.active] : undefined;
+      return one
+        ? {
+            profileId: one.profileId,
+            kind: one.kind,
+            cwd: one.cwd,
+            offerCommand: Boolean(one.offerCommand),
+            limitHit: one.limitHit,
+            pid: one.pid,
+            status: one.status,
+            exitCode: one.exitCode,
+            title: one.title,
+          }
+        : null;
+    }),
+  );
   const activeProfile = profiles.find((p) => p.id === activeSession?.profileId);
 
   /** The plain `+`: another tab here, same account and folder as the one in front. */
@@ -636,3 +666,6 @@ function TabList({ leafId, tabs, active }: { leafId: string; tabs: string[]; act
     </>
   );
 }
+
+/** Memoized: a pane whose leaf did not change is left alone when the layout around it does. */
+export const Pane = memo(PaneView);

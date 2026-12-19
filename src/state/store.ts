@@ -349,6 +349,12 @@ function limitRegex(source: string): RegExp | null {
 
 /** ptyId -> sessionId. A session keeps its identity across restarts; the pty does not. */
 const ptyIndex = new Map<string, string>();
+/** Leading spinner and status glyphs of a terminal title (braille dots, Claude's stars, bullets). */
+const TITLE_SPINNER = /^[\u2800-\u28FF\u2722-\u273D\u00B7\u2022\u25CF\u25CB\u2219*\s]+/u;
+
+/** How long a terminal's size must hold before the program behind it is told. */
+const RESIZE_SETTLE_MS = 120;
+const resizeTimers = new Map<string, number>();
 const busyTimers = new Map<string, number>();
 /** Poll timers watching for a `claude auth login` to complete, keyed by profile id. */
 const loginPolls = new Map<string, number>();
@@ -1397,7 +1403,11 @@ export const useStore = create<State>((set, get) => ({
      * recently on screen, and re-reading a folder nobody has opened would be
      * work done for nobody.
      */
-    window.api.files.onTreeChanged(({ root }) => {
+    window.api.files.onTreeChanged(({ root, dirs, structural }) => {
+      // Only contents changed, or only `.git`: no listing on screen is different.
+      if (structural === false || (Array.isArray(dirs) && dirs.length === 0)) return;
+      // The folders that changed, when the watcher could say; otherwise all of them.
+      const touched = Array.isArray(dirs) ? new Set(dirs.map((dir) => dir.replace(/\/$/, ''))) : null;
       const inside = `${root.replace(/\/$/, '')}/`;
       /*
        * Read again only what is on screen: a panel's root and the folders
@@ -1414,6 +1424,7 @@ export const useStore = create<State>((set, get) => ({
       const dropped: string[] = [];
       for (const dir of Object.keys(get().dirs)) {
         if (dir !== root && !dir.startsWith(inside)) continue;
+        if (touched && !touched.has(dir.replace(/\/$/, ''))) continue;
         if (shown.has(dir) || dir === root) get().loadDir(dir);
         else if (!readingDirs.has(dir)) dropped.push(dir);
       }
@@ -1702,7 +1713,13 @@ export const useStore = create<State>((set, get) => ({
      * asks first.
      */
     let saidUnsaved = '';
+    let countedBuffers: State['buffers'] | null = null;
+    let countedStyle: unknown = null;
     useStore.subscribe((state) => {
+      // Every store update lands here; the count only moves with the buffers or the style.
+      if (state.buffers === countedBuffers && state.settings.codeStyle === countedStyle) return;
+      countedBuffers = state.buffers;
+      countedStyle = state.settings.codeStyle;
       let count = 0;
       for (const buffer of Object.values(state.buffers)) if (buffer.text !== buffer.savedText) count += 1;
       // With Auto save on, a quit saves them without asking.
@@ -1770,7 +1787,11 @@ export const useStore = create<State>((set, get) => ({
      * for every keystroke that moves anything else in the store.
      */
     let saidGroups = '';
+    let toldFrom: unknown[] = [];
     const sayGroups = (state: State) => {
+      const from = [state.groups, state.sessions, state.activeSessionId, state.homedir];
+      if (from.every((one, i) => one === toldFrom[i])) return;
+      toldFrom = from;
       const list = state.groups.map((group) => ({
         id: group.id,
         name: group.name,
@@ -3479,8 +3500,20 @@ export const useStore = create<State>((set, get) => ({
   },
 
   notifyResize(sessionId, cols, rows) {
-    const session = get().sessions[sessionId];
-    if (session?.ptyId) window.api.pty.resize(session.ptyId, cols, rows);
+    /*
+     * xterm has already redrawn at the new size; the program behind it is told on
+     * the trailing edge. Dragging a divider resized every terminal beside it on
+     * every pointer move, and each resize makes Claude repaint its whole screen.
+     */
+    window.clearTimeout(resizeTimers.get(sessionId));
+    resizeTimers.set(
+      sessionId,
+      window.setTimeout(() => {
+        resizeTimers.delete(sessionId);
+        const session = get().sessions[sessionId];
+        if (session?.ptyId) window.api.pty.resize(session.ptyId, cols, rows);
+      }, RESIZE_SETTLE_MS),
+    );
   },
 
   markActivity(sessionId) {
@@ -3528,7 +3561,9 @@ export const useStore = create<State>((set, get) => ({
   },
 
   setTitle(sessionId, title) {
-    const clean = title.trim();
+    // Claude animates a spinner at the front of its title while it works: kept, every
+    // frame would replace the sessions map and re-render every tab, ten times a second.
+    const clean = title.replace(TITLE_SPINNER, '').trim();
     if (!clean) return;
     set((state) =>
       state.sessions[sessionId] && state.sessions[sessionId].title !== clean
@@ -3635,7 +3670,8 @@ export const useStore = create<State>((set, get) => ({
     const session = state.sessions[sessionId];
     if (!session || session.kind !== 'claude' || session.limitHit) return;
 
-    const tail = (outputTails.get(sessionId) ?? '') + chunk;
+    // Only the end of a chunk can matter, and a hidden terminal's chunk runs to a quarter megabyte.
+    const tail = (outputTails.get(sessionId) ?? '') + (chunk.length > TAIL ? chunk.slice(-TAIL) : chunk);
     outputTails.set(sessionId, tail.slice(-TAIL));
 
     const pattern = limitRegex(state.settings.limitPattern);

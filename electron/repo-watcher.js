@@ -36,7 +36,15 @@ const SETTLE_MS = 400;
  * which costs a `readdir` and nothing else. So churn in here is reported as
  * `noise`: the tree listens to it, git does not.
  */
-const IGNORED = new Set(['node_modules', 'dist', 'release', '.next', '__pycache__', '.venv', 'target', 'build', '.turbo']);
+const IGNORED = new Set([
+  'node_modules', 'dist', 'release', '.next', '__pycache__', '.venv', 'target', 'build', '.turbo',
+  // The caches of Angular, Gradle, Nx and the bundlers, and test coverage: rewritten
+  // through every build or `ng serve`, and never anything git is asked about.
+  '.angular', '.gradle', '.nx', '.parcel-cache', '.cache', 'coverage',
+]);
+
+/** Past this many folders in one burst, the report says "anything" rather than listing them. */
+const MAX_DIRS = 256;
 
 /**
  * The parts of `.git` worth waking up for.
@@ -68,7 +76,7 @@ const RANK = { noise: 0, tree: 1, git: 2 };
 class RepoWatcher {
   /**
    * @param {object} deps
-   * @param {(root: string, kind: 'tree' | 'git') => void} deps.emit
+   * @param {(root: string, kind: 'tree' | 'git' | 'noise', change: { dirs: string[] | null, structural: boolean }) => void} deps.emit
    */
   constructor({ emit, settleMs = SETTLE_MS }) {
     this.emit = emit;
@@ -93,7 +101,7 @@ class RepoWatcher {
 
     let watcher;
     try {
-      watcher = fs.watch(root, { recursive: true }, (_event, name) => this.#saw(root, name));
+      watcher = fs.watch(root, { recursive: true }, (event, name) => this.#saw(root, name, event));
     } catch {
       // An unreadable or enormous tree; the panel still works, it just will not
       // refresh by itself. Failing loudly here would be worse than that.
@@ -139,7 +147,7 @@ class RepoWatcher {
    * `git status` several times for one action, so the timer restarts on every
    * event and only the quiet at the end of a burst sends anything.
    */
-  #saw(root, name) {
+  #saw(root, name, event = 'rename') {
     /*
      * macOS reports the watched folder itself, under its own name, as though it
      * were something inside it — when the folder was just created, or its own
@@ -150,8 +158,15 @@ class RepoWatcher {
      * shares the repository's name is still heard.
      */
     if (name && name === path.basename(root) && !fs.existsSync(path.join(root, name))) return;
-    const kind = interesting(name ?? '');
+    let kind = interesting(name ?? '');
     if (!kind) return;
+    /*
+     * The index alone is something staged, or only a `git status` run in a
+     * session, which rewrites it: the status is what to read again, not the whole
+     * history and every branch. HEAD and the refs moving still say `git`.
+     */
+    const indexOnly = kind === 'git' && /^\.git[/\\]index$/.test(name);
+    if (indexOnly) kind = 'tree';
     const entry = this.watching.get(root);
     if (!entry) return;
 
@@ -160,6 +175,24 @@ class RepoWatcher {
     // leave the history and the branch list stale — while a build writing into
     // `dist` must not be dressed up as a change git should look at.
     if (RANK[kind] > RANK[entry.kind]) entry.kind = kind;
+    /*
+     * Which folders' listings to read again, and whether any listing changed at
+     * all. Without them every save re-read every folder on screen in every window:
+     * `change` is a file's content, which no listing shows; `rename` is something
+     * appearing, going or moving, in the folder that holds it.
+     */
+    if (kind !== 'git' && !indexOnly) {
+      if (event !== 'change') entry.structural = true;
+      if (entry.dirs !== null) {
+        entry.dirs ??= new Set();
+        entry.dirs.add(path.join(root, path.dirname(name)));
+        // Under load macOS can name the folder rather than the file inside it: the
+        // folder's own listing is then the one that changed. Listed, it is read
+        // again only if it is a folder somebody has open.
+        entry.dirs.add(path.join(root, name));
+        if (entry.dirs.size > MAX_DIRS) entry.dirs = null;
+      }
+    }
     if (entry.timer) clearTimeout(entry.timer);
     /*
      * Quiet for a moment, or long enough already. Waiting only for quiet, a
@@ -178,11 +211,16 @@ class RepoWatcher {
     if (entry.lastAt) wait = Math.max(wait, entry.lastAt + this.settleMs * 3 - now);
     entry.timer = setTimeout(() => {
       const reporting = entry.kind;
+      // `undefined` when only `.git` moved: no folder of the tree did.
+      const dirs = entry.dirs === undefined ? [] : entry.dirs === null ? null : [...entry.dirs];
+      const structural = Boolean(entry.structural);
       entry.kind = 'noise';
+      entry.dirs = undefined;
+      entry.structural = false;
       entry.timer = null;
       entry.since = null;
       entry.lastAt = Date.now();
-      this.emit(root, reporting);
+      this.emit(root, reporting, { dirs, structural });
     }, wait);
     entry.timer.unref?.();
   }

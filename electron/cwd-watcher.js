@@ -26,7 +26,7 @@ const INTERVAL = 2500;
  * to feel immediate still does — this only stops the app asking a question it
  * already knows the answer to, hundreds of times an hour.
  */
-const IDLE_INTERVAL = 10000;
+const IDLE_INTERVAL = 15000;
 
 /** Quiet for this long, and the poll slows down. */
 const QUIET_BEFORE_IDLE = 60000;

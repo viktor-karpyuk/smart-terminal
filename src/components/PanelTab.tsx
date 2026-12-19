@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, memo } from 'react';
 import { ProjectBranchWidget } from './ProjectBranches';
 import { openInIdeWindow, useStore } from '../state/store';
 import { leafOfTab } from '../state/layout';
@@ -20,7 +20,7 @@ import { dirtyUnder } from '../lib/dirtyIndex';
  * thing — and it carries the one signal a session tab does not have room for:
  * whether anything in it is unsaved.
  */
-export function PanelTab({
+function PanelTabView({
   panelId,
   selected,
   leafId,
@@ -365,3 +365,6 @@ function FolderMenu({
     </Popover>
   );
 }
+
+/** Memoized: a parent re-rendering with the same props leaves it alone. */
+export const PanelTab = memo(PanelTabView);

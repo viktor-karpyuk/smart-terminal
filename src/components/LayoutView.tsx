@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useRef } from 'react';
+import { Fragment, memo, useCallback, useRef } from 'react';
 import { startDrag as beginDrag } from '../lib/resize';
 import type { LayoutNode, SplitNode } from '../state/types';
 import { useStore } from '../state/store';
@@ -9,12 +9,13 @@ const MIN_FRACTION = 0.06;
 /** A pane can be dragged down to its tab strip and no further; past that it stays there, collapsed. */
 const MIN_PIXELS = 34;
 
-export function LayoutView({ node }: { node: LayoutNode }) {
+/** Memoized: the tree is rebuilt only along what changed, so the rest keeps its nodes and skips rendering. */
+export const LayoutView = memo(function LayoutView({ node }: { node: LayoutNode }) {
   if (node.type === 'leaf') return <Pane leaf={node} />;
   return <Split node={node} />;
-}
+});
 
-function Split({ node }: { node: SplitNode }) {
+const Split = memo(function Split({ node }: { node: SplitNode }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const resizeSplit = useStore((s) => s.resizeSplit);
 
@@ -77,4 +78,4 @@ function Split({ node }: { node: SplitNode }) {
       ))}
     </div>
   );
-}
+});

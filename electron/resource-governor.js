@@ -125,7 +125,7 @@ class ResourceGovernor {
     if (this.sys.table) return this.sys.table();
     // Shared with the folder watcher, which asks the same question more often.
     try {
-      return (await processTable.sample({ maxAgeMs: 2500 })).map(({ pid, ppid, rss, cpu }) => ({ pid, ppid, rss, cpu }));
+      return (await processTable.sample({ maxAgeMs: 5000 })).map(({ pid, ppid, rss, cpu }) => ({ pid, ppid, rss, cpu }));
     } catch {
       return [];
     }

@@ -26,9 +26,6 @@ const fs = require('node:fs');
  * A partial character at the *end* of a read lands in the held-back remainder
  * and is read again, whole, next time.
  */
-function lastNewline(text) {
-  return text.lastIndexOf('\n');
-}
 
 /**
  * The complete lines a file has gained since `offset`.
@@ -41,11 +38,17 @@ function lastNewline(text) {
  * caller that keeps state derived from earlier lines has to throw that away when
  * it sees this.
  *
+ * `maxBytes` caps one read, so a conversation of hundreds of megabytes followed
+ * for the first time is taken in pieces rather than in one allocation on the main
+ * thread. `capped` then says there is more to read already. A single line longer
+ * than the cap is still read whole: stopping short of it would never get past it.
+ *
  * @param {string} file
  * @param {number} offset byte offset a previous read stopped at
- * @returns {{ lines: string[], offset: number, restarted: boolean, size: number } | null}
+ * @param {{ maxBytes?: number }} [options]
+ * @returns {{ lines: string[], offset: number, restarted: boolean, size: number, capped: boolean } | null}
  */
-function linesSince(file, offset = 0) {
+function linesSince(file, offset = 0, { maxBytes = Infinity } = {}) {
   let size;
   try {
     size = fs.statSync(file).size;
@@ -57,9 +60,8 @@ function linesSince(file, offset = 0) {
   const restarted = from > size;
   if (restarted) from = 0;
 
-  if (from === size) return { lines: [], offset: from, restarted, size };
+  if (from === size) return { lines: [], offset: from, restarted, size, capped: false };
 
-  let text;
   const handle = (() => {
     try {
       return fs.openSync(file, 'r');
@@ -68,29 +70,44 @@ function linesSince(file, offset = 0) {
     }
   })();
   if (handle === null) return null;
+  let bytes;
+  let capped = false;
   try {
-    const chunk = Buffer.allocUnsafe(size - from);
-    const read = fs.readSync(handle, chunk, 0, chunk.length, from);
-    text = (read === chunk.length ? chunk : chunk.subarray(0, read)).toString('utf8');
+    const readFrom = (length) => {
+      const chunk = Buffer.allocUnsafe(length);
+      const read = fs.readSync(handle, chunk, 0, length, from);
+      return read === length ? chunk : chunk.subarray(0, read);
+    };
+    const want = size - from;
+    if (want > maxBytes) {
+      bytes = readFrom(maxBytes);
+      capped = true;
+      // One line longer than the cap: read it all, or the reader never moves on.
+      if (bytes.lastIndexOf(0x0a) < 0) {
+        bytes = readFrom(want);
+        capped = false;
+      }
+    } else bytes = readFrom(want);
   } catch {
     return null;
   } finally {
     fs.closeSync(handle);
   }
 
-  const end = lastNewline(text);
+  // Found in the bytes, so the offset needs no re-encoding: a newline is one byte,
+  // and everything before it is whole characters.
+  const end = bytes.lastIndexOf(0x0a);
   // Nothing complete yet: a first line still being written. The offset stays put
   // and the whole thing is read again next time, which is the cheap case anyway.
-  if (end < 0) return { lines: [], offset: from, restarted, size };
+  if (end < 0) return { lines: [], offset: from, restarted, size, capped: false };
 
-  const complete = text.slice(0, end);
+  const complete = bytes.toString('utf8', 0, end);
   return {
     lines: complete.split('\n').filter((line) => line.trim()),
-    // Counted in bytes, not characters: the file is addressed in bytes and a
-    // transcript is full of text that is not ASCII.
-    offset: from + Buffer.byteLength(text.slice(0, end + 1), 'utf8'),
+    offset: from + end + 1,
     restarted,
     size,
+    capped,
   };
 }
 

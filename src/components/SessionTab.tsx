@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { useStore } from '../state/store';
 import { dockTerminal, terminalHome } from '../lib/toolDock';
 import { formatBytes, sessionLabel, cutName } from '../lib/labels';
@@ -19,7 +20,7 @@ interface Props {
  * session streaming output only re-renders its own tab — not every pane in the
  * window, several times a second.
  */
-export function SessionTab({ sessionId, selected, tight, grouped }: Props) {
+function SessionTabView({ sessionId, selected, tight, grouped }: Props) {
   const nameMax = useNameMax();
   const session = useStore((s) => s.sessions[sessionId]);
   const profile = useStore((s) => {
@@ -227,3 +228,6 @@ function kindOf(kind: 'claude' | 'shell' | 'login') {
   if (kind === 'login') return 'signing in';
   return 'Claude';
 }
+
+/** Memoized: a parent re-rendering with the same props leaves it alone. */
+export const SessionTab = memo(SessionTabView);
