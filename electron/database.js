@@ -340,6 +340,10 @@ class Database {
     if (windowColumns.size && !windowColumns.has('sections')) {
       this.db.exec('ALTER TABLE windows ADD COLUMN sections TEXT');
     }
+    // What the window is: the whole workbench, or one project taken out into an IDE window of its own.
+    if (windowColumns.size && !windowColumns.has('kind')) {
+      this.db.exec('ALTER TABLE windows ADD COLUMN kind TEXT');
+    }
 
     // How a group was laid out, so closing it and bringing it back is not the same
     // as bringing back a pile of tabs that happen to share a name.
@@ -1512,19 +1516,29 @@ class Database {
    */
   lastClosedWindow(openIds = []) {
     const rows = this.db
-      .prepare('SELECT id, bounds FROM windows WHERE closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 20')
+      .prepare('SELECT id, bounds, kind FROM windows WHERE closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 20')
       .all();
     const open = new Set(openIds);
     const found = rows.find((row) => !open.has(row.id));
-    return found ? { id: found.id, bounds: safeParse(found.bounds) } : null;
+    return found ? { id: found.id, bounds: safeParse(found.bounds), kind: found.kind || 'main' } : null;
+  }
+
+  /** A window that is not coming back in any form: an IDE window whose project went back to the workbench. */
+  forgetWindow(windowId) {
+    this.db.prepare('DELETE FROM windows WHERE id = ?').run(windowId);
+  }
+
+  /** Say what a window is. Written once, when an IDE window is made; a row with none is the workbench. */
+  setWindowKind(windowId, kind) {
+    this.db.prepare('UPDATE windows SET kind = ? WHERE id = ?').run(kind === 'ide' ? 'ide' : null, windowId);
   }
 
   /** Windows that were open last time, so a launch brings them all back. */
   openWindows() {
     return this.db
-      .prepare('SELECT id, bounds FROM windows WHERE closed_at IS NULL ORDER BY opened_at')
+      .prepare('SELECT id, bounds, kind FROM windows WHERE closed_at IS NULL ORDER BY opened_at')
       .all()
-      .map((row) => ({ id: row.id, bounds: safeParse(row.bounds) }));
+      .map((row) => ({ id: row.id, bounds: safeParse(row.bounds), kind: row.kind || 'main' }));
   }
 
   loadWorkspace(windowId) {
@@ -1548,6 +1562,7 @@ class Database {
       // what stops their tabs looking like sessions that died.
       panels: parse(row.panels, []) ?? [],
       sections: parse(row.sections, []) ?? [],
+      kind: row.kind || 'main',
       updatedAt: row.updated_at,
     };
   }
