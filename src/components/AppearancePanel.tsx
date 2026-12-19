@@ -796,7 +796,7 @@ function LookSection() {
             key={key}
             label={label}
             hint={what.charAt(0).toUpperCase() + what.slice(1) + '.'}
-            checked={settings.titleBar[key]}
+            checked={settings.titleBar[key] !== false}
             onChange={(on) => updateSettings({ titleBar: { ...settings.titleBar, [key]: on } })}
           />
         ))}
