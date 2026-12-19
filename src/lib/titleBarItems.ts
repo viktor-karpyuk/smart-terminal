@@ -1,5 +1,6 @@
 /** What the title bar can show, in the order it shows them. */
 export const TITLE_BAR_ITEMS: Array<[keyof import('../state/types').TitleBarItems, string, string]> = [
+  ['search', 'Search', 'files, commands, lines and symbols (⌘P)'],
   ['week', 'Week', "the account's weekly usage"],
   ['sessions', 'Sessions', 'Claude sessions running, and their memory'],
   ['mem', 'Memory', 'memory used'],

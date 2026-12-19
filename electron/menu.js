@@ -63,6 +63,8 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
       label: 'Session',
       submenu: [
         { label: 'New Window', accelerator: 'CmdOrCtrl+Shift+N', click: () => newWindow() },
+        // The folder in front, out into a window that is only the IDE; in an IDE window, back into the workbench.
+        { label: 'Open in IDE Window', accelerator: 'CmdOrCtrl+Alt+E', click: action('open-ide') },
         // The browser shortcut, because it is the same act: the window you just
         // closed, back with everything that was in it.
         {
@@ -196,6 +198,10 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
           label: 'Save Memory Snapshot…',
           click: () => saveMemorySnapshot(),
         },
+        {
+          label: 'Record a Performance Profile (15 s)',
+          click: () => recordProfile(),
+        },
         { type: 'separator' },
         {
           label: 'Claude Code Docs',
@@ -250,4 +256,35 @@ async function saveMemorySnapshot() {
   }
 }
 
-module.exports = { buildMenu, saveMemorySnapshot };
+/*
+ * Where the time goes, as the app is: fifteen seconds of CPU in the main
+ * process and every window, and each process's CPU and memory, written to
+ * Downloads with a summary that says it function by function.
+ */
+let profiling = false;
+async function recordProfile(seconds = 15) {
+  if (profiling) return;
+  profiling = true;
+  const front = BrowserWindow.getFocusedWindow() ?? undefined;
+  try {
+    const { Notification } = require('electron');
+    if (Notification.isSupported()) new Notification({ title: 'Recording a performance profile', body: `Use the app as you were for ${seconds} seconds.` }).show();
+    const windows = BrowserWindow.getAllWindows()
+      .filter((win) => !win.isDestroyed())
+      .map((win) => ({ kind: 'window', title: win.getTitle(), win }));
+    const { recordPerformanceProfile } = require('./perf-profile');
+    const result = await recordPerformanceProfile({ app, windows, seconds, dir: app.getPath('downloads') });
+    shell.showItemInFolder(path.join(result.dir, 'summary.txt'));
+    await dialog.showMessageBox(front, {
+      type: 'info',
+      message: 'Performance profile saved',
+      detail: `In your Downloads: ${path.basename(result.dir)}\n\nsummary.txt says where the time went. The .cpuprofile files open in Chrome DevTools (Performance → Load profile).`,
+    });
+  } catch (error) {
+    dialog.showErrorBox('The performance profile could not be recorded', String(error?.message ?? error));
+  } finally {
+    profiling = false;
+  }
+}
+
+module.exports = { buildMenu, saveMemorySnapshot, recordProfile };
