@@ -35,6 +35,9 @@ const { WorktreePulls } = require('./worktree-prs');
 const { execFile } = require('node:child_process');
 const { fileSize } = require('./disk-usage');
 
+/** The least time between two looks at one worktree prompted by finished turns. */
+const TURN_REFRESH_MS = 90_000;
+
 const DAY = 86_400_000;
 /** How long the last inventory is trusted to resolve ids for a removal. */
 const LAST_INVENTORY_MS = 10 * 60_000;
@@ -827,6 +830,29 @@ class Housekeeping {
     if (this.last) this.last.items = this.last.items.map((one) => (one.id === built.id ? built : one));
     this.emit('worktree', built);
     return built;
+  }
+
+  /**
+   * The same, for a session that finished a turn: fifteen sessions end a turn a
+   * minute between them, and each refresh is dozens of git processes and a call to
+   * GitHub. So only a worktree the list already shows, at most once a minute and a
+   * half each, the turns in between folded into one trailing look.
+   */
+  refreshWorktreeSoon(target) {
+    const known = (this.last?.items ?? []).filter((one) => one.kind === 'worktree' && one.path);
+    const hit = known.find((one) => one.path === target || target.startsWith(one.path + path.sep));
+    if (!hit) return;
+    this.soon ??= new Map();
+    const held = this.soon.get(hit.path) ?? { at: 0, timer: null };
+    if (held.timer) return;
+    const wait = Math.max(5000, held.at + TURN_REFRESH_MS - Date.now());
+    held.timer = setTimeout(() => {
+      held.timer = null;
+      held.at = Date.now();
+      this.refreshWorktree(hit.path).catch(() => {});
+    }, wait);
+    held.timer.unref?.();
+    this.soon.set(hit.path, held);
   }
 
   /** Ask GitHub again about the PRs of these worktrees (or all of them), now. */

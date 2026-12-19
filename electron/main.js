@@ -439,7 +439,9 @@ let monitor = null;
 // One watcher for both the Git panel and the file tree: they are looking at the
 // same folder, and a file appearing is news to each of them. Ref-counted inside,
 // so either can hold the same root without blinding the other.
-const repos = new RepoWatcher({ emit: (root, kind) => send('tree:changed', { root, kind }) });
+// `dirs`: the folders whose listings changed (null: too many to say); `structural`:
+// whether any listing changed at all, or only what is inside files.
+const repos = new RepoWatcher({ emit: (root, kind, change) => send('tree:changed', { root, kind, ...change }) });
 /**
  * The kubectl processes that keep talking — a followed log, a forwarded port.
  *
@@ -623,7 +625,7 @@ function createRemoteServer() {
         return { ptyId, cols: size.cols, rows: size.rows, kind: size.kind, title: db.getSession(sessionId)?.title ?? '', replay: recentOutput.get(ptyId) };
       },
       write: (ptyId, data) => {
-        cwdWatcher?.wake();
+        if (typeof data === 'string' && data.includes('\r')) cwdWatcher?.wake();
         noteTyping(sessionByPty.get(ptyId));
         ptys.write(ptyId, data);
       },
@@ -666,7 +668,7 @@ function createOrgRelay() {
       return { ptyId, cols: size.cols, rows: size.rows, kind: size.kind, title: db.getSession(sessionId)?.title ?? '', replay: recentOutput.get(ptyId) };
     },
     write: (ptyId, data) => {
-      cwdWatcher?.wake();
+      if (typeof data === 'string' && data.includes('\r')) cwdWatcher?.wake();
       noteTyping(sessionByPty.get(ptyId));
       ptys.write(ptyId, data);
     },
@@ -2182,9 +2184,10 @@ function registerIpc() {
   });
 
   ipcMain.on('pty:write', (_e, { id, data }) => {
-    // Typing is the cheapest possible hint that the picture is about to change,
-    // and it is what lets the cwd watcher idle without anyone noticing.
-    cwdWatcher?.wake();
+    // A command run is the cheapest possible hint that the picture is about to
+    // change, and it is what lets the cwd watcher idle without anyone noticing.
+    // Only Enter: every other key kept fifteen sessions' poll at full rate.
+    if (typeof data === 'string' && data.includes('\r')) cwdWatcher?.wake();
     noteTyping(sessionByPty.get(id));
     ptys.write(id, data);
   });
@@ -5086,7 +5089,7 @@ function handleHook(request) {
       for (const [ptyId, owner] of sessionByPty) {
         if (owner !== sessionId) continue;
         const cwd = cwdWatcher?.known?.get(ptyId)?.cwd ?? null;
-        if (cwd && housekeeping?.last) housekeeping.refreshWorktree(cwd).catch(() => {});
+        if (cwd && housekeeping?.last) housekeeping.refreshWorktreeSoon(cwd);
         break;
       }
     }

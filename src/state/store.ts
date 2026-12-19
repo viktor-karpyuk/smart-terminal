@@ -1400,7 +1400,11 @@ export const useStore = create<State>((set, get) => ({
      * recently on screen, and re-reading a folder nobody has opened would be
      * work done for nobody.
      */
-    window.api.files.onTreeChanged(({ root }) => {
+    window.api.files.onTreeChanged(({ root, dirs, structural }) => {
+      // Only contents changed, or only `.git`: no listing on screen is different.
+      if (structural === false || (Array.isArray(dirs) && dirs.length === 0)) return;
+      // The folders that changed, when the watcher could say; otherwise all of them.
+      const touched = Array.isArray(dirs) ? new Set(dirs.map((dir) => dir.replace(/\/$/, ''))) : null;
       const inside = `${root.replace(/\/$/, '')}/`;
       /*
        * Read again only what is on screen: a panel's root and the folders
@@ -1417,6 +1421,7 @@ export const useStore = create<State>((set, get) => ({
       const dropped: string[] = [];
       for (const dir of Object.keys(get().dirs)) {
         if (dir !== root && !dir.startsWith(inside)) continue;
+        if (touched && !touched.has(dir.replace(/\/$/, ''))) continue;
         if (shown.has(dir) || dir === root) get().loadDir(dir);
         else if (!readingDirs.has(dir)) dropped.push(dir);
       }

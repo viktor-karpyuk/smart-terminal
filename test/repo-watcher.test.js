@@ -216,3 +216,20 @@ test('releasing something never watched is not an error', () => {
 });
 
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+test('a report names the folders that changed', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'd-')));
+  fs.mkdirSync(path.join(root, 'src'));
+  const seen = [];
+  const watcher = new RepoWatcher({ emit: (_r, kind, change) => seen.push({ kind, ...change }), settleMs: 700 });
+  watcher.watch(root);
+  try {
+    fs.writeFileSync(path.join(root, 'src', 'new.ts'), 'x');
+    await heard(seen, 1);
+    assert.equal(seen[0].kind, 'tree');
+    assert.ok(seen[0].dirs.includes(path.join(root, 'src')), `src is among ${seen[0].dirs}`);
+    assert.equal(seen[0].structural, true, 'a file appearing changes a listing');
+  } finally {
+    watcher.stop();
+  }
+});

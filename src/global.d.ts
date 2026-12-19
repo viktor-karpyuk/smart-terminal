@@ -1157,7 +1157,19 @@ export interface SessionStats {
 }
 
 declare global {
-  interface Window {
+  /**
+ * A burst of changes under a watched root. `dirs` names the folders whose listings
+ * may have changed (null: too many to say, read everything shown); `structural` is
+ * false when only file contents changed, which no listing shows.
+ */
+interface TreeChange {
+  root: string;
+  kind: 'tree' | 'git' | 'noise';
+  dirs?: string[] | null;
+  structural?: boolean;
+}
+
+interface Window {
     api: {
       platform: string;
       windowId: string;
@@ -1460,7 +1472,7 @@ declare global {
       git: {
         watch(root: string): void;
         unwatch(root: string): void;
-        onChanged(fn: (payload: { root: string; kind: 'tree' | 'git' | 'noise' }) => void): () => void;
+        onChanged(fn: (payload: TreeChange) => void): () => void;
         call(name: string, root: string, args?: unknown): Promise<GitResult>;
       };
       kube: {
@@ -1596,7 +1608,7 @@ declare global {
         ): () => void;
         watchTree(root: string): void;
         unwatchTree(root: string): void;
-        onTreeChanged(handler: (payload: { root: string; kind: 'tree' | 'git' | 'noise' }) => void): () => void;
+        onTreeChanged(handler: (payload: TreeChange) => void): () => void;
         reveal(file: string): void;
         rename(from: string, to: string): Promise<FileChange>;
         move(from: string, dir: string): Promise<FileChange>;

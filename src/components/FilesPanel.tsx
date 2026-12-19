@@ -306,8 +306,12 @@ export function FilesPanel({ panelId }: { panelId: string }) {
   // Something changed under the folder: what the languages said about those files is stale.
   useEffect(() => {
     if (!panelRoot) return;
-    const stop = window.api.git.onChanged(({ root: changed, kind }) => {
-      if (kind === 'tree' && (changed.startsWith(panelRoot) || panelRoot.startsWith(changed))) forgetDescriptions(changed);
+    const stop = window.api.git.onChanged(({ root: changed, kind, dirs }) => {
+      if (kind !== 'tree' || !(changed.startsWith(panelRoot) || panelRoot.startsWith(changed))) return;
+      // Only the folders that changed: forgetting the whole root sent every row on
+      // screen back to the disk to be described again, after every save.
+      if (Array.isArray(dirs)) for (const dir of dirs) forgetDescriptions(dir);
+      else forgetDescriptions(changed);
     });
     return () => {
       stop();
