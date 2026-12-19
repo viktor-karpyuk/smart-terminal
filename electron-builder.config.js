@@ -89,7 +89,9 @@ module.exports = {
     // The dashboard's heavy reads run in a worker thread, which Node loads itself and cannot read from inside the archive.
     'electron/jenkins-metrics-worker.js', 'electron/disk-usage-worker.js', 'electron/db-sizes-worker.js', 'electron/db-sizes.js', 'electron/jenkins-metrics.js', 'electron/jenkins-board.js', 'electron/jenkins-insights.js', 'electron/jenkins-api.js',
     // Consoles are redacted and cut for the index in a thread of their own.
-    'electron/jenkins-index-worker.js', 'electron/jenkins-extras.js', 'electron/jenkins-redact.js'],
+    'electron/jenkins-index-worker.js', 'electron/jenkins-extras.js', 'electron/jenkins-redact.js',
+    // A cluster's big reads are run and shaped in a thread of their own.
+    'electron/kube-worker.js', 'electron/kube.js', 'electron/kube-map.js', 'electron/kube-edit.js', 'electron/cli-env.js'],
   mac: {
     target: [
       { target: 'dmg', arch: ['arm64'] },

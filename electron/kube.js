@@ -115,6 +115,128 @@ async function environment() {
 
 function forgetEnvironment() {
   cachedEnv = null;
+  offThread.close();
+}
+
+/** Take an environment worked out elsewhere — by the main process, for its worker. */
+function useEnvironment(env) {
+  if (env && typeof env.PATH === 'string') cachedEnv = Promise.resolve({ ...process.env, PATH: env.PATH });
+}
+
+/*
+ * The reads whose answers are big: every pod, every event, the overview and the
+ * map of a whole cluster. kubectl's JSON for those is tens of megabytes on a
+ * large cluster, and parsing it and making rows of it held the main thread —
+ * and every window with it — for hundreds of milliseconds each refresh. They
+ * run in a worker thread (kube-worker.js); none of them keeps an answer
+ * between calls, so nothing here and there can disagree.
+ */
+const OFFLOADED = new Set(['list', 'events', 'summary', 'topology']);
+const OFF_THREAD_MS = 120_000;
+const OFF_THREAD_IDLE_MS = 5 * 60_000;
+
+function kubeWorkerPath(dir, sep = require('node:path').sep) {
+  return require('node:path').join(dir, 'kube-worker.js').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
+}
+
+const offThread = {
+  worker: null,
+  off: false,
+  asking: new Map(),
+  nextId: 0,
+  restTimer: null,
+
+  ask(name, args, env) {
+    return new Promise((resolve, reject) => {
+      let worker = this.worker;
+      if (!worker) {
+        try {
+          const { Worker } = require('node:worker_threads');
+          worker = new Worker(kubeWorkerPath(__dirname));
+        } catch (error) {
+          reject(Object.assign(new Error(String(error?.message ?? error)), { fatal: true }));
+          return;
+        }
+        worker.on('message', ({ id, value, error }) => {
+          const entry = this.asking.get(id);
+          if (!entry) return;
+          this.asking.delete(id);
+          clearTimeout(entry.timer);
+          if (error) entry.reject(new Error(error)); else entry.resolve(value);
+          this.rest();
+        });
+        const lost = (error, fatal) => {
+          if (this.worker !== worker) return;
+          this.worker = null;
+          for (const [id, entry] of this.asking) {
+            clearTimeout(entry.timer);
+            entry.reject(Object.assign(new Error(String(error?.message ?? 'The Kubernetes thread stopped')), { fatal }));
+            this.asking.delete(id);
+          }
+        };
+        worker.on('error', (error) => lost(error, true));
+        worker.on('exit', () => lost(new Error('The Kubernetes thread stopped'), false));
+        this.worker = worker;
+      }
+      clearTimeout(this.restTimer);
+      this.nextId += 1;
+      const id = this.nextId;
+      const timer = setTimeout(() => {
+        if (!this.asking.delete(id)) return;
+        reject(new Error(`kubectl did not answer within ${OFF_THREAD_MS / 1000} seconds.`));
+      }, OFF_THREAD_MS);
+      timer.unref?.();
+      this.asking.set(id, { resolve, reject, timer });
+      // Held open while it has work; idle, it must not keep the app from quitting.
+      worker.ref();
+      try {
+        worker.postMessage({ id, name, args, env });
+      } catch (error) {
+        this.asking.delete(id);
+        clearTimeout(timer);
+        reject(Object.assign(error, { fatal: true }));
+      }
+    });
+  },
+
+  rest() {
+    clearTimeout(this.restTimer);
+    if (this.asking.size) return;
+    this.worker?.unref();
+    this.restTimer = setTimeout(() => this.close(), OFF_THREAD_IDLE_MS);
+    this.restTimer.unref?.();
+  },
+
+  close() {
+    clearTimeout(this.restTimer);
+    const worker = this.worker;
+    this.worker = null;
+    for (const [id, entry] of this.asking) {
+      clearTimeout(entry.timer);
+      entry.reject(Object.assign(new Error('The Kubernetes thread was stopped'), { fatal: true }));
+      this.asking.delete(id);
+    }
+    if (worker) void worker.terminate().catch(() => {});
+  },
+};
+
+/**
+ * One of the big reads, answered in the worker thread; here instead when no
+ * thread can be had. Same arguments, same answer as calling it directly.
+ */
+async function offload(name, args = {}) {
+  if (!OFFLOADED.has(name)) throw new Error(`${String(name)} is not a read that runs off the main thread`);
+  if (!offThread.off) {
+    try {
+      const env = await environment();
+      return await offThread.ask(name, args, { PATH: env.PATH });
+    } catch (error) {
+      if (!error?.fatal) return { ok: false, error: String(error?.message ?? error) };
+      // A stop asked for (forgetEnvironment) is not a thread that cannot run: the next read starts another.
+      if (!/was stopped/.test(String(error?.message))) offThread.off = true;
+    }
+  }
+  return module.exports[name](args);
 }
 
 async function run(args, { timeout = TIMEOUT, stdin = null } = {}) {
@@ -2805,6 +2927,10 @@ module.exports = {
   cleanError,
   shortenApiError,
   forgetEnvironment,
+  useEnvironment,
+  offload,
+  OFFLOADED,
+  kubeWorkerPath,
   forgetAnswers,
   memo,
 };
