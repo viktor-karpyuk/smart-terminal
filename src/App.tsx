@@ -218,7 +218,8 @@ export function App() {
         {settings.sidebarVisible && (
           <>
             <Sidebar />
-            <SidebarResizer />
+            {/* The handle drags the lists' width, so it is there only while they are. */}
+            {settings.sidebarPanelOpen && (settings.sidebarShowSessions || settings.sidebarShowFolders || settings.sidebarShowMonitor) && <SidebarResizer />}
           </>
         )}
         <main className="grid">
@@ -260,7 +261,7 @@ function SidebarResizer() {
   return (
     <div
       className="sidebar-resizer"
-      onDoubleClick={() => updateSettings({ sidebarVisible: false })}
+      onDoubleClick={() => updateSettings({ sidebarPanelOpen: false })}
       onPointerDown={(event) => {
         event.preventDefault();
         const startX = event.clientX;
@@ -276,7 +277,8 @@ function SidebarResizer() {
            * sidebar you were using and not a stub.
            */
           if (wanted < HIDE_BELOW) {
-            updateSettings({ sidebarVisible: false });
+            // Collapsed to its strip of icons, not hidden: the arrow brings it back.
+            updateSettings({ sidebarPanelOpen: false });
             stop();
             return;
           }

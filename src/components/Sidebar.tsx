@@ -525,7 +525,7 @@ export function Sidebar() {
         build, and a sidebar too narrow to read its own headings is the one
         shape it must never take.
       */}
-      {showsSomething && (
+      {showsSomething && settings.sidebarPanelOpen && (
       <div className="sidebar" style={{ width: Math.min(520, Math.max(SIDEBAR_MIN, settings.sidebarWidth)) }}>
       <div className="sidebar-lists">
         {open.map((which, index) => (
@@ -1920,15 +1920,37 @@ function ActivityBar() {
   const setUsagePanelOpen = useStore((s) => s.setUsagePanelOpen);
   const setHistoryOpen = useStore((s) => s.setHistoryOpen);
   const setAppearanceOpen = useStore((s) => s.setAppearanceOpen);
+  const panelOpen = settings.sidebarPanelOpen;
+  /*
+   * A list's button opens the panel when it is collapsed, showing that list,
+   * rather than switching the list off behind a panel nobody can see. With the
+   * panel open it switches the list on and off as before.
+   */
+  const showList = (key: 'sidebarShowSessions' | 'sidebarShowFolders' | 'sidebarShowMonitor') => {
+    if (!panelOpen) updateSettings({ sidebarPanelOpen: true, [key]: true });
+    else updateSettings({ [key]: !settings[key] });
+  };
 
   return (
     <nav className="activity-bar" aria-label="Sidebar">
       <button
-        className={`activity${settings.sidebarShowSessions ? ' is-on' : ''}`}
+        className="activity activity-fold"
+        data-tip={panelOpen ? 'Collapse the sidebar' : 'Expand the sidebar'}
+        aria-label={panelOpen ? 'Collapse the sidebar' : 'Expand the sidebar'}
+        aria-expanded={panelOpen}
+        onClick={() => updateSettings({ sidebarPanelOpen: !panelOpen })}
+      >
+        <svg width="17" height="17" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          {panelOpen ? <path d="M8.6 3.5L5.1 7l3.5 3.5" /> : <path d="M5.4 3.5L8.9 7l-3.5 3.5" />}
+        </svg>
+      </button>
+      <span className="activity-divider" aria-hidden />
+      <button
+        className={`activity${panelOpen && settings.sidebarShowSessions ? ' is-on' : ''}`}
         data-tip={`Sessions — ${runningCount} running`}
         aria-label="Sessions"
-        aria-pressed={settings.sidebarShowSessions}
-        onClick={() => updateSettings({ sidebarShowSessions: !settings.sidebarShowSessions })}
+        aria-pressed={panelOpen && settings.sidebarShowSessions}
+        onClick={() => showList('sidebarShowSessions')}
       >
         <svg width="17" height="17" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.15">
           <rect x="1.4" y="2.4" width="11.2" height="9.2" rx="1.6" />
@@ -1938,11 +1960,11 @@ function ActivityBar() {
       </button>
 
       <button
-        className={`activity${settings.sidebarShowFolders ? ' is-on' : ''}`}
+        className={`activity${panelOpen && settings.sidebarShowFolders ? ' is-on' : ''}`}
         data-tip={`Folders — ${folderCount} open`}
         aria-label="Folders"
-        aria-pressed={settings.sidebarShowFolders}
-        onClick={() => updateSettings({ sidebarShowFolders: !settings.sidebarShowFolders })}
+        aria-pressed={panelOpen && settings.sidebarShowFolders}
+        onClick={() => showList('sidebarShowFolders')}
       >
         <svg width="17" height="17" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.15">
           <path d="M1.6 3.4h3.4l1.1 1.4h6.3v6.2H1.6z" />
@@ -1951,11 +1973,11 @@ function ActivityBar() {
       </button>
 
       <button
-        className={`activity${settings.sidebarShowMonitor ? ' is-on' : ''}`}
+        className={`activity${panelOpen && settings.sidebarShowMonitor ? ' is-on' : ''}`}
         data-tip={alerts ? `Monitor — ${alerts} need a look` : 'Monitor'}
         aria-label="Monitor"
-        aria-pressed={settings.sidebarShowMonitor}
-        onClick={() => updateSettings({ sidebarShowMonitor: !settings.sidebarShowMonitor })}
+        aria-pressed={panelOpen && settings.sidebarShowMonitor}
+        onClick={() => showList('sidebarShowMonitor')}
       >
         <MonitorIcon />
         {alerts > 0 && <span className="activity-count">{alerts}</span>}

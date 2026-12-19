@@ -163,6 +163,7 @@ export const DEFAULT_SETTINGS: Settings = {
   hibernateMinutes: 5,
   titleBar: { search: true, week: true, sessions: true, mem: true, swap: true, disk: true, load: true, today: true, cpuGraph: true, cpu: true, ram: true },
   tree: { fontSize: 'default', density: 'normal', iconSize: 'default', nameColour: null, detailColour: null, moduleBold: false, showDetail: true, showPath: false },
+  sidebarPanelOpen: false,
   sidebarShowSessions: true,
   sidebarShowFolders: true,
   sidebarShowMonitor: true,

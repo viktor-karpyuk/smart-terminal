@@ -400,6 +400,8 @@ input:focus, textarea:focus { border-color: var(--accent); }
 
 .activity.is-on .activity-count { background: var(--accent); color: var(--on-accent); }
 .activity-spacer { flex: 1; }
+/* The arrow that opens and closes the lists, set apart from the lists' own buttons. */
+.activity-divider { width: 20px; height: 1px; margin: 3px 0; background: var(--border); flex: 0 0 auto; }
 
 .sidebar {
   container-type: inline-size;
@@ -1777,6 +1779,7 @@ input[type='checkbox'] { accent-color: var(--accent); }
   color: var(--text);
 }
 .icon-btn.icon-btn.show-sidebar:hover { border-color: var(--accent); color: var(--accent); }
+.icon-btn.show-sidebar.is-on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 
 .ghost-btn.is-primary { border-color: var(--accent); color: var(--accent); }
 .ghost-btn.is-primary:hover { background: var(--accent-soft); }
