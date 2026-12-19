@@ -7,6 +7,7 @@ import { belongsTo, onBuildEnded, useModuleBuild } from '../lib/buildStatus';
 import { DOCK_BUILD as BUILD_TAB, showBuild as showBuildWindow } from '../lib/toolDock';
 import { startDrag } from '../lib/resize';
 import { useShallow } from 'zustand/react/shallow';
+import { startNear, useNearView } from '../lib/rowSight';
 import { asFilePanel, isDarkAppearance, useStore } from '../state/store';
 import { activeTheme, previewInkFor } from '../lib/looks';
 import type { DirEntry, SearchResult } from '../global';
@@ -2067,6 +2068,7 @@ function DropZone({
   draggable,
   onDragStart,
   onDragEnd,
+  rowRef,
 }: {
   panelId: string;
   dir: string;
@@ -2081,12 +2083,14 @@ function DropZone({
   draggable?: boolean;
   onDragStart?: (event: React.DragEvent) => void;
   onDragEnd?: () => void;
+  rowRef?: (el: HTMLElement | null) => void;
 }) {
   const moveEntry = useStore((s) => s.moveEntry);
   const [over, setOver] = useState(false);
   const accepts = (event: React.DragEvent) => event.dataTransfer.types.includes(FILE_MIME);
   return (
     <div
+      ref={rowRef}
       className={`${className}${over ? ' is-drop' : ''}`}
       style={style}
       title={title}
@@ -2778,14 +2782,7 @@ function Dir({ panelId, path, depth }: { panelId: string; path: string; depth: n
  * list changes, and every row under it used to re-render with it, each one
  * working out its icon, git mark and members again for the same props.
  */
-const Row = memo(function Row({
-  panelId,
-  entry,
-  depth,
-  expanded,
-  matched = false,
-  nested,
-}: {
+type RowProps = {
   panelId: string;
   entry: DirEntry;
   depth: number;
@@ -2794,6 +2791,67 @@ const Row = memo(function Row({
   nested?: DirEntry[];
   /** This row is what the search was looking for, rather than a folder on the way to it. */
   matched?: boolean;
+};
+
+/*
+ * A row is drawn in full only near the visible part of the tree, and as its
+ * icon and name elsewhere (see rowSight). What is under an open folder is
+ * drawn either way, so the tree keeps its length and its order.
+ */
+const Row = memo(function Row(props: RowProps) {
+  const { panelId, entry, depth, expanded } = props;
+  const [near, sightRef] = useNearView(startNear);
+  // Kept in full while something is going on in it — a menu, a rename, a drag — wherever it has scrolled to.
+  const [pinned, setPinned] = useState(false);
+  const [membersOpen, setMembersOpen] = useState(false);
+  return (
+    <>
+      {near || pinned || membersOpen ? (
+        <RowLive {...props} rowRef={sightRef} onPin={setPinned} membersOpen={membersOpen} setMembersOpen={setMembersOpen} />
+      ) : (
+        <RowStill entry={entry} depth={depth} expanded={expanded} rowRef={sightRef} />
+      )}
+      {entry.isDirectory && expanded && <Dir panelId={panelId} path={entry.path} depth={depth + 1} />}
+    </>
+  );
+});
+
+/** A row away from the view: what it is and where, without anything that has to be kept up to date. */
+function RowStill({ entry, depth, expanded, rowRef }: { entry: DirEntry; depth: number; expanded: boolean; rowRef(el: HTMLElement | null): void }) {
+  const look = useStore(useShallow((s) => ({ iconStyle: s.settings.fileIcons, folderColour: s.settings.folderColour, folderStyle: s.settings.folderStyle })));
+  return (
+    <div ref={rowRef} className={`files-row${entry.noise ? ' is-noise' : ''}`} style={{ paddingLeft: 6 + depth * 12 }} data-files-path={entry.path}>
+      {entry.isDirectory ? (
+        <svg className={`files-chevron${expanded ? ' is-open' : ''}`} width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5">
+          <path d="M4.5 2.5L8 6l-3.5 3.5" />
+        </svg>
+      ) : (
+        <span className="files-chevron" />
+      )}
+      {look.iconStyle !== 'none' && (
+        <FileIcon name={entry.name} isDirectory={entry.isDirectory} open={expanded} style={look.iconStyle} folderColour={look.folderColour} folderStyle={look.folderStyle} />
+      )}
+      <span className="files-name">{entry.name}</span>
+    </div>
+  );
+}
+
+function RowLive({
+  panelId,
+  entry,
+  depth,
+  expanded,
+  matched = false,
+  nested,
+  rowRef,
+  onPin,
+  membersOpen,
+  setMembersOpen,
+}: RowProps & {
+  rowRef(el: HTMLElement | null): void;
+  onPin(pinned: boolean): void;
+  membersOpen: boolean;
+  setMembersOpen: React.Dispatch<React.SetStateAction<boolean>>;
 }) {
   const toggleDir = useStore((s) => s.toggleDir);
   const openFile = useStore((s) => s.openFile);
@@ -2826,13 +2884,18 @@ const Row = memo(function Row({
   const look = useRowLook(panelId, entry, expanded);
   // The newest build run in this folder, when it is a module: marked beside its name.
   const moduleBuild = useModuleBuild(entry.isDirectory ? entry.path : null);
-  const [membersOpen, setMembersOpen] = useState(false);
   const hasMembers = Boolean(look.symbols?.length) || Boolean(nested?.length);
 
   // Just created under a placeholder name: straight into renaming it.
   useEffect(() => {
     if (pendingRenames.delete(entry.path)) setRenaming(true);
   }, [entry.path]);
+
+  const busy = Boolean(menuAt) || renaming || asking || dragging;
+  useEffect(() => {
+    onPin(busy);
+  }, [busy, onPin]);
+  useEffect(() => () => onPin(false), [onPin]);
 
   const commitRename = async (name: string) => {
     setRenaming(false);
@@ -2966,6 +3029,7 @@ const Row = memo(function Row({
           style={rowStyle}
           title={look.tooltip ?? entry.path}
           path={entry.path}
+          rowRef={rowRef}
           draggable={!renaming}
           onDragStart={onDragStart}
           onDragEnd={() => setDragging(false)}
@@ -2979,6 +3043,7 @@ const Row = memo(function Row({
         </DropZone>
       ) : (
         <div
+          ref={rowRef}
           className={rowClass}
           style={rowStyle}
           title={look.tooltip ?? entry.path}
@@ -3018,7 +3083,6 @@ const Row = memo(function Row({
           }}
         />
       )}
-      {entry.isDirectory && expanded && <Dir panelId={panelId} path={entry.path} depth={depth + 1} />}
       {!entry.isDirectory && membersOpen && nested?.map((child) => (
         <Row key={child.path} panelId={panelId} entry={child} depth={depth + 1} expanded={false} />
       ))}
@@ -3027,7 +3091,7 @@ const Row = memo(function Row({
       )}
     </>
   );
-});
+}
 
 /**
  * The name, editable where it was. The stem is selected and the extension is
