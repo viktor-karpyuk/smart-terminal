@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { ProjectSessionSide, RightStripe } from './ProjectSession';
 import { RepoSync } from './RepoSync';
 import { BuildMark, buildWords } from './BuildMark';
 import { listenFolderNotice, tellFolder } from '../lib/folderNotice';
@@ -476,9 +477,14 @@ export function FilesPanel({ panelId }: { panelId: string }) {
         )}
       </div>
       </div>
+      {/* The project's sessions, when they dock along the foot. */}
+      <ProjectSessionSide panelId={panelId} place="bottom" />
       {/* Its tool windows, docked at its foot: Services, Find, Debug. */}
       <ToolDock panelId={panelId} />
       </div>
+      {/* The project's sessions at the right, and the stripe with one button for each. */}
+      <ProjectSessionSide panelId={panelId} place="right" />
+      <RightStripe panelId={panelId} />
     </div>
   );
 }

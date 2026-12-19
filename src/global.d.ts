@@ -40,6 +40,8 @@ export interface PtyCreateOptions {
   autocompact?: string | null;
   cwd?: string;
   kind?: 'claude' | 'shell' | 'login';
+  /** A project's session: its folder, how it works, and what it is told about them when it starts. */
+  project?: { root: string; mode: 'onDemand' | 'agent'; prompt: string } | null;
   cols?: number;
   rows?: number;
   extraArgs?: string[];
@@ -1107,6 +1109,7 @@ declare global {
         giveBack(payload: { panels: Panel[]; buffers: EditorBuffer[]; sessions: IdeHandoffSession[] }): Promise<{ ok: boolean; error?: string }>;
         take(): Promise<IdeHandoff | null>;
         onHandoff(handler: () => void): () => void;
+        showing(sessionId: string, active: string | null, open: string[]): void;
       };
       newWindow(): void;
       /** Open the last window that was closed, with everything that was in it. */

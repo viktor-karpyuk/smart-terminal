@@ -863,6 +863,24 @@ class Database {
     }
   }
 
+  /** Passages across every stored conversation that match, newest first: what a session searches the others with. */
+  searchTranscripts(query, { limit = 100 } = {}) {
+    try {
+      return this.db
+        .prepare(
+          `SELECT c.session_id AS sessionId, c.seq AS seq, c.role AS role, c.at AS at,
+                  snippet(transcript_fts, 0, '[', ']', '…', 16) AS excerpt
+           FROM transcript_fts f
+           JOIN transcript_chunks c ON c.id = f.rowid
+           WHERE f.transcript_fts MATCH ?
+           ORDER BY c.at DESC LIMIT ?`,
+        )
+        .all(ftsQuery(query), limit);
+    } catch {
+      return [];
+    }
+  }
+
   /** Passages inside a stored conversation that match, for the history panel. */
   searchInSession(sessionId, query, limit = 5) {
     try {
