@@ -12,13 +12,16 @@ type BufferLike = { text?: string; savedText?: string };
 
 let lastBuffers: unknown = null;
 let lastIndex: ReadonlyMap<string, number> = new Map();
+let lastTotal = 0;
 
 /** For every path, how many unsaved buffers are at it or under it. */
 export function dirtyIndex(buffers: Record<string, BufferLike>): ReadonlyMap<string, number> {
   if (buffers === lastBuffers) return lastIndex;
   const index = new Map<string, number>();
+  let total = 0;
   for (const [path, buffer] of Object.entries(buffers)) {
     if (buffer.text === buffer.savedText) continue;
+    total += 1;
     let at = path;
     for (;;) {
       index.set(at, (index.get(at) ?? 0) + 1);
@@ -29,7 +32,14 @@ export function dirtyIndex(buffers: Record<string, BufferLike>): ReadonlyMap<str
   }
   lastBuffers = buffers;
   lastIndex = index;
+  lastTotal = total;
   return index;
+}
+
+/** How many buffers are unsaved in all: read from the same pass, not by comparing every buffer's text again. */
+export function dirtyTotal(buffers: Record<string, BufferLike>): number {
+  dirtyIndex(buffers);
+  return lastTotal;
 }
 
 /** How many unsaved buffers are at `path` or anywhere under it. */

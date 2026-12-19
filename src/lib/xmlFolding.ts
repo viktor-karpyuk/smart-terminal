@@ -1,5 +1,7 @@
-import { StateField, type EditorState, type Extension } from '@codemirror/state';
+import { StateEffect, StateField, type EditorState, type Extension } from '@codemirror/state';
+import { EditorView, ViewPlugin, type ViewUpdate } from '@codemirror/view';
 import { foldService } from '@codemirror/language';
+import { docText } from './docText';
 
 /*
  * XML folds at its tags, as other editors do: an element that spans lines folds
@@ -54,10 +56,44 @@ export function xmlRanges(text: string): Range[] {
   return ranges.sort((a, b) => a.from - b.from);
 }
 
+/** Up to this size the tags are read again on every change; past it, once typing pauses. */
+const EAGER = 50_000;
+const SETTLE_MS = 300;
+
+const setRanges = StateEffect.define<Range[]>();
+
 const rangesField = StateField.define<Range[]>({
-  create: (state) => xmlRanges(state.doc.toString()),
-  update: (ranges, tr) => (tr.docChanged ? xmlRanges(tr.state.doc.toString()) : ranges),
+  create: (state) => xmlRanges(docText(state.doc)),
+  update(ranges, tr) {
+    for (const effect of tr.effects) if (effect.is(setRanges)) return effect.value;
+    if (!tr.docChanged) return ranges;
+    if (tr.state.doc.length <= EAGER) return xmlRanges(docText(tr.state.doc));
+    // Until the reread: the folds known so far, moved along with the text.
+    const { changes } = tr;
+    return ranges
+      .map((range) => ({ from: changes.mapPos(range.from, 1), openEnd: changes.mapPos(range.openEnd, 1), closeFrom: changes.mapPos(range.closeFrom, -1) }))
+      .filter((range) => range.closeFrom > range.openEnd);
+  },
 });
+
+/** In a large file the whole document is read again only once typing pauses, not per keystroke. */
+const reread = ViewPlugin.fromClass(
+  class {
+    timer: number | null = null;
+    constructor(readonly view: EditorView) {}
+    update(update: ViewUpdate) {
+      if (!update.docChanged || update.state.doc.length <= EAGER) return;
+      if (this.timer !== null) window.clearTimeout(this.timer);
+      this.timer = window.setTimeout(() => {
+        this.timer = null;
+        this.view.dispatch({ effects: setRanges.of(xmlRanges(docText(this.view.state.doc))) });
+      }, SETTLE_MS);
+    }
+    destroy() {
+      if (this.timer !== null) window.clearTimeout(this.timer);
+    }
+  },
+);
 
 /** What a line opens: the first element or comment starting on it that ends on a later line. */
 function opening(state: EditorState, lineStart: number, lineEnd: number): Range | null {
@@ -79,6 +115,7 @@ function opening(state: EditorState, lineStart: number, lineEnd: number): Range 
 export function xmlFolding(): Extension {
   return [
     rangesField,
+    reread,
     foldService.of((state, lineStart, lineEnd) => {
       const range = opening(state, lineStart, lineEnd);
       return range ? { from: range.openEnd, to: range.closeFrom } : null;

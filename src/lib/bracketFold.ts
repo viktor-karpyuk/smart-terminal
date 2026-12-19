@@ -30,7 +30,17 @@ function skipQuote(text: string, at: number, quote: string): number {
  * What a line opens and where it closes: `{ from, to }` — from just after the
  * opener to just before its closer — when the closer is on a later line.
  */
-export function bracketFoldAt(text: string, lineStart: number, lineEnd: number): { from: number; to: number } | null {
+export function bracketFoldAt(
+  text: string,
+  lineStart: number,
+  lineEnd: number,
+  /**
+   * Closers already found in this same text, by opener: one scan from an outer
+   * bracket finds every bracket inside it, so the gutter asking line after line
+   * of a large block reads the block once rather than once per line.
+   */
+  closers?: Map<number, number>,
+): { from: number; to: number } | null {
   // The opener: the last bracket this line leaves open, or a block comment starting here.
   const stack: number[] = [];
   let comment = -1;
@@ -61,8 +71,10 @@ export function bracketFoldAt(text: string, lineStart: number, lineEnd: number):
   }
   const opener = stack[stack.length - 1];
   if (opener === undefined) return null;
+  const known = closers?.get(opener);
+  if (known !== undefined) return known > lineEnd ? { from: opener + 1, to: known } : null;
   // Its closer: brackets counted from there on, past strings and comments.
-  let depth = 0;
+  const open: number[] = [];
   const limit = Math.min(text.length, opener + REACH);
   for (let i = opener; i < limit; ) {
     const ch = text[i];
@@ -81,10 +93,11 @@ export function bracketFoldAt(text: string, lineStart: number, lineEnd: number):
       i = skipQuote(text, i, ch);
       continue;
     }
-    if (OPEN[ch]) depth += 1;
+    if (OPEN[ch]) open.push(i);
     else if (CLOSE.has(ch)) {
-      depth -= 1;
-      if (depth === 0) return i > lineEnd ? { from: opener + 1, to: i } : null;
+      const at = open.pop();
+      if (at !== undefined) closers?.set(at, i);
+      if (open.length === 0) return i > lineEnd ? { from: opener + 1, to: i } : null;
     }
     i += 1;
   }

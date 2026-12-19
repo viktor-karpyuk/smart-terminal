@@ -1,5 +1,6 @@
 import { useStore } from '../state/store';
 import type { Buffer } from '../state/types';
+import { flushEdits } from './editorFlush';
 
 /*
  * Saving without ⌘S, as Settings → Code → Editor says: a moment after typing
@@ -32,6 +33,7 @@ async function save(path: string) {
   const timer = timers.get(path);
   if (timer) clearTimeout(timer);
   timers.delete(path);
+  flushEdits(path);
   const buffer = useStore.getState().buffers[path];
   if (!saveable(buffer)) return;
   const text = buffer.text;
@@ -43,6 +45,7 @@ async function save(path: string) {
 /** Every edited file that can be written without asking: when the window is left, or before a quit. */
 export function flushAutoSave(force = false): Promise<void> {
   if (!force && mode() === 'off') return Promise.resolve();
+  flushEdits();
   return Promise.all(Object.keys(useStore.getState().buffers).map((path) => save(path))).then(() => undefined);
 }
 

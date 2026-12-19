@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { markLineShown, wantedLine } from '../lib/editorReveal';
-import { Annotation, EditorState, Transaction, type Extension } from '@codemirror/state';
+import { Annotation, EditorState, Transaction, type Extension, type Text } from '@codemirror/state';
+import { docText } from '../lib/docText';
+import { dropEdit, holdEdit } from '../lib/editorFlush';
 import { EditorView, keymap, highlightActiveLine, highlightActiveLineGutter } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
@@ -441,6 +443,10 @@ function takeWantedLine(view: EditorView, path: string, mounting = false) {
 /** Marks a change this component made to match the store, rather than a keystroke. */
 const fromStore = Annotation.define<boolean>();
 
+/** From this size a document's typing reaches the store coalesced rather than per keystroke. */
+const LARGE_DOC = 200_000;
+const PUSH_SETTLE_MS = 150;
+
 export function Editor({ path, root = null, onSave, onSelection, onRun, onFindInProject, onRenameFile }: Props) {
   const hooksRef = useRef({ onFindInProject, onRenameFile });
   hooksRef.current = { onFindInProject, onRenameFile };
@@ -456,6 +462,23 @@ export function Editor({ path, root = null, onSave, onSelection, onRun, onFindIn
   const selectionRef = useRef(onSelection);
   saveRef.current = onSave;
   selectionRef.current = onSelection;
+  const pushTimer = useRef<number | null>(null);
+  /** Typing not yet handed to the store, with the file it belongs to: the editor may have moved on to another by the time it goes. */
+  const pendingDoc = useRef<{ doc: Text; path: string } | null>(null);
+  // One function per editor, so `dropEdit` tells its own hold from another editor's of the same file.
+  const flushPush = useRef(() => {
+    const held = pendingDoc.current;
+    if (held) pushNow(held.doc, held.path);
+  }).current;
+  function pushNow(doc: Text, forPath: string) {
+    if (pushTimer.current !== null) window.clearTimeout(pushTimer.current);
+    pushTimer.current = null;
+    pendingDoc.current = null;
+    dropEdit(forPath, flushPush);
+    const typed = docText(doc);
+    pushedRef.current = typed;
+    useStore.getState().editBuffer(forPath, typed);
+  }
 
   const text = useStore((s) => s.buffers[path]?.text ?? '');
   const readOnly = useStore((s) => s.buffers[path]?.readOnly ?? false);
@@ -523,9 +546,21 @@ export function Editor({ path, root = null, onSave, onSelection, onRun, onFindIn
             // every time — visible only on the preview-only view, where no
             // editor is mounted to erase it.
             if (update.docChanged && !update.transactions.some((one) => one.annotation(fromStore))) {
-              const typed = update.state.doc.toString();
-              pushedRef.current = typed;
-              useStore.getState().editBuffer(path, typed);
+              const doc = update.state.doc;
+              const buffer = useStore.getState().buffers[path];
+              /*
+               * A small file, or the first edit to a clean one, goes to the store
+               * at once, so the unsaved mark and the close prompt see it. In a
+               * large file the later keystrokes are coalesced: one copy of the
+               * text a moment after typing stops, or sooner if something saves.
+               */
+              if (doc.length < LARGE_DOC || !buffer || buffer.text === buffer.savedText) pushNow(doc, path);
+              else {
+                if (pushTimer.current !== null) window.clearTimeout(pushTimer.current);
+                pendingDoc.current = { doc, path };
+                holdEdit(path, flushPush);
+                pushTimer.current = window.setTimeout(flushPush, PUSH_SETTLE_MS);
+              }
             }
             if (update.selectionSet) {
               const { from, to } = update.state.selection.main;
@@ -548,6 +583,8 @@ export function Editor({ path, root = null, onSave, onSelection, onRun, onFindIn
     window.addEventListener('editor-reveal', onReveal);
     return () => {
       window.removeEventListener('editor-reveal', onReveal);
+      // Whatever was typed and not yet handed over goes before the editor does.
+      flushPush();
       view.destroy();
       viewRef.current = null;
     };
@@ -565,7 +602,9 @@ export function Editor({ path, root = null, onSave, onSelection, onRun, onFindIn
     if (!view) return;
     // The editor's own typing coming back from the store: nothing to write, and no copy of the document to make.
     if (text === pushedRef.current) return;
-    const current = view.state.doc.toString();
+    // Typing not yet handed over is newer than anything the store holds.
+    if (pendingDoc.current) return;
+    const current = docText(view.state.doc);
     if (current === text) return;
     view.dispatch({
       /*

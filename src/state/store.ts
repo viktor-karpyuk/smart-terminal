@@ -74,6 +74,7 @@ import { NAME_MAX_DEFAULT, sessionLabel } from '../lib/labels';
 import { mediaKind } from '../lib/media';
 import { setLanguageRules } from '../lib/languages/host';
 import { onBuildEnded } from '../lib/buildStatus';
+import { flushEdits } from '../lib/editorFlush';
 
 /** Panels whose terminal is being started, so a second press cannot start another. */
 const openingTerminal = new Set<string>();
@@ -3357,6 +3358,8 @@ export const useStore = create<State>((set, get) => ({
    * conflict the panel shows.
    */
   async saveBuffer(path, options = {}) {
+    // Typing in a large file reaches the store coalesced: what is still held goes first.
+    flushEdits(path);
     /*
      * One write at a time per file. Two at once — a ⌘S landing while an
      * automatic save is still on its way — both checked against the same

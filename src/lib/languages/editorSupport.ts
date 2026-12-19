@@ -2,6 +2,7 @@ import { EditorState, StateEffect, StateField, RangeSetBuilder, Prec, type Exten
 import { Decoration, EditorView, GutterMarker, ViewPlugin, gutter, hoverTooltip, keymap, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { RangeSet } from '@codemirror/state';
 import { bracketFoldAt, foldMarker } from '../bracketFold';
+import { docText } from '../docText';
 import { foldService, indentService, getIndentUnit, codeFolding, foldGutter, foldKeymap, indentUnit, foldAll, unfoldAll } from '@codemirror/language';
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, snippetCompletion, type Completion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete';
 import { setDiagnostics, lintGutter, lintKeymap, type Diagnostic } from '@codemirror/lint';
@@ -172,13 +173,9 @@ const foldField = StateField.define<Array<{ from: number; to: number }>>({
   },
 });
 
-/** The document's text, made once per version rather than once per visible line the gutter asks about. */
-const texts = new WeakMap<object, string>();
-function textOf(doc: { toString(): string }) {
-  let text = texts.get(doc);
-  if (text === undefined) texts.set(doc, (text = doc.toString()));
-  return text;
-}
+
+/** Bracket pairs found so far in each document version, for the gutter's next line. */
+const bracketClosers = new WeakMap<object, Map<number, number>>();
 
 /** A fold that starts on this line: the provider's, or failing that, a bracket left open at its end. */
 const providerFolds = foldService.of((state, lineStart, lineEnd) => {
@@ -191,7 +188,9 @@ const providerFolds = foldService.of((state, lineStart, lineEnd) => {
   }
   if (best) return best;
   // The language said nothing about this line: the block its brackets open, or the comment it starts.
-  return bracketFoldAt(textOf(state.doc), lineStart, lineEnd);
+  let closers = bracketClosers.get(state.doc);
+  if (!closers) bracketClosers.set(state.doc, (closers = new Map()));
+  return bracketFoldAt(docText(state.doc), lineStart, lineEnd, closers);
 });
 
 /* --- references under the caret ----------------------------------------- */
@@ -644,7 +643,7 @@ export function languageSupport(options: SupportOptions): Extension {
             shift += inserted.length - (toA - fromA);
           });
           this.version += 1;
-          client.change(uri, this.version, changes, update.state.doc.toString());
+          client.change(uri, this.version, changes, update.state.doc);
           this.schedule(250);
         }
         if (update.selectionSet || update.docChanged) {
