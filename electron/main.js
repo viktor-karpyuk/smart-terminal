@@ -1242,7 +1242,15 @@ function createJenkinsService() {
         });
         note.show();
       },
-      emit: (event) => send('jenkins:event', event),
+      emit: (event) => {
+        // A console is up to 400 KB every second and a half: only the window that
+        // follows it is sent it, not every window and every Jenkins frame in them.
+        const owner = event?.type === 'log' ? jenkinsLogOwners.get(event.id) : null;
+        const win = owner ? [...windows.values()].find((one) => !one.isDestroyed() && one.webContents.id === owner) : null;
+        if (owner && !win) jenkinsLogOwners.delete(event.id);
+        if (win) win.webContents.send('jenkins:event', event);
+        else send('jenkins:event', event);
+      },
     });
   } catch (error) {
     // Nothing else depends on it; an extension that cannot start says so and stays out of the way.
@@ -1475,6 +1483,9 @@ function createReviewService() {
 }
 
 /** Broadcast to every window; session events can concern any of them. */
+/** Which window follows which Jenkins console, by stream id: its log events go there only. */
+const jenkinsLogOwners = new Map();
+
 function send(channel, payload) {
   for (const win of windows.values()) {
     if (!win.isDestroyed()) win.webContents.send(channel, payload);
@@ -3661,6 +3672,10 @@ function registerIpc() {
   /** Jenkins: a table of verbs on the other side of one door, like Teams. */
   ipcMain.handle('jenkins:call', async (_e, { name, args } = {}) => {
     if (!jenkinsService) return { ok: false, error: 'Jenkins is not running.' };
+    if (name === 'followLog' && typeof args?.id === 'string') {
+      if (jenkinsLogOwners.size > 500) jenkinsLogOwners.clear();
+      jenkinsLogOwners.set(args.id, _e.sender.id);
+    }
     return jenkinsService.call(String(name ?? ''), args ?? {});
   });
 
