@@ -23,7 +23,7 @@
 const os = require('node:os');
 const fs = require('node:fs');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -117,14 +117,17 @@ class HousekeepingMonitor {
   async tickSystem() {
     // "Free" as macOS means it is nearly nothing on a busy machine: file cache counts as used. What a new
     // process can have is free plus inactive plus purgeable, which vm_stat reports; elsewhere os.freemem.
-    const free = this.sys.freemem?.() ?? readMemoryAvailable() ?? os.freemem();
+    // The readings that need a program run, all at once and off the main thread: run one after another with
+    // execFileSync they held up the whole process — terminals included — for a tenth of a second every minute.
+    const asked = await readSystemAsync(this.sys, Boolean(this.sys.sessionsRss));
+    const free = this.sys.freemem?.() ?? asked.available ?? os.freemem();
     const total = this.sys.totalmem?.() ?? os.totalmem();
     const load = this.sys.loadavg?.() ?? os.loadavg();
     const cores = this.sys.cpus?.() ?? os.cpus().length;
     const rss = this.sys.rss?.() ?? process.memoryUsage().rss;
     const disk = this.sys.statfs?.() ?? diskOf(this.userData);
-    const swap = this.sys.swap?.() ?? readSwap();
-    const pageouts = this.sys.pageouts?.() ?? readPageouts();
+    const swap = this.sys.swap?.() ?? asked.swap;
+    const pageouts = this.sys.pageouts?.() ?? asked.pageouts;
     let pageoutRate = null;
     if (pageouts !== null && this.lastPageouts) {
       const minutes = (this.now() - this.lastPageouts.at) / MINUTE;
@@ -146,7 +149,7 @@ class HousekeepingMonitor {
       'load.per.core': cores ? Math.round((load[1] / cores) * 100) / 100 : null,
       'app.rss.bytes': rss,
       'sessions.open': this.openSessions(),
-      'sessions.rss.bytes': this.sys.sessionsRss?.() ?? sessionsRss(this.sessionPids()),
+      'sessions.rss.bytes': this.sys.sessionsRss?.() ?? sessionsRss(this.sessionPids(), asked.table),
       'db.bytes': sizeOf(dbFile),
       'db.wal.bytes': sizeOf(`${dbFile}-wal`),
     };
@@ -465,6 +468,41 @@ function sessionsRss(pids, table = null) {
     for (const child of children.get(pid) ?? []) stack.push(child.pid);
   }
   return total;
+}
+
+/** A program's output, without waiting on it on the main thread; null when it fails. */
+function runAsync(command, args, timeout = 3000) {
+  return new Promise((resolve) => {
+    execFile(command, args, { encoding: 'utf8', timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => resolve(error ? null : stdout));
+  });
+}
+
+/** The system tick's readings that need a program: memory and pageouts from one vm_stat, swap, and the process table. */
+async function readSystemAsync(sys = {}, skipTable = false) {
+  const mac = process.platform === 'darwin';
+  const [vm, swapText, ps] = await Promise.all([
+    mac && !(sys.freemem && sys.pageouts) ? runAsync('vm_stat', [], 2000) : Promise.resolve(null),
+    mac && !sys.swap ? runAsync('sysctl', ['-n', 'vm.swapusage'], 2000) : Promise.resolve(null),
+    skipTable ? Promise.resolve(null) : runAsync('ps', ['-axo', 'pid=,ppid=,rss=']),
+  ]);
+  const page = vm ? Number((vm.match(/page size of (\d+) bytes/) ?? [])[1] ?? 16384) : 0;
+  const pages = (name) => Number((vm?.match(new RegExp(`^${name}:\\s+(\\d+)`, 'm')) ?? [])[1] ?? 0);
+  const availablePages = vm ? pages('Pages free') + pages('Pages inactive') + pages('Pages purgeable') + pages('Pages speculative') : 0;
+  const pageoutsMatch = vm ? vm.match(/^Pageouts:\s+(\d+)/m) : null;
+  return {
+    available: availablePages > 0 ? availablePages * page : mac ? null : readMemoryAvailable(),
+    pageouts: pageoutsMatch ? Number(pageoutsMatch[1]) : mac ? null : readPageouts(),
+    swap: swapText ? parseSwapUsage(swapText) : mac ? { total: null, used: null } : readSwap(),
+    table: ps ? parseProcessTable(ps) : null,
+  };
+}
+
+function parseProcessTable(out) {
+  return out
+    .split('\n')
+    .map((line) => line.trim().split(/\s+/))
+    .filter((parts) => parts.length >= 3)
+    .map(([pid, ppid, rss]) => ({ pid: Number(pid), ppid: Number(ppid), rss: Number(rss) * 1024 }));
 }
 
 /** pid, ppid and resident bytes of every process; empty when ps is not there. */
