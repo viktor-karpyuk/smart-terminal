@@ -3184,6 +3184,7 @@ function registerIpc() {
     commitFiles: (root, { sha }) => git.commitFiles(root, sha),
     // What Push would send, for the confirmation before it.
     outgoing: (root, options) => git.outgoing(root, options ?? {}),
+    fetchQuietly: (root) => git.fetchQuietly(root),
     blame: (root, { file }) => git.blame(root, file),
     head: (root) => git.head(root),
     diff: (root, options) => git.diff(root, options ?? {}),

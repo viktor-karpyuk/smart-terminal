@@ -561,6 +561,8 @@ export interface Settings {
   sessionHistoryReach?: 'project' | 'all';
   /** How a project's session works: when asked, or as an agent that acts on its own. */
   projectSessionMode?: 'onDemand' | 'agent';
+  /** Minutes between quiet fetches of the open projects' repositories, for the incoming arrows; 0 never fetches on its own. */
+  gitAutoFetchMinutes?: number;
   /** Interface appearance. `system` follows the OS setting. */
   theme: 'system' | 'light' | 'dark';
   /**
@@ -901,6 +903,8 @@ export interface TreeLook {
 
 /** The title bar's readings, each shown or not. */
 export interface TitleBarItems {
+  /** The search pill: Quick Open for the mouse. Missing in settings saved before it existed, which means shown. */
+  search?: boolean;
   week: boolean;
   sessions: boolean;
   mem: boolean;

@@ -142,3 +142,74 @@ function argsFor(verb: Verb, state: ReturnType<typeof useStore.getState>['repos'
       return arg ? { name: 'createBranch', args: { name: arg } } : null;
   }
 }
+
+/*
+ * The incoming arrows need to know what is upstream, and only a fetch says
+ * so. Every project open in a Files panel is fetched quietly — never asking
+ * for a password, two repositories at a time — when it opens, every few
+ * minutes after (Settings → Project tree), and when the window comes back
+ * after a while away. Then each repository's status is read again.
+ */
+const watching = new Map<string, number>();
+const lastFetched = new Map<string, number>();
+const fetching = new Set<string>();
+let ticker: number | null = null;
+let focusHooked = false;
+
+function everyMs() {
+  const minutes = useStore.getState().settings.gitAutoFetchMinutes ?? 5;
+  return minutes > 0 ? minutes * 60_000 : 0;
+}
+
+/** Fetch the project's repositories now, unless that was done a moment ago or something else is running there. */
+export async function fetchIncoming(root: string, force = false) {
+  const every = everyMs();
+  if (!force && !every) return;
+  if (fetching.has(root) || useProjectGit.getState().busy[root]) return;
+  if (!force && Date.now() - (lastFetched.get(root) ?? 0) < Math.min(every, 120_000)) return;
+  fetching.add(root);
+  lastFetched.set(root, Date.now());
+  try {
+    await loadProjectRepos(root);
+    const repos = useProjectGit.getState().repos[root] ?? [];
+    await eachLimited(repos, 2, async (repo) => {
+      const state = useStore.getState().repos[repo.root];
+      // No upstream, nothing to compare with; a repository mid-operation is left alone.
+      if (state && (!state.upstream || state.busy)) return;
+      const answer = (await window.api.git.call('fetchQuietly', repo.root, {})) as { ok: boolean };
+      if (answer.ok) await useStore.getState().refreshRepo(repo.root, 'status');
+    });
+  } finally {
+    fetching.delete(root);
+  }
+}
+
+function tick() {
+  const every = everyMs();
+  if (!every) return;
+  for (const root of watching.keys()) if (Date.now() - (lastFetched.get(root) ?? 0) >= every) void fetchIncoming(root);
+}
+
+/** Keep a project's incoming commits current while something shows them; the function returned stops it. */
+export function watchIncoming(root: string): () => void {
+  watching.set(root, (watching.get(root) ?? 0) + 1);
+  if (ticker === null) ticker = window.setInterval(tick, 30_000);
+  if (!focusHooked) {
+    focusHooked = true;
+    window.addEventListener('focus', () => {
+      for (const root of watching.keys()) void fetchIncoming(root);
+    });
+  }
+  // A moment after opening, so the first reading of the project comes first.
+  const first = window.setTimeout(() => void fetchIncoming(root), 4000);
+  return () => {
+    window.clearTimeout(first);
+    const left = (watching.get(root) ?? 1) - 1;
+    if (left > 0) watching.set(root, left);
+    else watching.delete(root);
+    if (!watching.size && ticker !== null) {
+      window.clearInterval(ticker);
+      ticker = null;
+    }
+  };
+}

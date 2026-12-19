@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { QuickOpen } from './components/QuickOpen';
 import { PushDialog } from './components/PushDialog';
 import { isTab, tabFor, type HousekeepingTab } from './lib/housekeeping';
 import { CiToasts } from './components/CiNotices';
@@ -243,6 +244,7 @@ export function App() {
       {updatePanelOpen && <UpdatePanel />}
       <CloseConfirm />
       <PushDialog />
+      <QuickOpen onAction={handleMenuAction} />
       <NameSession />
     </div>
   );
