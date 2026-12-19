@@ -1920,8 +1920,12 @@ class Database {
       integrity = Object.values(answer ?? {})[0] ?? 'unknown';
     }
 
+    // Off (0), the file never gives pages back on its own; incremental (2), it does a little at a time.
+    const autoVacuum = this.db.prepare('PRAGMA auto_vacuum').get().auto_vacuum ?? 0;
+
     return {
       pageSize,
+      autoVacuum,
       bytes: pageSize * pageCount,
       wasted: pageSize * freelist,
       pages: pageCount,
@@ -2040,7 +2044,28 @@ class Database {
    * side effect of looking: deleting somebody's history because a panel was
    * opened would be indefensible, however old the history.
    */
+  /**
+   * What a clean-up older than `days` would take, before anybody asks for it:
+   * the button says the number, and the number is what makes it a decision.
+   */
+  retentionPreview(days) {
+    const cutoff = Date.now() - Math.max(1, Number(days) || 0) * 86400000;
+    const one = (sql, ...params) => this.db.prepare(sql).get(...params) ?? {};
+    const messages = one(
+      'SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(body)), 0) AS bytes FROM session_messages WHERE delivered_at IS NOT NULL AND at < ?',
+      cutoff,
+    );
+    return {
+      days: Number(days),
+      sessions: one('SELECT COUNT(*) AS n FROM sessions WHERE ended_at IS NOT NULL AND started_at < ?', cutoff).n ?? 0,
+      transcripts: one('SELECT COUNT(*) AS n FROM sessions WHERE ended_at IS NOT NULL AND started_at < ? AND store_transcript = 1', cutoff).n ?? 0,
+      history: one('SELECT COUNT(*) AS n FROM session_history WHERE at < ?', cutoff).n ?? 0,
+      messages: { rows: messages.n ?? 0, bytes: messages.bytes ?? 0 },
+    };
+  }
+
   maintain({
+    messagesOlderThanDays = null,
     orphans = false,
     olderThanDays = null,
     transcriptsOlderThanDays = null,
@@ -2082,6 +2107,14 @@ class Database {
       const cutoff = Date.now() - historyOlderThanDays * 86400000;
       const gone = this.db.prepare('DELETE FROM session_history WHERE at < ?').run(cutoff).changes;
       done.push({ op: 'history', rows: gone });
+    }
+
+    // Messages between sessions that were delivered long ago: read, acted on, and
+    // the largest thing the sessions keep. Undelivered ones are never touched.
+    if (Number.isFinite(messagesOlderThanDays)) {
+      const cutoff = Date.now() - messagesOlderThanDays * 86400000;
+      const gone = this.db.prepare('DELETE FROM session_messages WHERE delivered_at IS NOT NULL AND at < ?').run(cutoff).changes;
+      done.push({ op: 'messages', rows: gone });
     }
 
     if (Number.isFinite(olderThanDays)) {
