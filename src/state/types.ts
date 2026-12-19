@@ -884,6 +884,8 @@ export interface TreeLook {
 
 /** The title bar's readings, each shown or not. */
 export interface TitleBarItems {
+  /** The search pill: Quick Open for the mouse. Missing in settings saved before it existed, which means shown. */
+  search?: boolean;
   week: boolean;
   sessions: boolean;
   mem: boolean;

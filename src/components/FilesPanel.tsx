@@ -2576,7 +2576,8 @@ function FindBox({ panelId, root }: { panelId: string; root: string }) {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'p' && !event.shiftKey) {
+      // ⌘P is Quick Open's now (files by name across the folder); ⌥⌘F reaches this box, the tree's own filter.
+      if ((event.metaKey || event.ctrlKey) && event.altKey && event.key.toLowerCase() === 'f' && !event.shiftKey) {
         // Only the folder somebody is actually in: several are often open, and
         // every one of them is listening.
         const { layout, activeLeafId } = useStore.getState();

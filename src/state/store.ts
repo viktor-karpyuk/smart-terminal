@@ -155,7 +155,7 @@ export const DEFAULT_SETTINGS: Settings = {
   languagesOff: [],
   folderStyle: 'open-shut',
   hibernateMinutes: 5,
-  titleBar: { week: true, sessions: true, mem: true, swap: true, disk: true, load: true, today: true, cpuGraph: true, cpu: true, ram: true },
+  titleBar: { search: true, week: true, sessions: true, mem: true, swap: true, disk: true, load: true, today: true, cpuGraph: true, cpu: true, ram: true },
   tree: { fontSize: 'default', density: 'normal', iconSize: 'default', nameColour: null, detailColour: null, moduleBold: false, showDetail: true, showPath: false },
   sidebarShowSessions: true,
   sidebarShowFolders: true,
