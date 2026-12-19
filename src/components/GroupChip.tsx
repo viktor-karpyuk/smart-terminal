@@ -278,7 +278,9 @@ export function GroupChip({ groupId, leafId }: { groupId: string; leafId: string
 /** Turn the tabs already sitting together in this pane into a group. */
 export function GroupTheseTabs({ leafId, tabs }: { leafId: string; tabs: string[] }) {
   const createGroup = useStore((s) => s.createGroup);
-  const sessions = useStore((s) => s.sessions);
+  // Only which tabs are loose, as one string: the whole sessions map changed on
+  // every session's busy flag, and redrew this button in every pane with it.
+  const looseKey = useStore((s) => tabs.filter((id) => s.sessions[id] && !s.sessions[id].groupId).join('\u0000'));
   const buttonRef = useRef<HTMLButtonElement>(null);
   const [naming, setNaming] = useState(false);
 
@@ -289,7 +291,7 @@ export function GroupTheseTabs({ leafId, tabs }: { leafId: string; tabs: string[
     return () => document.removeEventListener('keydown', cancel);
   }, [naming]);
 
-  const loose = tabs.filter((id) => sessions[id] && !sessions[id].groupId);
+  const loose = looseKey ? looseKey.split('\u0000') : [];
   if (loose.length < 2) return null;
 
   return (

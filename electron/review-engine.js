@@ -26,6 +26,8 @@ const { liveForgeRemote } = require('./review-git');
  */
 
 const PR_TTL = 60 * 1000;
+/** The after-list round runs at least this often even when no open pull request moved (see branchesMoved). */
+const BRANCH_ROUND_MS = 10 * 60 * 1000;
 
 /** How long an answer about merging is trusted while nothing about the PR has changed: the target branch moves on its own. */
 const CONFLICTS_TTL = 10 * 60 * 1000;
@@ -498,6 +500,32 @@ class ReviewEngine {
       .catch(() => {})
       .then(() => this.onBranches?.(repoId))
       .catch(() => {});
+  }
+
+  /**
+   * Whether the open pull requests are anything other than what the last
+   * sweep saw, or that sweep is old enough to be asked again anyway.
+   *
+   * The list is read every minute per repository, and a list that came back
+   * the same still ran the whole after-list round — the cross-repository
+   * sweep, the workshops' watch, the migration check — each of them git over
+   * every open branch, to find what it found a minute ago. What they look at
+   * moves only when a pull request opens, closes, gets a new head, or its
+   * target moves under it — which the conflict check just before this has
+   * stamped on it. Anything else is caught by the round every ten minutes.
+   */
+  branchesMoved(repoId) {
+    this.branchSigs ??= new Map();
+    const sig = JSON.stringify(
+      this.store.prs(repoId, { states: ['OPEN'] })
+        // The target commit the conflict check last merged against, and what it found: a target that moved shows here.
+        .map((pr) => [pr.id, pr.headSha ?? null, pr.targetBranch ?? null, pr.sourceBranch ?? null, pr.conflictsShas?.target ?? null, Array.isArray(pr.conflicts) ? pr.conflicts.join('\0') : null])
+        .sort((a, b) => Number(a[0]) - Number(b[0])),
+    );
+    const last = this.branchSigs.get(repoId);
+    if (last && last.sig === sig && Date.now() - last.at < BRANCH_ROUND_MS) return false;
+    this.branchSigs.set(repoId, { sig, at: Date.now() });
+    return true;
   }
 
   /**

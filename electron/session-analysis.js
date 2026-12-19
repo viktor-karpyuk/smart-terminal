@@ -79,6 +79,8 @@ function bytesOfResult(result) {
   if (result == null) return 0;
   if (typeof result === 'string') return result.length;
   if (typeof result !== 'object') return 0;
+  // Already measured: a row the monitor keeps slimmed (see transcript-slim).
+  if (result.slim === true && typeof result.bytes === 'number') return result.bytes;
   let total = 0;
   for (const key of ['stdout', 'stderr', 'content', 'originalFile', 'text', 'file']) {
     const value = result[key];
@@ -209,7 +211,7 @@ function measure(rows) {
         // The same question asked over and over is the clearest form of waste
         // there is: every repeat pays full price for an answer already in the
         // context. Truncated because a key only has to be stable, not readable.
-        const key = `${name}:${JSON.stringify(block.input ?? null).slice(0, 400)}`;
+        const key = `${name}:${typeof block.inputKey === 'string' ? block.inputKey : JSON.stringify(block.input ?? null).slice(0, 400)}`;
         repeats.set(key, (repeats.get(key) ?? 0) + 1);
       }
     }
@@ -665,6 +667,7 @@ function analyzeFile(file) {
 
 module.exports = {
   analyze,
+  bytesOfResult,
   analyzeFile,
   readRows,
   summarise,

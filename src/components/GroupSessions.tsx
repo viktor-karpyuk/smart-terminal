@@ -31,7 +31,10 @@ export function GroupSessions({
 }) {
   const restoreGroup = useStore((s) => s.restoreGroup);
   const focusSession = useStore((s) => s.focusSession);
-  const live = useStore((s) => s.sessions);
+  // Which sessions are live, and nothing else about them: subscribing to the
+  // whole map redrew this list each time any session went busy or quiet.
+  const liveKey = useStore((s) => Object.keys(s.sessions).join('\u0000'));
+  const live = useMemo(() => Object.fromEntries((liveKey ? liveKey.split('\u0000') : []).map((id) => [id, true])) as Record<string, true>, [liveKey]);
   const profiles = useStore((s) => s.profiles);
   const homedir = useStore((s) => s.homedir);
   const colours = useMemo(() => new Map(profiles.map((p) => [p.id, p.color])), [profiles]);

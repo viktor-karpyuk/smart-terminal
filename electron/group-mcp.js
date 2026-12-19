@@ -23,10 +23,8 @@
 const net = require('node:net');
 const readline = require('node:readline');
 
-const SESSION_ID = process.env.SMART_TERMINAL_SESSION_ID || '';
-/** Proves to the app that this is that session: the team's tools act for it only with this. */
-const SECRET = process.env.SMART_TERMINAL_SESSION_SECRET || '';
-const BRIDGE = process.env.SMART_TERMINAL_BRIDGE || '';
+const { identity } = require('./mcp-identity');
+
 /** The app is local and answering from memory; a request that hangs is a bug, not slow. */
 const TIMEOUT_MS = 10000;
 
@@ -158,12 +156,67 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'history_sessions',
+    description:
+      'List the sessions Smart Terminal has kept — yours and the others — most recently worked first: ' +
+      'name, id, folder, when, the account, the branch, what was last asked and the tasks done and open. ' +
+      'How far you see is the person\'s setting: the sessions of your project, or every session on this machine. ' +
+      'Use it to find what has been done before, by whom, before you redo it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Only sessions whose name, folder, account or conversation mention this.' },
+        limit: { type: 'number', description: 'How many, at most. Defaults to 30.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'history_search',
+    description:
+      'Search what was said in every session you can see — prompts, answers, commands and their output, ' +
+      'as recorded — and get the matching passages with the session and the entry number (#) they are at. ' +
+      'Full-text: words, "a phrase", prefix*.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'What to look for.' },
+        limit: { type: 'number', description: 'How many passages, at most. Defaults to 25.' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'history_read',
+    description:
+      'Read a session\'s conversation as it was recorded: the last entries by default, or from an entry number ' +
+      '(the # history_search gives). Give the session by its id, the first characters of it, or its name.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session: { type: 'string', description: 'The session: id, id prefix or name.' },
+        from: { type: 'number', description: 'Start at this entry number. Leave out for the last entries.' },
+        count: { type: 'number', description: 'How many entries. Defaults to 40.' },
+      },
+      required: ['session'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ide_context',
+    description:
+      'What the IDE is showing for your project right now: its folder, the file in front, the files open, ' +
+      'and how you are meant to work here (on demand, or as an agent). Ask before acting on "this file" or "the open one".',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
 ];
 
 /** One round trip to the app. A fresh connection per call: these are rare and small. */
 function ask(op, payload = {}) {
   return new Promise((resolve) => {
-    if (!BRIDGE || !SESSION_ID) {
+    if (!identity().bridge || !identity().sessionId) {
       resolve({ ok: false, error: 'This session is not connected to Smart Terminal.' });
       return;
     }
@@ -179,12 +232,12 @@ function ask(op, payload = {}) {
       resolve(value);
     };
 
-    const socket = net.createConnection(BRIDGE);
+    const socket = net.createConnection(identity().bridge);
     const timer = setTimeout(() => done({ ok: false, error: 'Smart Terminal did not answer.' }), TIMEOUT_MS);
     timer.unref?.();
 
     socket.on('connect', () => {
-      socket.write(`${JSON.stringify({ op, from: SESSION_ID, ...payload })}\n`);
+      socket.write(`${JSON.stringify({ op, from: identity().sessionId, ...payload })}\n`);
     });
     let buffer = '';
     socket.on('data', (chunk) => {
@@ -260,9 +313,22 @@ async function callTool(name, args = {}) {
 
   if (name === 'list_peers' || name === 'list_peer_sessions' || name === 'send_to_peer_session') {
     const action = name === 'list_peers' ? 'peers' : name === 'list_peer_sessions' ? 'sessions' : 'send';
-    const reply = await ask('team', { secret: SECRET, action, peer: args.peer, target: args.session, message: args.message });
+    const reply = await ask('team', { secret: identity().secret, action, peer: args.peer, target: args.session, message: args.message });
     if (!reply.ok) return text(reply.error, true);
     return text(reply.detail);
+  }
+
+  if (name === 'history_sessions' || name === 'history_search' || name === 'history_read') {
+    const action = name.slice('history_'.length);
+    const reply = await ask('history', { secret: identity().secret, action, query: args.query, limit: args.limit, session: args.session, from: args.from, count: args.count });
+    if (!reply.ok) return text(reply.error, true);
+    return text(reply.text);
+  }
+
+  if (name === 'ide_context') {
+    const reply = await ask('ide', { secret: identity().secret });
+    if (!reply.ok) return text(reply.error, true);
+    return text(reply.text);
   }
 
   if (name === 'send_message') {

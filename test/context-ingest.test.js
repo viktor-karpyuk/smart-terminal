@@ -253,3 +253,35 @@ test('a project folder is named the way Claude names it: everything but letters 
   assert.equal(projectFolder('/Users/ana/Library/Application Support/Smart Terminal/x'), '-Users-ana-Library-Application-Support-Smart-Terminal-x');
   assert.equal(projectFolder('/Users/ana/repo/.claude/worktrees/a_b'), '-Users-ana-repo--claude-worktrees-a-b');
 });
+
+test('a new run carries on from where the last one stopped reading', () => {
+  const os = require('node:os');
+  const fsx = require('node:fs');
+  const pathx = require('node:path');
+  const { Database } = require('../electron/database');
+  const { ContextStore } = require('../electron/context-store');
+  const dir = fsx.mkdtempSync(pathx.join(os.tmpdir(), 'ingest-progress-'));
+  const db = new Database(pathx.join(dir, 'st.db'));
+  db.openSession({ id: 's1', profileId: 'p', kind: 'claude', claudeSessionId: 'c1', startCwd: dir });
+  const cfg = pathx.join(dir, 'cfg');
+  const coords = { claudeSessionId: 'c1', cwd: dir, configDir: cfg, record: true };
+  const line = (i) => JSON.stringify({ type: 'user', timestamp: new Date(1e12 + i).toISOString(), message: { content: `turn ${i}` } });
+  const { transcriptPath } = require('../electron/context-store');
+  const file = transcriptPath(coords);
+  fsx.mkdirSync(pathx.dirname(file), { recursive: true });
+  fsx.writeFileSync(file, [0, 1, 2].map(line).join('\n') + '\n');
+
+  const first = new ContextStore(db);
+  first.track('s1', coords);
+  assert.equal(first.ingestInto(db, 's1'), 3);
+  const saved = db.ingestProgress('s1');
+  assert.equal(saved.rows, 3);
+  assert.equal(saved.offset, fsx.statSync(file).size);
+
+  fsx.appendFileSync(file, line(3) + '\n');
+  const second = new ContextStore(db);
+  second.track('s1', coords);
+  assert.equal(second.ingestInto(db, 's1'), 1);
+  assert.equal(second.tracked.get('s1').ingest.offset, fsx.statSync(file).size);
+  assert.deepEqual(db.readTranscript('s1').map((row) => row.text), ['turn 0', 'turn 1', 'turn 2', 'turn 3']);
+});

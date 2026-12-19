@@ -1,4 +1,6 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { ProjectSessionSide, RightStripe } from './ProjectSession';
+import { RepoSync } from './RepoSync';
 import { BuildMark, buildWords } from './BuildMark';
 import { listenFolderNotice, tellFolder } from '../lib/folderNotice';
 import { belongsTo, onBuildEnded, useModuleBuild } from '../lib/buildStatus';
@@ -26,6 +28,7 @@ import { FILE_MIME } from '../lib/drag';
 import { isInside, nameProblem, parentOf } from '../lib/fileOps';
 import { mediaKind, mediaUrl, type MediaKind } from '../lib/media';
 import { CodeIcon } from './CodeIcon';
+import { dirtyUnder } from '../lib/dirtyIndex';
 import { MkHeading, MkItem, MkMenu, MkSep, MkSub } from './MenuKit';
 import { findUsages } from '../lib/usages';
 import { MARK_COLOR, MARK_LABEL, excludedGlobs, isBuildFile, markFolder, openAsProject, openProjectInPanel, openProjectStructure, pickAndOpenProject, useFolderMark } from '../lib/projectStructure';
@@ -475,9 +478,14 @@ export function FilesPanel({ panelId }: { panelId: string }) {
         )}
       </div>
       </div>
+      {/* The project's sessions, when they dock along the foot. */}
+      <ProjectSessionSide panelId={panelId} place="bottom" />
       {/* Its tool windows, docked at its foot: Services, Find, Debug. */}
       <ToolDock panelId={panelId} />
       </div>
+      {/* The project's sessions at the right, and the stripe with one button for each. */}
+      <ProjectSessionSide panelId={panelId} place="right" />
+      <RightStripe panelId={panelId} />
     </div>
   );
 }
@@ -1820,9 +1828,7 @@ function ViewEntryMenu({ panelId, entry, at, onClose, onProblem }: { panelId: st
   const switching = useRef(false);
   const renameEntry = useStore((s) => s.renameEntry);
   const trashEntry = useStore((s) => s.trashEntry);
-  const dirtyCount = useStore((s) =>
-    Object.entries(s.buffers).filter(([path, b]) => (path === entry.path || path.startsWith(`${entry.path}/`)) && (b as { text?: string; savedText?: string }).text !== (b as { savedText?: string }).savedText).length,
-  );
+  const dirtyCount = useStore((s) => dirtyUnder(s.buffers, entry.path));
   if (mode === 'rename') {
     return (
       <Popover anchorPoint={at} onClose={onClose}>
@@ -2576,7 +2582,8 @@ function FindBox({ panelId, root }: { panelId: string; root: string }) {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'p' && !event.shiftKey) {
+      // ⌘P is Quick Open's now (files by name across the folder); ⌥⌘F reaches this box, the tree's own filter.
+      if ((event.metaKey || event.ctrlKey) && event.altKey && event.key.toLowerCase() === 'f' && !event.shiftKey) {
         // Only the folder somebody is actually in: several are often open, and
         // every one of them is listening.
         const { layout, activeLeafId } = useStore.getState();
@@ -2762,7 +2769,12 @@ function Dir({ panelId, path, depth }: { panelId: string; path: string; depth: n
   );
 }
 
-function Row({
+/*
+ * Memoised: a folder re-renders whenever its listing or the panel's expanded
+ * list changes, and every row under it used to re-render with it, each one
+ * working out its icon, git mark and members again for the same props.
+ */
+const Row = memo(function Row({
   panelId,
   entry,
   depth,
@@ -2794,14 +2806,7 @@ function Row({
    * *saved* version, and buffers are never written to disk. The number is what
    * makes it a warning rather than a footnote.
    */
-  const dirtyCount = useStore((s) => {
-    const under = (key: string) => key === entry.path || key.startsWith(`${entry.path}/`);
-    let n = 0;
-    for (const [key, buffer] of Object.entries(s.buffers)) {
-      if (under(key) && buffer.text !== buffer.savedText) n += 1;
-    }
-    return n;
-  });
+  const dirtyCount = useStore((s) => dirtyUnder(s.buffers, entry.path));
   const dirty = dirtyCount > 0;
   const iconStyle = useStore((s) => s.settings.fileIcons);
   const folderColour = useStore((s) => s.settings.folderColour);
@@ -2905,6 +2910,7 @@ function Row({
         {look.errors > 0 && <span className="files-errors" title={`${look.errors} error${look.errors === 1 ? '' : 's'} in this file`}>{look.errors}</span>}
         {look.git && <GitLetter mark={look.git} />}
         {!look.git && entry.isDirectory && look.gitBelow && <span className={`files-git-dot is-${look.gitBelow}`} title="Changes inside" />}
+        {entry.repo && !renaming && <RepoSync root={entry.path} />}
         {/* Its own checkout, not just a folder: a submodule, a sibling
             repository, something vendored in. Worth knowing before you open it. */}
         {entry.repo && (
@@ -3017,7 +3023,7 @@ function Row({
       )}
     </>
   );
-}
+});
 
 /**
  * The name, editable where it was. The stem is selected and the extension is

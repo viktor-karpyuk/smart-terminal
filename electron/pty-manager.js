@@ -8,6 +8,15 @@ const DEFAULT_SHELL = process.env.SHELL || (process.platform === 'win32' ? 'powe
 
 /** One screen refresh. Output is batched into frames; see `#queue`. */
 const FRAME_MS = 16;
+/**
+ * The frame for a terminal nobody can see. Its output still reaches the
+ * renderer — the screen has to be right the moment it is shown — but a few
+ * times a second is plenty for that, and it spares IPC and xterm's parser the
+ * sixty trips a second that only a visible terminal can use.
+ */
+const HIDDEN_FRAME_MS = 200;
+/** Past this much waiting output a hidden terminal is flushed anyway, so no frame grows without bound. */
+const HIDDEN_FLUSH_BYTES = 256 * 1024;
 /** The longest a program's output stays paused without the terminal asking again. */
 const PAUSE_LAPSE_MS = 3000;
 
@@ -198,8 +207,31 @@ class PtyManager {
    */
   #queue(session, chunk) {
     session.pending += chunk;
+    if (session.hidden && session.pending.length >= HIDDEN_FLUSH_BYTES) {
+      this.#flush(session);
+      return;
+    }
     if (session.flushTimer) return;
-    session.flushTimer = setTimeout(() => this.#flush(session), FRAME_MS);
+    session.flushTimer = setTimeout(() => this.#flush(session), session.hidden ? HIDDEN_FRAME_MS : FRAME_MS);
+  }
+
+  /** For tests: the same path output takes from a process. */
+  _queueForTest(session, chunk) {
+    this.#queue(session, chunk);
+  }
+
+  /**
+   * Whether anybody can see the terminal. Hidden, its output is batched into
+   * longer frames; shown again, whatever is waiting goes at once so the screen
+   * is current when it appears.
+   */
+  shown(id, visible) {
+    const session = this.sessions.get(id);
+    if (!session) return;
+    const hidden = !visible;
+    if (Boolean(session.hidden) === hidden) return;
+    session.hidden = hidden;
+    if (!hidden) this.#flush(session);
   }
 
   #flush(session) {

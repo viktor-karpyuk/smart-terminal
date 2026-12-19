@@ -12,9 +12,23 @@ function on(channel, handler) {
 const windowId =
   process.argv.find((arg) => arg.startsWith('--smart-terminal-window='))?.split('=')[1] ?? 'main';
 
+/** What this window is: the whole workbench, or one project in an IDE window of its own. */
+const windowKind =
+  process.argv.find((arg) => arg.startsWith('--smart-terminal-window-kind='))?.split('=')[1] === 'ide' ? 'ide' : 'main';
+
 contextBridge.exposeInMainWorld('api', {
   platform: process.platform,
   windowId,
+  windowKind,
+  /** A project, out into an IDE window of its own; back into the workbench; and what one window hands the next. */
+  ideWindow: {
+    open: (payload) => ipcRenderer.invoke('window:open-ide', payload),
+    giveBack: (payload) => ipcRenderer.invoke('window:return-ide', payload),
+    take: () => ipcRenderer.invoke('window:take-handoff'),
+    onHandoff: (handler) => on('window:handoff', handler),
+    /** What a folder shows, told to its project's session. */
+    showing: (sessionId, active, open) => ipcRenderer.send('ide:showing', { sessionId, active, open }),
+  },
   newWindow: () => ipcRenderer.send('window:new'),
   /** Open the last window that was closed, with everything that was in it. */
   reopenWindow: () => ipcRenderer.send('window:reopen'),
@@ -44,6 +58,7 @@ contextBridge.exposeInMainWorld('api', {
     write: (id, data) => ipcRenderer.send('pty:write', { id, data }),
     resize: (id, cols, rows) => ipcRenderer.send('pty:resize', { id, cols, rows }),
     flow: (id, paused) => ipcRenderer.send('pty:flow', { id, paused }),
+    shown: (id, visible) => ipcRenderer.send('pty:shown', { id, visible }),
     /** A terminal's screen, kept for after a restart. */
     saveScrollback: (id, text) => ipcRenderer.send('scrollback:save', { id, text }),
     readScrollback: (id) => ipcRenderer.invoke('scrollback:read', id),

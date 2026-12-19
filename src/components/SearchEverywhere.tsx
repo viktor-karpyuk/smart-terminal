@@ -153,8 +153,21 @@ export function SearchEverywhere() {
       setPicked(0);
       requestAnimationFrame(() => input.current?.select());
     };
+    // Asked for by a button too — the IDE window's title bar has one.
+    const onAsk = () => {
+      const id = activeFilesPanel();
+      if (!id) return;
+      setPanelId(id);
+      setOpen('all');
+      setPicked(0);
+      requestAnimationFrame(() => input.current?.select());
+    };
     window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    window.addEventListener('st:search-everywhere', onAsk);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('st:search-everywhere', onAsk);
+    };
   }, []);
 
   useEffect(() => {

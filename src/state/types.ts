@@ -274,6 +274,19 @@ export interface FilePanel {
   terminalOpen: boolean;
   /** Its terminal, moved out of the folder into a tab of the workbench: the arrow on that tab puts it back. */
   terminalOut?: string | null;
+  /** The project's own session, docked at the right: a normal Claude session that knows the project. */
+  sideSessionId?: string | null;
+  sideOpen?: boolean;
+  sideWidth?: number;
+  /** Its conversation, so it can be continued after a restart. */
+  sideConversation?: string | null;
+  /** Every session docked in the folder's Sessions tool window; `sideSessionId` is the one in front. */
+  sideSessions?: string[];
+  /** Where the Sessions tool window docks: at the right, or along the foot. */
+  sidePlace?: 'right' | 'bottom';
+  sideHeight?: number;
+  /** The conversations it had, so a restart can offer them back. */
+  sideKept?: Array<{ conversation: string; title: string | null; groupId: string | null }>;
   /** Its Build window is open, as a tab of its strip: the builds run on this project. */
   buildOpen?: boolean;
   /** How tall, in pixels. Per panel: two folders are not worked on the same way. */
@@ -544,6 +557,12 @@ export interface Settings {
   recordCommandOutput: boolean;
   /** Days a conversation is kept; null keeps everything. Older rows and saved copies are removed. */
   conversationRetentionDays: number | null;
+  /** How far a session sees into the others' history: its project's sessions, or all of them. */
+  sessionHistoryReach?: 'project' | 'all';
+  /** How a project's session works: when asked, or as an agent that acts on its own. */
+  projectSessionMode?: 'onDemand' | 'agent';
+  /** Minutes between quiet fetches of the open projects' repositories, for the incoming arrows; 0 never fetches on its own. */
+  gitAutoFetchMinutes?: number;
   /** Interface appearance. `system` follows the OS setting. */
   theme: 'system' | 'light' | 'dark';
   /**
@@ -890,6 +909,8 @@ export interface TreeLook {
 
 /** The title bar's readings, each shown or not. */
 export interface TitleBarItems {
+  /** The search pill: Quick Open for the mouse. Missing in settings saved before it existed, which means shown. */
+  search?: boolean;
   week: boolean;
   sessions: boolean;
   mem: boolean;
@@ -900,4 +921,39 @@ export interface TitleBarItems {
   cpuGraph: boolean;
   cpu: boolean;
   ram: boolean;
+}
+
+/** A running terminal on its way to another window: the session, and its screen as it was when it left. */
+export interface IdeHandoffSession {
+  id: string;
+  /** The folder panel whose terminal it is, so the panel finds it again on the other side. */
+  panelId: string;
+  /** Where in the panel: its terminal at the foot, or its project session at the right. */
+  slot?: 'terminal' | 'side';
+  ptyId: string | null;
+  session: Session;
+  screen: string;
+}
+
+/** What a window writes for the IDE window it is making: the project's panels, and the window around them. */
+export interface IdeOpenPayload {
+  root: string;
+  layout: LayoutNode;
+  activeLeaf: string;
+  settings: Settings;
+  panels: Panel[];
+  buffers: Buffer[];
+  sessions: IdeHandoffSession[];
+  bounds?: { x?: number; y?: number; width: number; height: number } | null;
+}
+
+/** What one window hands the next: unsaved edits, running terminals and, going back, the panels themselves. */
+export interface IdeHandoff {
+  from: string;
+  closeFrom?: boolean;
+  panels?: Panel[];
+  buffers: Buffer[];
+  sessions: IdeHandoffSession[];
+  /** What each terminal printed while it was on the way, by pty. */
+  output: Record<string, string>;
 }

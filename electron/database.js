@@ -45,6 +45,53 @@ class Database {
     // The retention pass writes from a worker, briefly: a write here waits for it rather than failing.
     this.db.exec('PRAGMA busy_timeout = 3000;');
     this.#migrate();
+    this.#cacheStatements();
+  }
+
+  /*
+   * Every query here is written as `this.db.prepare(sql).run(…)`, which
+   * compiled the same SQL again on each call — for the ones on the hot paths,
+   * several times a second. Statements are kept by their text instead, a
+   * bounded number of them, so a hot query is compiled once.
+   */
+  #cacheStatements() {
+    const raw = this.db;
+    const compile = raw.prepare.bind(raw);
+    const kept = new Map();
+    raw.prepare = (sql) => {
+      let statement = kept.get(sql);
+      if (statement) {
+        kept.delete(sql);
+        kept.set(sql, statement);
+        return statement;
+      }
+      statement = compile(sql);
+      kept.set(sql, statement);
+      if (kept.size > 256) kept.delete(kept.keys().next().value);
+      return statement;
+    };
+  }
+
+  /**
+   * Run `work` in one transaction, or inside the one already open.
+   *
+   * For loops that write a little for many sessions: one commit for the lot
+   * rather than one each.
+   */
+  transaction(work) {
+    if (this.db.isTransaction === true || this.inTransaction) return work();
+    this.db.exec('BEGIN');
+    this.inTransaction = true;
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* already rolled back */ }
+      throw error;
+    } finally {
+      this.inTransaction = false;
+    }
   }
 
   #migrate() {
@@ -205,6 +252,18 @@ class Database {
         UNIQUE (session_id, seq)
       );
 
+      -- How far each session's transcript has been read into transcript_chunks:
+      -- the byte offset and the rows written by then. Without it every launch
+      -- read and parsed every transcript from its first byte to find the four
+      -- rows that were new — seconds of the main process for one long session.
+      CREATE TABLE IF NOT EXISTS transcript_progress (
+        session_id    TEXT PRIMARY KEY,
+        file          TEXT NOT NULL,
+        offset        INTEGER NOT NULL,
+        rows          INTEGER NOT NULL,
+        with_commands INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS session_messages (
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
         from_session  TEXT NOT NULL,
@@ -216,6 +275,9 @@ class Database {
         read_at       INTEGER
       );
       CREATE INDEX IF NOT EXISTS session_messages_to ON session_messages (to_session);
+      -- The message sweep asks for what is still undelivered every few seconds;
+      -- without this that was a scan of every message ever sent.
+      CREATE INDEX IF NOT EXISTS session_messages_pending ON session_messages (to_session, at) WHERE delivered_at IS NULL;
 
       CREATE TABLE IF NOT EXISTS windows (
         id          TEXT PRIMARY KEY,
@@ -339,6 +401,10 @@ class Database {
     // layout nor the dock — so nothing else names them at all.
     if (windowColumns.size && !windowColumns.has('sections')) {
       this.db.exec('ALTER TABLE windows ADD COLUMN sections TEXT');
+    }
+    // What the window is: the whole workbench, or one project taken out into an IDE window of its own.
+    if (windowColumns.size && !windowColumns.has('kind')) {
+      this.db.exec('ALTER TABLE windows ADD COLUMN kind TEXT');
     }
 
     // How a group was laid out, so closing it and bringing it back is not the same
@@ -532,7 +598,12 @@ class Database {
       );
   }
 
-  updateSession(id, patch = {}) {
+  /**
+   * `touch: false` leaves `last_active_at` alone: for writes that only keep
+   * the session's look (its group, size, colour) in step with the window,
+   * which say nothing about anyone having used it.
+   */
+  updateSession(id, patch = {}, { touch = true } = {}) {
     const columns = {
       title: 'title',
       lastCwd: 'last_cwd',
@@ -555,8 +626,12 @@ class Database {
       sets.push(`${column} = ?`);
       values.push(typeof patch[key] === 'boolean' ? Number(patch[key]) : patch[key]);
     }
-    sets.push('last_active_at = ?');
-    values.push(Date.now(), id);
+    if (touch) {
+      sets.push('last_active_at = ?');
+      values.push(Date.now());
+    }
+    if (!sets.length) return;
+    values.push(id);
     this.db.prepare(`UPDATE sessions SET ${sets.join(', ')} WHERE id = ?`).run(...values);
   }
 
@@ -859,6 +934,24 @@ class Database {
     }
   }
 
+  /** Passages across every stored conversation that match, newest first: what a session searches the others with. */
+  searchTranscripts(query, { limit = 100 } = {}) {
+    try {
+      return this.db
+        .prepare(
+          `SELECT c.session_id AS sessionId, c.seq AS seq, c.role AS role, c.at AS at,
+                  snippet(transcript_fts, 0, '[', ']', '…', 16) AS excerpt
+           FROM transcript_fts f
+           JOIN transcript_chunks c ON c.id = f.rowid
+           WHERE f.transcript_fts MATCH ?
+           ORDER BY c.at DESC LIMIT ?`,
+        )
+        .all(ftsQuery(query), limit);
+    } catch {
+      return [];
+    }
+  }
+
   /** Passages inside a stored conversation that match, for the history panel. */
   searchInSession(sessionId, query, limit = 5) {
     try {
@@ -915,7 +1008,8 @@ class Database {
     const lo = from + start;
     const hi = from + lines.length - 1;
     const sizeOf = this.db.prepare('SELECT COALESCE(SUM(LENGTH(text)), 0) AS bytes FROM transcript_chunks WHERE session_id = ? AND seq BETWEEN ? AND ?');
-    this.db.exec('BEGIN');
+    // A savepoint, so this nests inside a caller's transaction (see `transaction`) and still undoes only itself.
+    this.db.exec('SAVEPOINT ingest');
     try {
       const replaced = sizeOf.get(sessionId, lo, hi).bytes;
       for (let i = start; i < lines.length; i += 1) {
@@ -927,9 +1021,10 @@ class Database {
       this.db
         .prepare('UPDATE sessions SET transcript_bytes = MAX(0, COALESCE(transcript_bytes, 0) + ?) WHERE id = ?')
         .run(added - replaced, sessionId);
-      this.db.exec('COMMIT');
+      this.db.exec('RELEASE ingest');
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.db.exec('ROLLBACK TO ingest');
+      this.db.exec('RELEASE ingest');
       throw error;
     }
     /*
@@ -978,12 +1073,35 @@ class Database {
    * name. `forgetTranscript` is the other thing: somebody asked for the copy
    * to stop existing, so it also clears the switch.
    */
+  /** Where reading this session's transcript got to, or null to start from the top. */
+  ingestProgress(sessionId) {
+    const row = this.db
+      .prepare('SELECT file, offset, rows, with_commands AS withCommands FROM transcript_progress WHERE session_id = ?')
+      .get(sessionId);
+    return row ? { file: row.file, offset: row.offset, rows: row.rows, withCommands: Boolean(row.withCommands) } : null;
+  }
+
+  saveIngestProgress(sessionId, { file, offset, rows, withCommands }) {
+    this.db
+      .prepare(
+        `INSERT INTO transcript_progress (session_id, file, offset, rows, with_commands) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET file = excluded.file, offset = excluded.offset, rows = excluded.rows, with_commands = excluded.with_commands`,
+      )
+      .run(sessionId, file, offset, rows, withCommands ? 1 : 0);
+  }
+
+  forgetIngestProgress(sessionId) {
+    this.db.prepare('DELETE FROM transcript_progress WHERE session_id = ?').run(sessionId);
+  }
+
   resetTranscript(sessionId) {
+    this.forgetIngestProgress(sessionId);
     this.db.prepare('DELETE FROM transcript_chunks WHERE session_id = ?').run(sessionId);
     this.db.prepare('UPDATE sessions SET transcript_bytes = 0 WHERE id = ?').run(sessionId);
   }
 
   forgetTranscript(sessionId) {
+    this.forgetIngestProgress(sessionId);
     // Indexed by (session_id, seq); the trigger clears the search index with it.
     this.db.prepare('DELETE FROM transcript_chunks WHERE session_id = ?').run(sessionId);
     this.db
@@ -1011,7 +1129,7 @@ class Database {
   /** Drop every stored conversation, keeping the session index itself. */
   forgetAllTranscripts() {
     const { entries } = this.storageStats();
-    this.db.exec('DELETE FROM transcript_chunks;');
+    this.db.exec('DELETE FROM transcript_chunks; DELETE FROM transcript_progress;');
     this.db.prepare('UPDATE sessions SET store_transcript = 0, transcript_bytes = 0').run();
     this.reclaim();
     return entries;
@@ -1512,19 +1630,29 @@ class Database {
    */
   lastClosedWindow(openIds = []) {
     const rows = this.db
-      .prepare('SELECT id, bounds FROM windows WHERE closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 20')
+      .prepare('SELECT id, bounds, kind FROM windows WHERE closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 20')
       .all();
     const open = new Set(openIds);
     const found = rows.find((row) => !open.has(row.id));
-    return found ? { id: found.id, bounds: safeParse(found.bounds) } : null;
+    return found ? { id: found.id, bounds: safeParse(found.bounds), kind: found.kind || 'main' } : null;
+  }
+
+  /** A window that is not coming back in any form: an IDE window whose project went back to the workbench. */
+  forgetWindow(windowId) {
+    this.db.prepare('DELETE FROM windows WHERE id = ?').run(windowId);
+  }
+
+  /** Say what a window is. Written once, when an IDE window is made; a row with none is the workbench. */
+  setWindowKind(windowId, kind) {
+    this.db.prepare('UPDATE windows SET kind = ? WHERE id = ?').run(kind === 'ide' ? 'ide' : null, windowId);
   }
 
   /** Windows that were open last time, so a launch brings them all back. */
   openWindows() {
     return this.db
-      .prepare('SELECT id, bounds FROM windows WHERE closed_at IS NULL ORDER BY opened_at')
+      .prepare('SELECT id, bounds, kind FROM windows WHERE closed_at IS NULL ORDER BY opened_at')
       .all()
-      .map((row) => ({ id: row.id, bounds: safeParse(row.bounds) }));
+      .map((row) => ({ id: row.id, bounds: safeParse(row.bounds), kind: row.kind || 'main' }));
   }
 
   loadWorkspace(windowId) {
@@ -1548,6 +1676,7 @@ class Database {
       // what stops their tabs looking like sessions that died.
       panels: parse(row.panels, []) ?? [],
       sections: parse(row.sections, []) ?? [],
+      kind: row.kind || 'main',
       updatedAt: row.updated_at,
     };
   }
@@ -1930,7 +2059,8 @@ class Database {
         this.db.prepare('DELETE FROM session_stats WHERE session_id NOT IN (SELECT id FROM sessions)').run().changes +
         this.db.prepare('DELETE FROM session_briefs WHERE session_id NOT IN (SELECT id FROM sessions)').run().changes +
         this.db.prepare('DELETE FROM session_messages WHERE to_session NOT IN (SELECT id FROM sessions)').run().changes +
-        this.db.prepare('DELETE FROM session_history WHERE session_id NOT IN (SELECT id FROM sessions)').run().changes;
+        this.db.prepare('DELETE FROM session_history WHERE session_id NOT IN (SELECT id FROM sessions)').run().changes +
+        this.db.prepare('DELETE FROM transcript_progress WHERE session_id NOT IN (SELECT id FROM sessions)').run().changes;
       done.push({ op: 'orphans', rows: gone });
     }
 
@@ -2015,8 +2145,32 @@ class Database {
    * without this the file never shrinks, which reads as the deletion not working.
    */
   reclaim() {
+    /*
+     * Incremental from here on: the one VACUUM that switches the mode is this
+     * one, which somebody asked for, and after it freed pages can be handed
+     * back a few at a time (see `freeSomePages`) instead of piling up — half
+     * of a real 1.6 GB database was pages freed by retention and never returned.
+     */
+    this.db.exec('PRAGMA auto_vacuum = INCREMENTAL');
     this.db.exec('VACUUM');
     this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  }
+
+  /**
+   * Hand back up to `pages` free pages, if the file is in incremental mode.
+   * A few megabytes a call, so it never holds the database for long.
+   */
+  freeSomePages(pages = 2048) {
+    try {
+      if (this.db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum !== 2) return 0;
+      const before = this.db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0;
+      if (!before) return 0;
+      this.db.exec(`PRAGMA incremental_vacuum(${Math.max(1, Math.floor(pages))})`);
+      const after = this.db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0;
+      return Math.max(0, before - after);
+    } catch {
+      return 0;
+    }
   }
 
   allSessionIds() {

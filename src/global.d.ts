@@ -11,6 +11,10 @@ import type {
   Settings,
   JenkinsPlace,
   ReviewerPlace,
+  Buffer as EditorBuffer,
+  IdeHandoff,
+  IdeHandoffSession,
+  IdeOpenPayload,
 } from './state/types';
 
 export interface PtyCreateOptions {
@@ -36,6 +40,8 @@ export interface PtyCreateOptions {
   autocompact?: string | null;
   cwd?: string;
   kind?: 'claude' | 'shell' | 'login';
+  /** A project's session: its folder, how it works, and what it is told about them when it starts. */
+  project?: { root: string; mode: 'onDemand' | 'agent'; prompt: string } | null;
   cols?: number;
   rows?: number;
   extraArgs?: string[];
@@ -485,6 +491,42 @@ export interface ProjectConfig {
   marks: Record<string, FolderMark>;
   /** A module's own JDK, by its path from the root. */
   moduleSdk: Record<string, string>;
+  /** A module's own language level, by its path from the root. */
+  moduleLevel: Record<string, string>;
+  /** Files left out of a module, IntelliJ's "Exclude files": `*.log;tmp*`. */
+  excludeFiles: Record<string, string>;
+  /** Where IntelliJ would put compiled classes; Maven builds into each module's target/ either way. */
+  compilerOutput: string | null;
+}
+export interface ProjectLibrary {
+  key: string;
+  groupId: string;
+  artifactId: string;
+  version: string | null;
+  scopes: string[];
+  modules: string[];
+  managedBy: string | null;
+  files: Record<'classes' | 'sources' | 'javadoc', { path: string; exists: boolean }> | null;
+}
+export interface ProjectFacet {
+  kind: 'Spring' | 'Web' | 'JPA';
+  module: string;
+}
+export interface ProjectArtifact {
+  module: string;
+  name: string;
+  path: string;
+  built: boolean;
+  size: number | null;
+  builtAt: number | null;
+}
+export interface ProjectDependency {
+  groupId: string;
+  artifactId: string;
+  version: string | null;
+  scope: string;
+  managedBy: string | null;
+  module: string | null;
 }
 export interface ProjectModule {
   dir: string;
@@ -499,6 +541,12 @@ export interface ProjectModule {
   dependencies: Array<{ groupId: string; artifactId: string; version: string | null; scope: string }>;
   modules: string[];
   roots: Record<string, FolderMark>;
+  displayName?: string | null;
+  description?: string | null;
+  springBoot?: string | null;
+  libraries?: ProjectDependency[];
+  output?: { classes: string; testClasses: string; artifact: string } | null;
+  parentModule?: string | null;
 }
 
 /** What the debugger says happened. */
@@ -1096,6 +1144,15 @@ declare global {
     api: {
       platform: string;
       windowId: string;
+      /** The whole workbench, or one project in an IDE window of its own. */
+      windowKind: 'main' | 'ide';
+      ideWindow: {
+        open(payload: IdeOpenPayload): Promise<{ ok: boolean; focused?: boolean; windowId?: string; error?: string }>;
+        giveBack(payload: { panels: Panel[]; buffers: EditorBuffer[]; sessions: IdeHandoffSession[] }): Promise<{ ok: boolean; error?: string }>;
+        take(): Promise<IdeHandoff | null>;
+        onHandoff(handler: () => void): () => void;
+        showing(sessionId: string, active: string | null, open: string[]): void;
+      };
       newWindow(): void;
       /** Open the last window that was closed, with everything that was in it. */
       reopenWindow(): void;
@@ -1122,6 +1179,7 @@ declare global {
         write(id: string, data: string): void;
         resize(id: string, cols: number, rows: number): void;
         flow(id: string, paused: boolean): void;
+        shown(id: string, visible: boolean): void;
         saveScrollback(id: string, text: string): void;
         readScrollback(id: string): Promise<string | null>;
         forgetScrollback(id: string): void;
@@ -1309,7 +1367,15 @@ declare global {
       project: {
         get(root: string): Promise<{ ok: boolean; config: ProjectConfig; sdks: Array<{ home: string; name: string }> }>;
         set(root: string, patch: Partial<ProjectConfig>): Promise<{ ok: boolean; config: ProjectConfig }>;
-        modules(root: string): Promise<{ ok: boolean; error?: string; modules: ProjectModule[] }>;
+        modules(root: string): Promise<{
+          ok: boolean;
+          error?: string;
+          modules: ProjectModule[];
+          missing?: Array<{ from: string; name: string; dir: string }>;
+          libraries?: ProjectLibrary[];
+          facets?: ProjectFacet[];
+          artifacts?: ProjectArtifact[];
+        }>;
         sdks(): Promise<{ ok: boolean; detected: Array<{ home: string; name: string; version: string; vendor?: string }>; added: Array<{ home: string; name: string }> }>;
         addSdk(home: string, name?: string | null): Promise<{ ok: boolean; error?: string; sdks?: Array<{ home: string; name: string }> }>;
         removeSdk(home: string): Promise<{ ok: boolean; sdks: Array<{ home: string; name: string }> }>;

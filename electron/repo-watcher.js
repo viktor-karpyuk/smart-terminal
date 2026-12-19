@@ -168,12 +168,20 @@ class RepoWatcher {
      */
     const now = Date.now();
     entry.since ??= now;
-    const wait = Math.max(0, Math.min(this.settleMs, entry.since + this.settleMs * 5 - now));
+    let wait = Math.max(0, Math.min(this.settleMs, entry.since + this.settleMs * 5 - now));
+    /*
+     * And never sooner than a little after the last report. Each one costs the
+     * panels a round of git; a session saving a file every few hundred
+     * milliseconds otherwise kept git running back to back for as long as it
+     * worked, when a refresh every second and a bit shows the same thing.
+     */
+    if (entry.lastAt) wait = Math.max(wait, entry.lastAt + this.settleMs * 3 - now);
     entry.timer = setTimeout(() => {
       const reporting = entry.kind;
       entry.kind = 'noise';
       entry.timer = null;
       entry.since = null;
+      entry.lastAt = Date.now();
       this.emit(root, reporting);
     }, wait);
     entry.timer.unref?.();

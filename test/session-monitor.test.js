@@ -365,7 +365,10 @@ test('what a session had read is dropped when the session goes', () => {
  */
 test('the rows kept have a ceiling, and the busiest session is not what goes', () => {
   const files = { a: transcript('cap-a', 30), b: transcript('cap-b', 30), c: transcript('cap-c', 30) };
-  const one = fs.statSync(files.a).size;
+  // What one conversation is counted as once kept (rows are kept slimmed, so not its file size).
+  const probe = new SessionMonitor({ context: fakeContext(files) });
+  probe.read('a', { force: true });
+  const one = probe.parsed.get('a').bytes;
   // Room for two conversations, not three.
   const monitor = new SessionMonitor({ context: fakeContext(files), keepBytes: one * 2.5 });
 
@@ -442,4 +445,21 @@ test('on a worker thread the verdict, the brief and the filing are the same as r
   } finally {
     away.stop();
   }
+});
+
+test('rows are kept slimmed, and read the same as whole ones', () => {
+  const { slimRow } = require('../electron/transcript-slim');
+  const { analyze } = require('../electron/session-analysis');
+  const { brief } = require('../electron/session-brief');
+  const rows = [
+    { type: 'user', timestamp: '2026-01-01T00:00:00Z', cwd: '/w', gitBranch: 'main', message: { content: 'hello' } },
+    { type: 'assistant', timestamp: '2026-01-01T00:00:01Z', message: { model: 'm', usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000 }, content: [{ type: 'text', text: 'x'.repeat(5000) }, { type: 'tool_use', id: 't1', name: 'Read', input: { file_path: '/w/a' } }] } },
+    { type: 'user', timestamp: '2026-01-01T00:00:02Z', toolUseResult: { content: 'y'.repeat(9000) }, message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: false, content: 'y'.repeat(9000) }] } },
+    { type: 'assistant', timestamp: '2026-01-01T00:00:03Z', message: { usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 2000 }, content: [{ type: 'tool_use', id: 't2', name: 'TaskUpdate', input: { taskId: '1', status: 'completed' } }] } },
+    { type: 'system', subtype: 'turn_duration', durationMs: 900, messageCount: 4, timestamp: '2026-01-01T00:00:04Z' },
+  ];
+  const slim = rows.map(slimRow);
+  assert.deepEqual(analyze(slim), analyze(rows));
+  assert.deepEqual(brief(slim), brief(rows));
+  assert.ok(JSON.stringify(slim).length < JSON.stringify(rows).length / 10);
 });

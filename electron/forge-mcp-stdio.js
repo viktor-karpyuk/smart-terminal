@@ -17,10 +17,8 @@ const net = require('node:net');
 const readline = require('node:readline');
 const { BY_NAME, listing } = require('./forge-mcp-tools');
 
-const BRIDGE = process.env.SMART_TERMINAL_BRIDGE || '';
-const SESSION_ID = process.env.SMART_TERMINAL_SESSION_ID || '';
-/** What the app told this session at its start, in nobody's roster: how it proves it is itself. */
-const SECRET = process.env.SMART_TERMINAL_SESSION_SECRET || '';
+const { identity } = require('./mcp-identity');
+
 /** Opening a pull request waits for a person to answer a dialog: it gets minutes, the rest get seconds. */
 const TIMEOUT_MS = 60_000;
 const RUN_TIMEOUT_MS = 6 * 60_000;
@@ -33,12 +31,12 @@ const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26', '2025-06-18']);
 
 function ask(tool, args, timeoutMs = TIMEOUT_MS) {
   return new Promise((resolve) => {
-    if (!BRIDGE || !SESSION_ID) {
+    if (!identity().bridge || !identity().sessionId) {
       resolve({ ok: false, error: 'This Claude is not connected to Smart Terminal, so there is no forge (Bitbucket, GitHub or Forgejo) to ask.' });
       return;
     }
     let settled = false;
-    const socket = net.createConnection(BRIDGE);
+    const socket = net.createConnection(identity().bridge);
     const done = (value) => {
       if (settled) return;
       settled = true;
@@ -52,7 +50,7 @@ function ask(tool, args, timeoutMs = TIMEOUT_MS) {
     };
     const timer = setTimeout(() => done({ ok: false, error: 'Smart Terminal did not answer.' }), timeoutMs);
     timer.unref?.();
-    socket.on('connect', () => socket.write(`${JSON.stringify({ op: 'forge', tool, args, from: SESSION_ID, secret: SECRET })}\n`));
+    socket.on('connect', () => socket.write(`${JSON.stringify({ op: 'forge', tool, args, from: identity().sessionId, secret: identity().secret })}\n`));
     let buffer = '';
     socket.on('data', (chunk) => {
       buffer += chunk.toString('utf8');
