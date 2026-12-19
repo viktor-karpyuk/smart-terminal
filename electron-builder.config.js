@@ -87,7 +87,9 @@ module.exports = {
   // Electron, and it cannot read a file inside an asar.
   asarUnpack: ['**/node_modules/node-pty/**', 'electron/group-mcp.js', 'electron/review-bus-mcp.js', 'electron/jenkins-mcp-stdio.js', 'electron/jenkins-mcp-tools.js', 'electron/forge-mcp-stdio.js', 'electron/forge-mcp-tools.js', 'electron/key-mcp-stdio.js', 'electron/session-mcp.js', 'electron/session-monitor-worker.js', 'electron/transcript-retention.js', 'electron/session-analysis.js', 'electron/session-brief.js', 'electron/jsonl-tail.js', 'plugin/**',
     // The dashboard's heavy reads run in a worker thread, which Node loads itself and cannot read from inside the archive.
-    'electron/jenkins-metrics-worker.js', 'electron/disk-usage-worker.js', 'electron/db-sizes-worker.js', 'electron/db-sizes.js', 'electron/jenkins-metrics.js', 'electron/jenkins-board.js', 'electron/jenkins-insights.js', 'electron/jenkins-api.js'],
+    'electron/jenkins-metrics-worker.js', 'electron/disk-usage-worker.js', 'electron/db-sizes-worker.js', 'electron/db-sizes.js', 'electron/jenkins-metrics.js', 'electron/jenkins-board.js', 'electron/jenkins-insights.js', 'electron/jenkins-api.js',
+    // Consoles are redacted and cut for the index in a thread of their own.
+    'electron/jenkins-index-worker.js', 'electron/jenkins-extras.js', 'electron/jenkins-redact.js'],
   mac: {
     target: [
       { target: 'dmg', arch: ['arm64'] },
