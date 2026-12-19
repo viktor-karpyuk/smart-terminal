@@ -186,6 +186,10 @@ class RepoWatcher {
       if (entry.dirs !== null) {
         entry.dirs ??= new Set();
         entry.dirs.add(path.join(root, path.dirname(name)));
+        // Under load macOS can name the folder rather than the file inside it: the
+        // folder's own listing is then the one that changed. Listed, it is read
+        // again only if it is a folder somebody has open.
+        entry.dirs.add(path.join(root, name));
         if (entry.dirs.size > MAX_DIRS) entry.dirs = null;
       }
     }

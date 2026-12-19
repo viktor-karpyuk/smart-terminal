@@ -1,7 +1,7 @@
 {
   "id": "team",
   "name": "Team",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Smart Terminal",
   "summary": "Who of your company is at their computer, the sessions they show, a chat, and your agents talking to theirs.",
   "description": "Through your company's Smart Terminal server, once you are signed in from Organization. See who is active, in another app, idle, away or offline, and the sessions each computer shows (never those in folders they keep private). Chat with one person or with everybody. Your Claude sessions can send a short message to a colleague's session with the smart-terminal tools list_peers, list_peer_sessions and send_to_peer_session; a message from another agent waits here until you let it in, unless you trust its sender, and expires after 24 hours.",
