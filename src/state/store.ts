@@ -352,6 +352,9 @@ const ptyIndex = new Map<string, string>();
 /** Leading spinner and status glyphs of a terminal title (braille dots, Claude's stars, bullets). */
 const TITLE_SPINNER = /^[\u2800-\u28FF\u2722-\u273D\u00B7\u2022\u25CF\u25CB\u2219*\s]+/u;
 
+/** How long a terminal's size must hold before the program behind it is told. */
+const RESIZE_SETTLE_MS = 120;
+const resizeTimers = new Map<string, number>();
 const busyTimers = new Map<string, number>();
 /** Poll timers watching for a `claude auth login` to complete, keyed by profile id. */
 const loginPolls = new Map<string, number>();
@@ -3497,8 +3500,20 @@ export const useStore = create<State>((set, get) => ({
   },
 
   notifyResize(sessionId, cols, rows) {
-    const session = get().sessions[sessionId];
-    if (session?.ptyId) window.api.pty.resize(session.ptyId, cols, rows);
+    /*
+     * xterm has already redrawn at the new size; the program behind it is told on
+     * the trailing edge. Dragging a divider resized every terminal beside it on
+     * every pointer move, and each resize makes Claude repaint its whole screen.
+     */
+    window.clearTimeout(resizeTimers.get(sessionId));
+    resizeTimers.set(
+      sessionId,
+      window.setTimeout(() => {
+        resizeTimers.delete(sessionId);
+        const session = get().sessions[sessionId];
+        if (session?.ptyId) window.api.pty.resize(session.ptyId, cols, rows);
+      }, RESIZE_SETTLE_MS),
+    );
   },
 
   markActivity(sessionId) {
@@ -3655,7 +3670,8 @@ export const useStore = create<State>((set, get) => ({
     const session = state.sessions[sessionId];
     if (!session || session.kind !== 'claude' || session.limitHit) return;
 
-    const tail = (outputTails.get(sessionId) ?? '') + chunk;
+    // Only the end of a chunk can matter, and a hidden terminal's chunk runs to a quarter megabyte.
+    const tail = (outputTails.get(sessionId) ?? '') + (chunk.length > TAIL ? chunk.slice(-TAIL) : chunk);
     outputTails.set(sessionId, tail.slice(-TAIL));
 
     const pattern = limitRegex(state.settings.limitPattern);

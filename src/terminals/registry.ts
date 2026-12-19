@@ -669,6 +669,9 @@ export function parkTerminal(id: string) {
 export function fitTerminal(id: string) {
   const handle = handles.get(id);
   if (!handle) return;
+  // Parked, it would be fitted to the parking lot and its program resized for a
+  // box nobody sees; it is fitted to its pane when it goes back on one.
+  if (park && handle.host.parentElement === park) return;
   const rect = handle.host.getBoundingClientRect();
   if (rect.width < 8 || rect.height < 8) return;
   try {
