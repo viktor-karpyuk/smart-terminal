@@ -1698,6 +1698,12 @@ function createWindow(windowId = randomUUID(), bounds = null, kind = 'main') {
     minHeight: 520,
     show: false,
     backgroundColor: '#11131a',
+    /*
+     * The window's own icon on Linux and Windows. Linux takes it from here when
+     * nothing installed matches the window (an AppImage installs nothing);
+     * macOS ignores it and uses the bundle's.
+     */
+    ...(process.platform === 'darwin' ? {} : { icon: path.join(__dirname, 'app-icon.png') }),
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: ide ? { x: 12, y: 12 } : { x: 14, y: 16 },
     webPreferences: {
