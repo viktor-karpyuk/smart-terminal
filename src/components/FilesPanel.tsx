@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { ProjectSessionSide, RightStripe } from './ProjectSession';
 import { RepoSync } from './RepoSync';
 import { BuildMark, buildWords } from './BuildMark';
@@ -28,6 +28,7 @@ import { FILE_MIME } from '../lib/drag';
 import { isInside, nameProblem, parentOf } from '../lib/fileOps';
 import { mediaKind, mediaUrl, type MediaKind } from '../lib/media';
 import { CodeIcon } from './CodeIcon';
+import { dirtyUnder } from '../lib/dirtyIndex';
 import { MkHeading, MkItem, MkMenu, MkSep, MkSub } from './MenuKit';
 import { findUsages } from '../lib/usages';
 import { MARK_COLOR, MARK_LABEL, excludedGlobs, isBuildFile, markFolder, openAsProject, openProjectInPanel, openProjectStructure, pickAndOpenProject, useFolderMark } from '../lib/projectStructure';
@@ -1827,9 +1828,7 @@ function ViewEntryMenu({ panelId, entry, at, onClose, onProblem }: { panelId: st
   const switching = useRef(false);
   const renameEntry = useStore((s) => s.renameEntry);
   const trashEntry = useStore((s) => s.trashEntry);
-  const dirtyCount = useStore((s) =>
-    Object.entries(s.buffers).filter(([path, b]) => (path === entry.path || path.startsWith(`${entry.path}/`)) && (b as { text?: string; savedText?: string }).text !== (b as { savedText?: string }).savedText).length,
-  );
+  const dirtyCount = useStore((s) => dirtyUnder(s.buffers, entry.path));
   if (mode === 'rename') {
     return (
       <Popover anchorPoint={at} onClose={onClose}>
@@ -2770,7 +2769,12 @@ function Dir({ panelId, path, depth }: { panelId: string; path: string; depth: n
   );
 }
 
-function Row({
+/*
+ * Memoised: a folder re-renders whenever its listing or the panel's expanded
+ * list changes, and every row under it used to re-render with it, each one
+ * working out its icon, git mark and members again for the same props.
+ */
+const Row = memo(function Row({
   panelId,
   entry,
   depth,
@@ -2802,14 +2806,7 @@ function Row({
    * *saved* version, and buffers are never written to disk. The number is what
    * makes it a warning rather than a footnote.
    */
-  const dirtyCount = useStore((s) => {
-    const under = (key: string) => key === entry.path || key.startsWith(`${entry.path}/`);
-    let n = 0;
-    for (const [key, buffer] of Object.entries(s.buffers)) {
-      if (under(key) && buffer.text !== buffer.savedText) n += 1;
-    }
-    return n;
-  });
+  const dirtyCount = useStore((s) => dirtyUnder(s.buffers, entry.path));
   const dirty = dirtyCount > 0;
   const iconStyle = useStore((s) => s.settings.fileIcons);
   const folderColour = useStore((s) => s.settings.folderColour);
@@ -3026,7 +3023,7 @@ function Row({
       )}
     </>
   );
-}
+});
 
 /**
  * The name, editable where it was. The stem is selected and the extension is

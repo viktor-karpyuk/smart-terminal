@@ -11,6 +11,7 @@ import { useNameMax } from '../lib/useNameMax';
 import { dockGit, dockTool } from '../lib/toolDock';
 import { CodeIcon } from './CodeIcon';
 import { useProjectMarker } from './LanguageViews';
+import { dirtyUnder } from '../lib/dirtyIndex';
 
 /**
  * The tab a file panel wears.
@@ -45,12 +46,8 @@ export function PanelTab({
   const folder = panel?.kind === 'files' ? panel.root : '';
   // What kind of project the folder is (Angular, Maven...), as its extensions recognise it.
   const kind = useProjectMarker(folder);
-  const unsaved = useStore((s) =>
-    Object.entries(s.buffers).some(
-      ([file, buffer]) =>
-        buffer.text !== buffer.savedText && (!folder || file === folder || file.startsWith(`${folder}/`)),
-    ),
-  );
+  // Read from one index built per change to the buffers, not a walk of every buffer on every store update.
+  const unsaved = useStore((s) => (folder ? dirtyUnder(s.buffers, folder) > 0 : Object.values(s.buffers).some((buffer) => buffer.text !== buffer.savedText)));
   /*
    * And what the repository underneath it is waiting for.
    *

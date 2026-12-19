@@ -31,7 +31,15 @@ function run(root, args, { timeout = TIMEOUT, env = null } = {}) {
       // `-c color.ui=false` because a global config may force colour on, and
       // escape codes in the middle of a path make every parser here wrong.
       ['-c', 'color.ui=false', ...args],
-      { cwd: root, timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true, ...(env ? { env: { ...process.env, ...env } } : {}) },
+      /*
+       * GIT_OPTIONAL_LOCKS=0: without it `git status` quietly refreshes and
+       * rewrites `.git/index` whenever a file's stat data moved. The repository
+       * watcher sees the index change, reports it as git activity, the panel
+       * runs status again — and every save by a session became two or three
+       * rounds of git. Reads here never need the refresh; anything that does
+       * write the index takes its lock regardless.
+       */
+      { cwd: root, timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', ...(env ?? {}) } },
       (error, stdout, stderr) => {
         if (!error) return resolve({ ok: true, stdout, stderr });
         resolve({

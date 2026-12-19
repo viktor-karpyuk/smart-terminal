@@ -511,7 +511,8 @@ export function ContributedView({ panelId, viewId }: { panelId: string; viewId: 
     const stop = window.api.git.onChanged(({ root: changed, kind }) => {
       if (kind !== 'tree' || !(root.startsWith(changed) || changed.startsWith(root))) return;
       if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => setReload((n) => n + 1), 800);
+      // Claude creates files in bursts, and each read walks the whole project in the main process.
+      timer = window.setTimeout(() => setReload((n) => n + 1), 2000);
     });
     return () => {
       stop();

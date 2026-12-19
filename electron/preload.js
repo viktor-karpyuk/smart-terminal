@@ -58,6 +58,7 @@ contextBridge.exposeInMainWorld('api', {
     write: (id, data) => ipcRenderer.send('pty:write', { id, data }),
     resize: (id, cols, rows) => ipcRenderer.send('pty:resize', { id, cols, rows }),
     flow: (id, paused) => ipcRenderer.send('pty:flow', { id, paused }),
+    shown: (id, visible) => ipcRenderer.send('pty:shown', { id, visible }),
     /** A terminal's screen, kept for after a restart. */
     saveScrollback: (id, text) => ipcRenderer.send('scrollback:save', { id, text }),
     readScrollback: (id) => ipcRenderer.invoke('scrollback:read', id),

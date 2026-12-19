@@ -65,6 +65,7 @@ import {
   focusTerminal,
   getTerminal,
   readTail,
+  reportShownAgain,
   screenOf,
   writeToTerminal,
   type TerminalLook,
@@ -393,6 +394,17 @@ const followedRoots = new Map<string, string>();
  * repeated once it lands rather than the request being dropped.
  */
 const staleDirs = new Set<string>();
+/** Folders being read right now. Kept outside the store so a read does not have to redraw the tree to say so. */
+const readingDirs = new Set<string>();
+/** Structural equality for small plain data: listings, git status. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Follow a folder for this panel, letting go of whatever it followed before.
@@ -1272,6 +1284,10 @@ export const useStore = create<State>((set, get) => ({
         const ptyId = get().sessions[id]?.ptyId;
         if (ptyId) window.api.pty.flow(ptyId, paused);
       },
+      shown: (id, visible) => {
+        const ptyId = get().sessions[id]?.ptyId;
+        if (ptyId) window.api.pty.shown(ptyId, visible);
+      },
       openPath: (id, path, line, column) => {
         const cwd = get().sessions[id]?.cwd || '';
         const root = cwd && path.startsWith(`${cwd.replace(/\/+$/, '')}/`) ? cwd : path.slice(0, path.lastIndexOf('/')) || '/';
@@ -1382,8 +1398,30 @@ export const useStore = create<State>((set, get) => ({
      */
     window.api.files.onTreeChanged(({ root }) => {
       const inside = `${root.replace(/\/$/, '')}/`;
+      /*
+       * Read again only what is on screen: a panel's root and the folders
+       * expanded in it. Every folder ever opened stayed in the cache, so a long
+       * session re-read dozens of collapsed folders on each save. Those are
+       * dropped instead, and whoever wants one next reads it fresh.
+       */
+      const shown = new Set<string>();
+      for (const panel of Object.values(get().panels)) {
+        if (panel.kind !== 'files') continue;
+        if (panel.root) shown.add(panel.root);
+        for (const dir of panel.expanded) shown.add(dir);
+      }
+      const dropped: string[] = [];
       for (const dir of Object.keys(get().dirs)) {
-        if (dir === root || dir.startsWith(inside)) get().loadDir(dir);
+        if (dir !== root && !dir.startsWith(inside)) continue;
+        if (shown.has(dir) || dir === root) get().loadDir(dir);
+        else if (!readingDirs.has(dir)) dropped.push(dir);
+      }
+      if (dropped.length) {
+        set((prev) => {
+          const dirs = { ...prev.dirs };
+          for (const dir of dropped) delete dirs[dir];
+          return { dirs };
+        });
       }
     });
 
@@ -2897,7 +2935,10 @@ export const useStore = create<State>((set, get) => ({
         detached: false, files: [], merge: null, operation: null, counted: true, commits: [], graphWidth: 1, current: null,
         local: [], remote: [], tags: [], stashes: [], busy: null, notice: null,
       };
-      set((prev) => ({ repos: { ...prev.repos, [root]: { ...base, loading: true } } }));
+      // Loading is shown for a first read only. A refresh of a repository
+      // already on screen marked it and unmarked it again, redrawing every
+      // view of git twice for a flag that blinked.
+      if (!get().repos[root]) set((prev) => ({ repos: { ...prev.repos, [root]: { ...base, loading: true } } }));
 
       const wants = (kind: string) => wanted === 'all' || wanted === kind;
       const [status, graph, refs] = await Promise.all([
@@ -2909,10 +2950,7 @@ export const useStore = create<State>((set, get) => ({
       set((prev) => {
         const current = prev.repos[root] ?? base;
         const error = [status, graph, refs].find((r) => r && !r.ok)?.error ?? null;
-        return {
-          repos: {
-            ...prev.repos,
-            [root]: {
+        const next: RepoState = {
               ...current,
               loading: false,
               error,
@@ -2939,9 +2977,10 @@ export const useStore = create<State>((set, get) => ({
                     stashes: refs.stashes ?? [],
                   }
                 : {}),
-            },
-          },
         };
+        // What a refresh usually finds is what was there: a file saved twice is still the same one change.
+        if (prev.repos[root] && sameJson(current, next)) return prev;
+        return { repos: { ...prev.repos, [root]: next } };
       });
     }
   },
@@ -3016,26 +3055,33 @@ export const useStore = create<State>((set, get) => ({
    * protecting against.
    */
   async loadDir(path) {
-    if (get().dirs[path]?.loading) {
+    if (readingDirs.has(path)) {
       // Somebody wants this folder read as it is *now*, not as it was when the
       // read in flight started. Noted, and done the moment that one lands.
       staleDirs.add(path);
       return;
     }
-    set((prev) => ({
-      dirs: { ...prev.dirs, [path]: { entries: prev.dirs[path]?.entries ?? [], error: null, loading: true } },
-    }));
-    const result = await window.api.files.list(path);
-    set((prev) => ({
-      dirs: {
-        ...prev.dirs,
-        [path]: {
-          entries: (result.entries ?? []) as DirEntry[],
-          error: result.ok ? null : (result.error ?? 'Could not read that folder.'),
-          loading: false,
-        },
-      },
-    }));
+    readingDirs.add(path);
+    // Only a folder never read before shows as loading. Marking a listing that
+    // is already on screen redrew the whole tree twice per refresh, for a flag
+    // nothing showed.
+    if (!get().dirs[path]) {
+      set((prev) => ({ dirs: { ...prev.dirs, [path]: { entries: [], error: null, loading: true } } }));
+    }
+    let result: Awaited<ReturnType<typeof window.api.files.list>>;
+    try {
+      result = await window.api.files.list(path);
+    } finally {
+      readingDirs.delete(path);
+    }
+    const entries = (result.entries ?? []) as DirEntry[];
+    const error = result.ok ? null : (result.error ?? 'Could not read that folder.');
+    const before = get().dirs[path];
+    // The same listing as before is the usual answer to a refresh: a file
+    // changed inside, the folder did not. Nothing to redraw.
+    if (!(before && !before.loading && before.error === error && sameJson(before.entries, entries))) {
+      set((prev) => ({ dirs: { ...prev.dirs, [path]: { entries, error, loading: false } } }));
+    }
     if (staleDirs.delete(path)) get().loadDir(path);
   },
 
@@ -5414,6 +5460,7 @@ async function spawnInto(
       return;
     }
     ptyIndex.set(result.id, sessionId);
+    queueMicrotask(() => reportShownAgain(sessionId));
     set((state) => ({
       sessions: {
         ...state.sessions,

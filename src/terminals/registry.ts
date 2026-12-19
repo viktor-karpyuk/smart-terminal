@@ -43,6 +43,8 @@ interface TerminalHooks {
   openPath(id: string, path: string, line: number | null, column: number | null): void;
   /** Pause or resume the program writing into this terminal. */
   flow(id: string, paused: boolean): void;
+  /** Whether anybody can see this terminal, so a hidden one's output can come in longer frames. */
+  shown(id: string, visible: boolean): void;
   /**
    * Whether this terminal's screen is worth keeping across a restart. Not a
    * Claude session's: it resumes its conversation and draws it again itself,
@@ -69,8 +71,38 @@ const hooks: TerminalHooks = {
   home: null,
   openPath: () => {},
   flow: () => {},
+  shown: () => {},
   keepsScreen: () => true,
 };
+
+/** What each terminal was last reported as, so a report is only sent when it changes. */
+const reportedShown = new Map<string, boolean>();
+
+/** On screen: in a slot rather than the parking lot, in a window that is not minimized or covered. */
+export function isOnScreen(id: string): boolean {
+  const handle = handles.get(id);
+  if (!handle || !handle.host.parentElement || handle.host.parentElement === parkingLot()) return false;
+  return typeof document === 'undefined' || document.visibilityState !== 'hidden';
+}
+
+function reportShown(id: string) {
+  const visible = isOnScreen(id);
+  if (reportedShown.get(id) === visible) return;
+  reportedShown.set(id, visible);
+  hooks.shown(id, visible);
+}
+
+/** Tell it again even if nothing changed: the pty behind a session is new after a restart. */
+export function reportShownAgain(id: string) {
+  reportedShown.delete(id);
+  reportShown(id);
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    for (const id of handles.keys()) reportShown(id);
+  });
+}
 
 export function setTerminalHooks(given: Partial<TerminalHooks>) {
   Object.assign(hooks, given);
@@ -144,7 +176,10 @@ const handles = new Map<string, TerminalHandle>();
  * it is kept here, up to a ceiling, and written when the terminal is made.
  */
 const early = new Map<string, { chunks: string[]; size: number }>();
-const EARLY_MAX = 4_000_000;
+// About what a 5000-line scrollback at 200 columns can show: anything older is
+// pushed out of the terminal the moment it is written, so keeping it only cost
+// memory — up to eight megabytes for every tab nobody had opened yet.
+const EARLY_MAX = 1_000_000;
 
 function keepEarly(id: string, data: string) {
   const kept = early.get(id) ?? { chunks: [], size: 0 };
@@ -617,6 +652,7 @@ export function attachTerminal(id: string, slot: HTMLElement) {
   if (handle.host.parentElement !== slot) slot.appendChild(handle.host);
   lendWebgl(id);
   fitTerminal(id);
+  reportShown(id);
 }
 
 export function parkTerminal(id: string) {
@@ -627,6 +663,7 @@ export function parkTerminal(id: string) {
   // context somebody on screen wants.
   dropWebgl(id);
   if (handle.host.parentElement !== parkingLot()) parkingLot().appendChild(handle.host);
+  reportShown(id);
 }
 
 export function fitTerminal(id: string) {
@@ -793,6 +830,7 @@ export function setTerminalFontSize(id: string, fontSize: number) {
 }
 
 export function disposeTerminal(id: string) {
+  reportedShown.delete(id);
   // Also for a session closed without ever having been shown.
   early.delete(id);
   const handle = handles.get(id);

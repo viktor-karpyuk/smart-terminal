@@ -38,7 +38,10 @@ export function HistoryPanel() {
   const allGroups = useStore((s) => s.groups);
   const focusSession = useStore((s) => s.focusSession);
   const setHistoryOpen = useStore((s) => s.setHistoryOpen);
-  const liveSessions = useStore((s) => s.sessions);
+  // Which sessions are live, and nothing else about them: subscribing to the
+  // whole map redrew this list each time any session went busy or quiet.
+  const liveSessionsKey = useStore((s) => Object.keys(s.sessions).join('\u0000'));
+  const liveSessions = useMemo(() => Object.fromEntries((liveSessionsKey ? liveSessionsKey.split('\u0000') : []).map((id) => [id, true])) as Record<string, true>, [liveSessionsKey]);
   const close = () => useStore.getState().setHistoryOpen(false);
 
   const [query, setQuery] = useState(place.query);

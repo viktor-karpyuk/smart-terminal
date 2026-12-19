@@ -14,6 +14,7 @@
 const { parentPort } = require('node:worker_threads');
 const { analyze } = require('./session-analysis');
 const { rowsSince } = require('./jsonl-tail');
+const { slimRow, SLIM_ROW_BYTES } = require('./transcript-slim');
 const { brief } = require('./session-brief');
 
 /** sessionId -> { file, offset, rows, bytes, readAt } */
@@ -25,10 +26,13 @@ function rowsOf(sessionId, file) {
   const known = held?.file === file ? held : { file, offset: 0, rows: [], bytes: 0 };
   const found = rowsSince(file, known.offset);
   if (!found) return known.rows;
-  if (found.restarted) known.rows = found.rows;
-  else if (found.rows.length) known.rows = known.rows.concat(found.rows);
+  const fresh = found.rows.map(slimRow);
+  if (found.restarted) known.rows = fresh;
+  else if (fresh.length) {
+    for (const row of fresh) known.rows.push(row);
+  }
   known.offset = found.offset;
-  known.bytes = found.size;
+  known.bytes = known.rows.length * SLIM_ROW_BYTES;
   known.readAt = Date.now();
   parsed.set(sessionId, known);
   trim(sessionId);

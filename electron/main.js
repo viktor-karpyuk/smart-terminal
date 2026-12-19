@@ -754,6 +754,20 @@ function sampleActivity() {
   activityMeter.sample({ at: now, idleSeconds: powerMonitor.getSystemIdleTime(), focused: Boolean(BrowserWindow.getFocusedWindow()), locked: screenLocked, sessions });
 }
 
+/**
+ * Freed pages handed back to the filesystem a few megabytes at a time, once
+ * the database is in incremental mode (the first Compact puts it there).
+ * Retention deletes rows every day; without this the file never shrank.
+ */
+let pageTimer = null;
+function startFreeingPages() {
+  if (pageTimer) return;
+  pageTimer = setInterval(() => {
+    try { db?.freeSomePages(2048); } catch { /* next time */ }
+  }, 10 * 60_000);
+  pageTimer.unref?.();
+}
+
 function startActivity() {
   try {
     activityStore = new ActivityStore(path.join(app.getPath('userData'), 'activity'));
@@ -2180,6 +2194,7 @@ function registerIpc() {
     orgRelay?.resized(id, cols, rows);
   });
   ipcMain.on('pty:flow', (_e, { id, paused }) => ptys.flow(id, paused));
+  ipcMain.on('pty:shown', (_e, { id, visible }) => ptys.shown(id, visible));
 
   /*
    * What each terminal was showing, for after a restart. Only while the
@@ -2632,7 +2647,10 @@ function registerIpc() {
   ipcMain.on('git:unwatch', (_e, root) => releaseTree(windowIdOf(_e), root));
 
   /** Tidying, and only what was asked for. Never on a timer, never as a side effect. */
-  ipcMain.handle('db:maintain', (_e, options = {}) => db.maintain(options ?? {}));
+  ipcMain.handle('db:maintain', (_e, options = {}) => {
+    storageKept = null;
+    return db.maintain(options ?? {});
+  });
 
   /** Every table, with what it holds — the list a browser starts from. */
   ipcMain.handle('db:tables', () => {
@@ -2860,6 +2878,18 @@ function registerIpc() {
     if ('tellSessions' in (state.settings ?? {})) tellSessions = Boolean(state.settings.tellSessions);
     if (state.settings?.sessionHistoryReach) historyReach = state.settings.sessionHistoryReach === 'all' ? 'all' : 'project';
     // Written on every change: a crash then costs at most the last few hundred ms.
+    // In one transaction: one commit for the window, its groups and its sessions, not one each.
+    db.transaction(() => saveWorkspaceOf(windowId, state));
+  });
+
+  /**
+   * The look of each session as last written, so a save writes only the ones
+   * that changed. A save comes every few hundred milliseconds while anything
+   * moves, and rewrote every session of the window each time — and stamped
+   * each one as just used, which is what the history then sorted by.
+   */
+  const sessionLooks = new Map();
+  function saveWorkspaceOf(windowId, state) {
     db.saveWorkspace(windowId, {
       layout: state.layout,
       settings: state.settings,
@@ -2876,14 +2906,18 @@ function registerIpc() {
     db.saveGroups(windowId, state.groups ?? []);
     for (const session of state.sessions ?? []) {
       const size = Number(session.fontSize);
-      db.updateSession(session.id, {
+      const look = {
         groupId: session.groupId ?? null,
         // Its own look, so a restart brings it back as it was left.
         fontSize: Number.isFinite(size) && size >= 6 && size <= 72 ? size : null,
         color: typeof session.color === 'string' && session.color.length <= 64 ? session.color : null,
-      });
+      };
+      const key = `${look.groupId}\u0000${look.fontSize}\u0000${look.color}`;
+      if (sessionLooks.get(session.id) === key) continue;
+      db.updateSession(session.id, look, { touch: false });
+      sessionLooks.set(session.id, key);
     }
-  });
+  }
 
   // --- the file tree and the editor -----------------------------------------
   //
@@ -3924,6 +3958,7 @@ function registerIpc() {
     }
   };
   ipcMain.handle('db:delete-session', async (_e, sessionId) => {
+    storageKept = null;
     const dirs = foldersOf(sessionId);
     const removed = db.deleteSession(sessionId);
     // Its saved conversation goes with it; nothing is left pointing at nothing.
@@ -3936,6 +3971,7 @@ function registerIpc() {
     return { removed, worktrees };
   });
   ipcMain.handle('db:clear-history', async (_e, options) => {
+    storageKept = null;
     const finished = db.finishedSessionIds(options || {});
     const dirs = [...new Set(finished.flatMap(foldersOf))];
     const removed = db.clearHistory(options || {});
@@ -3949,6 +3985,7 @@ function registerIpc() {
   });
   ipcMain.handle('db:excerpts', (_e, { sessionId, query }) => db.searchInSession(sessionId, query));
   ipcMain.handle('db:store-transcript', (_e, { sessionId, enabled }) => {
+    storageKept = null;
     db.updateSession(sessionId, { storeTranscript: enabled });
     context.setRecording(sessionId, enabled);
     if (!enabled) db.forgetTranscript(sessionId);
@@ -3960,7 +3997,16 @@ function registerIpc() {
     recordByDefault = enabled;
   });
   ipcMain.on('db:retention', (_e, days) => retention?.setDays(days));
+  /*
+   * The storage card asks every fifteen seconds while it is open, and the
+   * answer is an aggregate over every stored chunk — a scan of the biggest
+   * table in the database. Kept for a little, and dropped by anything that
+   * changes what is stored through this window.
+   */
   ipcMain.handle('db:storage', () => {
+    if (storageKept && Date.now() - storageKept.at < 60_000) {
+      return { ...storageKept.stats, retention: retention?.last ?? null, retentionRunning: Boolean(retention?.running), compactOnQuit: Boolean(retention?.compactOnQuit) };
+    }
     const stats = db.storageStats();
     const file = path.join(app.getPath('userData'), 'smart-terminal.db');
     let onDisk = 0;
@@ -3971,9 +4017,12 @@ function registerIpc() {
         /* the wal and shm files only exist while the database is open */
       }
     }
-    return { ...stats, onDisk, snapshotBytes: context.diskUsage(), retention: retention?.last ?? null, retentionRunning: Boolean(retention?.running), compactOnQuit: Boolean(retention?.compactOnQuit) };
+    storageKept = { at: Date.now(), stats: { ...stats, onDisk, snapshotBytes: context.diskUsage() } };
+    return { ...storageKept.stats, retention: retention?.last ?? null, retentionRunning: Boolean(retention?.running), compactOnQuit: Boolean(retention?.compactOnQuit) };
   });
+
   ipcMain.handle('db:forget-all-transcripts', () => {
+    storageKept = null;
     const removed = db.forgetAllTranscripts();
     for (const [id] of context.tracked) context.setRecording(id, false);
     // The saved JSONL copies are the other half of "stored"; leaving any behind
@@ -4319,6 +4368,7 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   // Only once signed in: a machine that never joined a company says nothing to anybody.
   orgService?.start();
   startActivity();
+  startFreeingPages();
   if (orgService) {
     teamService = new TeamService({
       org: orgService,
@@ -4444,16 +4494,7 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   });
 
   autopilot = new Autopilot({
-    readTurn: (sessionId) => {
-      const row = db.getSession(sessionId);
-      if (!row?.claudeSessionId) return null;
-      const profile = profiles.get(row.profileId);
-      const found = locateTranscript(profile?.configDir ?? null, row.claudeSessionId, [
-        row.lastCwd,
-        row.startCwd,
-      ]);
-      return found ? readTurnState(found.file) : null;
-    },
+    readTurn: (sessionId) => turnStateOf(sessionId),
     send: (sessionId, text) => {
       for (const [ptyId, owner] of sessionByPty) {
         if (owner !== sessionId) continue;
@@ -5113,15 +5154,39 @@ function claudeIsUp(sessionId) {
   return false;
 }
 
+/**
+ * Where each session's transcript was last found. Finding it again costs a
+ * database read and a walk of Claude's project folders, and the roster, the
+ * message sweep and autopilot all ask every few seconds; it only moves when the
+ * conversation changes or the file goes.
+ */
+const transcriptBySession = new Map();
+
+/** The storage card's last answer, `{ at, stats }`; dropped by whatever changes what is stored. */
+let storageKept = null;
+
 function turnStateOf(sessionId) {
   const row = db.getSession(sessionId);
-  if (!row?.claudeSessionId) return null;
+  if (!row?.claudeSessionId) {
+    transcriptBySession.delete(sessionId);
+    return null;
+  }
+  const known = transcriptBySession.get(sessionId);
+  if (known?.conversation === row.claudeSessionId) {
+    const turn = readTurnState(known.file);
+    if (turn || fs.existsSync(known.file)) return turn;
+  }
   const profile = profiles.get(row.profileId);
   const found = locateTranscript(profile?.configDir ?? null, row.claudeSessionId, [
     row.lastCwd,
     row.startCwd,
   ]);
-  return found ? readTurnState(found.file) : null;
+  if (!found) {
+    transcriptBySession.delete(sessionId);
+    return null;
+  }
+  transcriptBySession.set(sessionId, { conversation: row.claudeSessionId, file: found.file });
+  return readTurnState(found.file);
 }
 
 /**

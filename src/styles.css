@@ -5852,6 +5852,18 @@ body.is-col-resizing { cursor: col-resize; user-select: none; }
 .push-spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.35); border-top-color: #fff; animation: batch-spin .8s linear infinite; }
 @keyframes batch-spin { to { transform: rotate(360deg); } }
 
+/* Animations pause where nobody is watching them; see followWindowState in main.tsx. */
+html.is-window-hidden *,
+html.is-window-hidden *::before,
+html.is-window-hidden *::after { animation-play-state: paused !important; }
+html.is-window-blurred .state-dot.is-busy,
+html.is-window-blurred .panel-terminal-dot.is-busy,
+html.is-window-blurred .reviewer-dot.is-run,
+html.is-window-blurred .bw-dot.is-running,
+html.is-window-blurred .tool-window-badge.is-build-running { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  .state-dot.is-busy, .panel-terminal-dot.is-busy, .bw-dot.is-running, .tool-window-badge.is-build-running { animation: none; }
+}
 /* ---------- Project Structure, IntelliJ's layout ---------- */
 .modal.ps-modal { width: min(1240px, 95vw); height: min(820px, 90vh); }
 .ps-titlebar { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 9px 14px; border-bottom: 1px solid var(--border); font-weight: 600; }
