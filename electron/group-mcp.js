@@ -158,6 +158,61 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'history_sessions',
+    description:
+      'List the sessions Smart Terminal has kept — yours and the others — most recently worked first: ' +
+      'name, id, folder, when, the account, the branch, what was last asked and the tasks done and open. ' +
+      'How far you see is the person\'s setting: the sessions of your project, or every session on this machine. ' +
+      'Use it to find what has been done before, by whom, before you redo it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Only sessions whose name, folder, account or conversation mention this.' },
+        limit: { type: 'number', description: 'How many, at most. Defaults to 30.' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'history_search',
+    description:
+      'Search what was said in every session you can see — prompts, answers, commands and their output, ' +
+      'as recorded — and get the matching passages with the session and the entry number (#) they are at. ' +
+      'Full-text: words, "a phrase", prefix*.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'What to look for.' },
+        limit: { type: 'number', description: 'How many passages, at most. Defaults to 25.' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'history_read',
+    description:
+      'Read a session\'s conversation as it was recorded: the last entries by default, or from an entry number ' +
+      '(the # history_search gives). Give the session by its id, the first characters of it, or its name.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        session: { type: 'string', description: 'The session: id, id prefix or name.' },
+        from: { type: 'number', description: 'Start at this entry number. Leave out for the last entries.' },
+        count: { type: 'number', description: 'How many entries. Defaults to 40.' },
+      },
+      required: ['session'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ide_context',
+    description:
+      'What the IDE is showing for your project right now: its folder, the file in front, the files open, ' +
+      'and how you are meant to work here (on demand, or as an agent). Ask before acting on "this file" or "the open one".',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
 ];
 
 /** One round trip to the app. A fresh connection per call: these are rare and small. */
@@ -263,6 +318,19 @@ async function callTool(name, args = {}) {
     const reply = await ask('team', { secret: SECRET, action, peer: args.peer, target: args.session, message: args.message });
     if (!reply.ok) return text(reply.error, true);
     return text(reply.detail);
+  }
+
+  if (name === 'history_sessions' || name === 'history_search' || name === 'history_read') {
+    const action = name.slice('history_'.length);
+    const reply = await ask('history', { secret: SECRET, action, query: args.query, limit: args.limit, session: args.session, from: args.from, count: args.count });
+    if (!reply.ok) return text(reply.error, true);
+    return text(reply.text);
+  }
+
+  if (name === 'ide_context') {
+    const reply = await ask('ide', { secret: SECRET });
+    if (!reply.ok) return text(reply.error, true);
+    return text(reply.text);
   }
 
   if (name === 'send_message') {

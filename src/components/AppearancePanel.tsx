@@ -190,7 +190,7 @@ const SECTION_KEYS: Record<Section, Array<keyof Settings>> = {
   files: ['fileIcons', 'folderColour', 'folderStyle', 'tree', 'previewScripts'],
   code: ['codeStyle', 'editorFontSize'],
   languages: ['languageConfig', 'languagesOff'],
-  sessions: ['askSessionName', 'nameMaxChars', 'sessionMessaging', 'sessionSuggestions', 'sessionAlerts', 'tellSessions', 'autocompact', 'advisorProfileId'],
+  sessions: ['projectSessionMode', 'sessionHistoryReach', 'askSessionName', 'nameMaxChars', 'sessionMessaging', 'sessionSuggestions', 'sessionAlerts', 'tellSessions', 'autocompact', 'advisorProfileId'],
   resources: ['limitCores', 'limitMemoryGb', 'maxRunningClaude', 'pauseOnMinimize', 'scrollback', 'hibernateMinutes'],
   conversations: ['recordConversations', 'recordCommandOutput'],
 };
@@ -796,7 +796,7 @@ function LookSection() {
             key={key}
             label={label}
             hint={what.charAt(0).toUpperCase() + what.slice(1) + '.'}
-            checked={settings.titleBar[key]}
+            checked={settings.titleBar[key] !== false}
             onChange={(on) => updateSettings({ titleBar: { ...settings.titleBar, [key]: on } })}
           />
         ))}
@@ -1410,6 +1410,13 @@ function TreeLookGroup() {
       <Toggle label="Modules in bold" hint="As IntelliJ's Project view draws them." checked={tree.moduleBold} onChange={(moduleBold) => set({ moduleBold })} />
       <Toggle label="Show details beside names" hint="Maven and its version, sources or resources, counts." checked={tree.showDetail} onChange={(showDetail) => set({ showDetail })} />
       <Toggle label="Show each module's folder" hint="~/dev/shop/agent-ms beside agent-ms, in the Project view." checked={tree.showPath} onChange={(showPath) => set({ showPath })} />
+      <Row label="Check for incoming commits" hint="A quiet fetch of every repository of the project, so the blue arrow shows new code waiting upstream. It never asks for a password.">
+        <Segmented
+          value={String(settings.gitAutoFetchMinutes ?? 5)}
+          options={[['0', 'Never'], ['5', 'Every 5 min'], ['15', '15 min'], ['30', '30 min']]}
+          onChange={(minutes) => updateSettings({ gitAutoFetchMinutes: Number(minutes) })}
+        />
+      </Row>
 
       <div className="tree-preview" aria-hidden="true">
         {[
@@ -1448,6 +1455,15 @@ function SessionsSection() {
           checked={settings.askSessionName}
           onChange={(askSessionName) => updateSettings({ askSessionName })}
         />
+      </Group>
+
+      <Group title="Project session" hint="The session at the right of a project — a normal session that knows what is open in the IDE and can read the other sessions' history.">
+        <Row label="How it works" hint={settings.projectSessionMode === 'agent' ? 'Acts on its own within the project, keeps going until done, and is told when a build fails. Pushing or publishing still asks.' : 'Does what it is asked, and asks before anything beyond it.'}>
+          <Segmented value={settings.projectSessionMode ?? 'onDemand'} options={[['onDemand', 'On demand'], ['agent', 'Agent']]} onChange={(projectSessionMode) => updateSettings({ projectSessionMode })} />
+        </Row>
+        <Row label="History it can read" hint="What every session sees with history_sessions, history_search and history_read. All of it stays on this machine.">
+          <Segmented value={settings.sessionHistoryReach ?? 'project'} options={[['project', "This project's sessions"], ['all', 'Every session']]} onChange={(sessionHistoryReach) => updateSettings({ sessionHistoryReach })} />
+        </Row>
       </Group>
 
       <Group title="Names">

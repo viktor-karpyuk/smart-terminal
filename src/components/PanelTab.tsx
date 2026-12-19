@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ProjectBranchWidget } from './ProjectBranches';
-import { useStore } from '../state/store';
+import { openInIdeWindow, useStore } from '../state/store';
 import { leafOfTab } from '../state/layout';
 import { Popover } from './Popover';
 import { PANEL_MIME } from '../lib/drag';
@@ -232,6 +232,24 @@ export function PanelTab({
           <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
             <path d="M8.5 7.5V3.5M8.5 7.5h4M8.5 7.5 13 3" />
             <path d="M11.5 9.5V12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1h2.5" />
+          </svg>
+        </button>
+      )}
+      {/* A folder, out into a window of its own that is only the IDE: the way IntelliJ opens a project. */}
+      {panel.kind === 'files' && window.api.windowKind !== 'ide' && (
+        <button
+          className="tab-min tab-ide"
+          onMouseDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            void openInIdeWindow(panelId);
+          }}
+          title="Open in IDE Window (⌥⌘E) — this folder in a window of its own, with its files, edits and terminal"
+          aria-label="Open in IDE window"
+        >
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="2" y="4.5" width="9.5" height="9" rx="1.2" />
+            <path d="M6 2.5h7.5V10M9 7l4.5-4.5" />
           </svg>
         </button>
       )}
