@@ -106,6 +106,7 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultProfileId: null,
   recordConversations: true,
   conversationRetentionDays: null,
+  gitAutoFetchMinutes: 5,
   recordCommandOutput: true,
   autocompact: '',
   limitPattern:
@@ -156,7 +157,7 @@ export const DEFAULT_SETTINGS: Settings = {
   languagesOff: [],
   folderStyle: 'open-shut',
   hibernateMinutes: 5,
-  titleBar: { week: true, sessions: true, mem: true, swap: true, disk: true, load: true, today: true, cpuGraph: true, cpu: true, ram: true },
+  titleBar: { search: true, week: true, sessions: true, mem: true, swap: true, disk: true, load: true, today: true, cpuGraph: true, cpu: true, ram: true },
   tree: { fontSize: 'default', density: 'normal', iconSize: 'default', nameColour: null, detailColour: null, moduleBold: false, showDetail: true, showPath: false },
   sidebarShowSessions: true,
   sidebarShowFolders: true,

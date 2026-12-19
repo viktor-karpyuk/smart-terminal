@@ -30,6 +30,7 @@ import { editorChrome } from '../lib/languages/editorChrome';
 import { xmlFolding } from '../lib/xmlFolding';
 import { foldMarker } from '../lib/bracketFold';
 import { settingsFor } from '../lib/languages/config';
+import { scrollPreview } from '../lib/scrollPreview';
 
 /**
  * The editing surface.
@@ -493,6 +494,8 @@ export function Editor({ path, root = null, onSave, onSelection, onRun, onFindIn
           syntaxHighlighting(tokenHighlight),
           syntaxHighlighting(previewHighlight),
           editorTheme,
+          // Hovering the scrollbar shows the code at that height, as IntelliJ does.
+          scrollPreview(),
           ...languageExtensions(path, root, onRun ? (debug) => runRef.current?.(debug) : undefined, {
             findInProject: (text, target) => hooksRef.current.onFindInProject?.(text, target),
             renameFile: async (name) => (hooksRef.current.onRenameFile ? hooksRef.current.onRenameFile(name) : 'This file cannot be renamed from here.'),

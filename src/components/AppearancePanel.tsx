@@ -796,7 +796,7 @@ function LookSection() {
             key={key}
             label={label}
             hint={what.charAt(0).toUpperCase() + what.slice(1) + '.'}
-            checked={settings.titleBar[key]}
+            checked={settings.titleBar[key] !== false}
             onChange={(on) => updateSettings({ titleBar: { ...settings.titleBar, [key]: on } })}
           />
         ))}
@@ -1410,6 +1410,13 @@ function TreeLookGroup() {
       <Toggle label="Modules in bold" hint="As IntelliJ's Project view draws them." checked={tree.moduleBold} onChange={(moduleBold) => set({ moduleBold })} />
       <Toggle label="Show details beside names" hint="Maven and its version, sources or resources, counts." checked={tree.showDetail} onChange={(showDetail) => set({ showDetail })} />
       <Toggle label="Show each module's folder" hint="~/dev/shop/agent-ms beside agent-ms, in the Project view." checked={tree.showPath} onChange={(showPath) => set({ showPath })} />
+      <Row label="Check for incoming commits" hint="A quiet fetch of every repository of the project, so the blue arrow shows new code waiting upstream. It never asks for a password.">
+        <Segmented
+          value={String(settings.gitAutoFetchMinutes ?? 5)}
+          options={[['0', 'Never'], ['5', 'Every 5 min'], ['15', '15 min'], ['30', '30 min']]}
+          onChange={(minutes) => updateSettings({ gitAutoFetchMinutes: Number(minutes) })}
+        />
+      </Row>
 
       <div className="tree-preview" aria-hidden="true">
         {[
