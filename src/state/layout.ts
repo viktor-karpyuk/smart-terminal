@@ -34,20 +34,57 @@ export function placementOf(node: LayoutNode, leafId: string): { leafId: string;
   return null;
 }
 
+// The layout tree is never mutated, only rebuilt, so what is read off one tree can be
+// kept against it. Dozens of selectors ask these on every store update.
+interface LayoutIndex {
+  leaves: LeafNode[];
+  byId: Map<string, LeafNode>;
+  byTab: Map<string, LeafNode>;
+  tabs: string[];
+}
+const indexes = new WeakMap<LayoutNode, LayoutIndex>();
+
+function collect(node: LayoutNode, into: LeafNode[]): void {
+  if (isLeaf(node)) into.push(node);
+  else for (const child of node.children) collect(child, into);
+}
+
+function indexOf(node: LayoutNode): LayoutIndex {
+  let kept = indexes.get(node);
+  if (kept) return kept;
+  const leaves: LeafNode[] = [];
+  collect(node, leaves);
+  const byId = new Map<string, LeafNode>();
+  const byTab = new Map<string, LeafNode>();
+  const tabs: string[] = [];
+  for (const leaf of leaves) {
+    byId.set(leaf.id, leaf);
+    for (const tab of leaf.tabs) {
+      if (!byTab.has(tab)) byTab.set(tab, leaf);
+      tabs.push(tab);
+    }
+  }
+  kept = { leaves, byId, byTab, tabs };
+  indexes.set(node, kept);
+  return kept;
+}
+
+/** Every leaf, in order. The array is shared: do not change it. */
 export function allLeaves(node: LayoutNode): LeafNode[] {
-  return isLeaf(node) ? [node] : node.children.flatMap(allLeaves);
+  return indexOf(node).leaves;
 }
 
 export function findLeaf(node: LayoutNode, leafId: string): LeafNode | null {
-  return allLeaves(node).find((leaf) => leaf.id === leafId) ?? null;
+  return indexOf(node).byId.get(leafId) ?? null;
 }
 
 export function leafOfTab(node: LayoutNode, tabId: string): LeafNode | null {
-  return allLeaves(node).find((leaf) => leaf.tabs.includes(tabId)) ?? null;
+  return indexOf(node).byTab.get(tabId) ?? null;
 }
 
+/** Every tab, in order. The array is shared: do not change it. */
 export function allTabs(node: LayoutNode): string[] {
-  return allLeaves(node).flatMap((leaf) => leaf.tabs);
+  return indexOf(node).tabs;
 }
 
 /** Rebuild the tree, replacing whichever node matches `id` with `replacer`'s result. */

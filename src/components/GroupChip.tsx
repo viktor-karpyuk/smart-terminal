@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, memo } from 'react';
 import { useStore } from '../state/store';
 import type { GroupArrangement } from '../state/types';
 import { Popover } from './Popover';
@@ -20,7 +20,7 @@ const SIZES = [null, 11, 12, 13, 14, 16, 18] as const;
  * group from there: rename it, recolour it, set its own text size, and lay its
  * sessions out as a unit.
  */
-export function GroupChip({ groupId, leafId }: { groupId: string; leafId: string }) {
+function GroupChipView({ groupId, leafId }: { groupId: string; leafId: string }) {
   const group = useStore((s) => s.groups.find((g) => g.id === groupId));
   const memberCount = useStore(
     (s) => Object.values(s.sessions).filter((session) => session.groupId === groupId).length,
@@ -333,3 +333,6 @@ export function GroupTheseTabs({ leafId, tabs }: { leafId: string; tabs: string[
     </>
   );
 }
+
+/** Memoized: a parent re-rendering with the same props leaves it alone. */
+export const GroupChip = memo(GroupChipView);

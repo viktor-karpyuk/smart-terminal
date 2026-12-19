@@ -154,7 +154,26 @@ export function Pane({ leaf }: { leaf: LeafNode }) {
   }, [leaf.active, tight]);
 
   const isActive = activeLeafId === leaf.id;
-  const activeSession = useStore((s) => (leaf.active ? (s.sessions[leaf.active] ?? null) : null));
+  // Only what the pane shows: the session object itself is replaced on every busy
+  // flip and would re-render the whole tab strip with it.
+  const activeSession = useStore(
+    useShallow((s) => {
+      const one = leaf.active ? s.sessions[leaf.active] : undefined;
+      return one
+        ? {
+            profileId: one.profileId,
+            kind: one.kind,
+            cwd: one.cwd,
+            offerCommand: Boolean(one.offerCommand),
+            limitHit: one.limitHit,
+            pid: one.pid,
+            status: one.status,
+            exitCode: one.exitCode,
+            title: one.title,
+          }
+        : null;
+    }),
+  );
   const activeProfile = profiles.find((p) => p.id === activeSession?.profileId);
 
   /** The plain `+`: another tab here, same account and folder as the one in front. */

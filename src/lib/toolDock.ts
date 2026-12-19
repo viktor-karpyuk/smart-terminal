@@ -193,8 +193,21 @@ export function dockTerminal(filesId: string, sessionId: string) {
 
 /** The folder whose terminal this session was, if it was moved out of one. */
 export function terminalHome(sessionId: string, state: State = useStore.getState()): string | null {
-  for (const [id, panel] of Object.entries(state.panels)) if (asFilePanel(panel)?.terminalOut === sessionId) return id;
-  return null;
+  return homesOf(state.panels).get(sessionId) ?? null;
+}
+
+// Every tab asks this on every store update; the answer only changes with the panels.
+let homesFor: State['panels'] | null = null;
+let homes = new Map<string, string>();
+function homesOf(panels: State['panels']): Map<string, string> {
+  if (panels === homesFor) return homes;
+  homes = new Map();
+  for (const [id, panel] of Object.entries(panels)) {
+    const out = asFilePanel(panel)?.terminalOut;
+    if (out && !homes.has(out)) homes.set(out, id);
+  }
+  homesFor = panels;
+  return homes;
 }
 
 /** A folder's Git out in the workbench, if it is. */

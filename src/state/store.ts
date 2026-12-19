@@ -349,6 +349,9 @@ function limitRegex(source: string): RegExp | null {
 
 /** ptyId -> sessionId. A session keeps its identity across restarts; the pty does not. */
 const ptyIndex = new Map<string, string>();
+/** Leading spinner and status glyphs of a terminal title (braille dots, Claude's stars, bullets). */
+const TITLE_SPINNER = /^[\u2800-\u28FF\u2722-\u273D\u00B7\u2022\u25CF\u25CB\u2219*\s]+/u;
+
 const busyTimers = new Map<string, number>();
 /** Poll timers watching for a `claude auth login` to complete, keyed by profile id. */
 const loginPolls = new Map<string, number>();
@@ -1702,7 +1705,13 @@ export const useStore = create<State>((set, get) => ({
      * asks first.
      */
     let saidUnsaved = '';
+    let countedBuffers: State['buffers'] | null = null;
+    let countedStyle: unknown = null;
     useStore.subscribe((state) => {
+      // Every store update lands here; the count only moves with the buffers or the style.
+      if (state.buffers === countedBuffers && state.settings.codeStyle === countedStyle) return;
+      countedBuffers = state.buffers;
+      countedStyle = state.settings.codeStyle;
       let count = 0;
       for (const buffer of Object.values(state.buffers)) if (buffer.text !== buffer.savedText) count += 1;
       // With Auto save on, a quit saves them without asking.
@@ -1770,7 +1779,11 @@ export const useStore = create<State>((set, get) => ({
      * for every keystroke that moves anything else in the store.
      */
     let saidGroups = '';
+    let toldFrom: unknown[] = [];
     const sayGroups = (state: State) => {
+      const from = [state.groups, state.sessions, state.activeSessionId, state.homedir];
+      if (from.every((one, i) => one === toldFrom[i])) return;
+      toldFrom = from;
       const list = state.groups.map((group) => ({
         id: group.id,
         name: group.name,
@@ -3528,7 +3541,9 @@ export const useStore = create<State>((set, get) => ({
   },
 
   setTitle(sessionId, title) {
-    const clean = title.trim();
+    // Claude animates a spinner at the front of its title while it works: kept, every
+    // frame would replace the sessions map and re-render every tab, ten times a second.
+    const clean = title.replace(TITLE_SPINNER, '').trim();
     if (!clean) return;
     set((state) =>
       state.sessions[sessionId] && state.sessions[sessionId].title !== clean
