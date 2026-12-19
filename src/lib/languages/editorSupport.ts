@@ -165,7 +165,8 @@ const setFolds = StateEffect.define<Array<{ from: number; to: number }>>();
 const foldField = StateField.define<Array<{ from: number; to: number }>>({
   create: () => [],
   update(value, tr) {
-    for (const effect of tr.effects) if (effect.is(setFolds)) return effect.value;
+    // Kept in order of where they start, so a line finds its own by bisection (mapping keeps the order).
+    for (const effect of tr.effects) if (effect.is(setFolds)) return [...effect.value].sort((x, y) => x.from - y.from);
     if (!tr.docChanged) return value;
     return value
       .map((range) => ({ from: tr.changes.mapPos(range.from, 1), to: tr.changes.mapPos(range.to, -1) }))
@@ -181,9 +182,22 @@ const bracketClosers = new WeakMap<object, Map<number, number>>();
 const providerFolds = foldService.of((state, lineStart, lineEnd) => {
   const ranges = state.field(foldField, false) ?? [];
   let best: { from: number; to: number } | null = null;
-  for (const range of ranges) {
-    if (range.from < lineStart || range.from > lineEnd) continue;
-    if (state.doc.lineAt(range.to).number === state.doc.lineAt(range.from).number) continue;
+  /*
+   * The first range starting on this line, by bisection: the gutter asks for
+   * every visible line on every keystroke, and a large file has a fold for
+   * each of its thousands of members.
+   */
+  let low = 0;
+  let high = ranges.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (ranges[mid].from < lineStart) low = mid + 1;
+    else high = mid;
+  }
+  for (let index = low; index < ranges.length && ranges[index].from <= lineEnd; index += 1) {
+    const range = ranges[index];
+    // On this line, so it spans lines when it ends past it.
+    if (range.to <= lineEnd) continue;
     if (!best || range.to > best.to) best = range;
   }
   if (best) return best;
