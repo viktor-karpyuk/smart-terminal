@@ -59,6 +59,8 @@ const {
 } = require('./extensions');
 const { withCatalog } = require('./extensions');
 const { ScrollbackStore } = require('./scrollback-store');
+const { McpHttp } = require('./mcp-http');
+const sessionHistory = require('./session-history');
 const { RemoteServer, RecentOutput } = require('./remote-server');
 const { Tailscale } = require('./tailscale');
 const { registry: makeRegistry } = require('./extension-registry');
@@ -323,6 +325,12 @@ const told = new Map();
 const TELL_COOLDOWN_MS = 30 * 60 * 1000;
 let fileWatcher = null;
 let mcpConfigPath = null;
+/** The sessions' MCP server inside the app, over HTTP; null until it is listening, and then sessions use it instead of a process each. */
+let mcpHttp = null;
+/** A session's own MCP config: where the app's server is, and its secret to prove who it is. */
+function sessionMcpConfig(sessionId) {
+  return path.join(app.getPath('userData'), 'mcp', `${String(sessionId).replace(/[^\w-]/g, '')}.json`);
+}
 /** The app's own plugin, handed to each session with `--plugin-dir`. */
 let pluginPath = null;
 
@@ -340,6 +348,27 @@ const sessionByPty = new Map();
  * the windows it did not concern paid as much as the one it did.
  */
 const windowByPty = new Map();
+/*
+ * Taking a project out into an IDE window of its own, and back.
+ *
+ * `windowKinds` says what each open window is. A hand-over is what one window
+ * gives the next — the project's panels, its unsaved edits, the terminals it was
+ * running — kept here until the window taking it asks. A terminal being handed
+ * over keeps running; what it prints in between waits in `heldPtyOutput`, so
+ * nothing it said is lost on the way.
+ */
+const windowKinds = new Map();
+/*
+ * A project's session: a normal Claude session, opened from a folder's side
+ * stripe, told about its project when it starts and able to ask the IDE what is
+ * open. By session id: { root, mode }. And what the IDE last said it shows.
+ */
+const projectSessions = new Map();
+const ideShowing = new Map();
+/** How far a session sees into the others' history: 'project' or 'all'. */
+let historyReach = 'project';
+const handoffs = new Map();
+const heldPtyOutput = new Map();
 /** Mirrors the renderer's preference, so an adopted session starts recording too. */
 let recordByDefault = true;
 let context = null;
@@ -1502,7 +1531,16 @@ function forgetPty(ptyId) {
    * after the new one was given its secret. Forgetting it then left the
    * session unable to prove who it is to any of the app's own tools.
    */
-  if (owner && ![...sessionByPty.values()].includes(owner)) sessionSecrets.forget(owner);
+  if (owner && ![...sessionByPty.values()].includes(owner)) {
+    sessionSecrets.forget(owner);
+    // Its tools' server and the config that pointed at it go with it.
+    mcpHttp?.forget(owner);
+    try {
+      fs.rmSync(sessionMcpConfig(owner), { force: true });
+    } catch {
+      /* already gone */
+    }
+  }
   windowByPty.delete(ptyId);
   foregroundByPty.delete(ptyId);
 }
@@ -1515,6 +1553,12 @@ function forgetPty(ptyId) {
  * everyone, which is what always happened and loses nothing but time.
  */
 function sendToPtyOwner(channel, payload) {
+  // A terminal on its way to another window: what it prints meanwhile waits for the window taking it.
+  const held = heldPtyOutput.get(payload.id);
+  if (held) {
+    held.push({ channel, payload });
+    return;
+  }
   const win = windows.get(windowByPty.get(payload.id));
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
   else send(channel, payload);
@@ -1597,13 +1641,41 @@ function sendToFocused(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
 }
 
+/** Keep a hand-over for a window, and start holding what its terminals print until it is taken. */
+function holdHandoff(windowId, handoff) {
+  for (const session of handoff.sessions ?? []) if (session?.ptyId && !heldPtyOutput.has(session.ptyId)) heldPtyOutput.set(session.ptyId, []);
+  handoffs.set(windowId, handoff);
+  // A window that never comes up to take it must not hold the terminals for ever.
+  setTimeout(() => {
+    if (handoffs.get(windowId) !== handoff) return;
+    handoffs.delete(windowId);
+    for (const session of handoff.sessions ?? []) {
+      if (!session?.ptyId) continue;
+      const held = heldPtyOutput.get(session.ptyId) ?? [];
+      heldPtyOutput.delete(session.ptyId);
+      for (const one of held) sendToPtyOwner(one.channel, one.payload);
+    }
+  }, 60_000).unref?.();
+}
+
+/** The workbench window last in front: where a project moved back from an IDE window goes. */
+let lastWorkbenchId = null;
+function lastWorkbenchWindow() {
+  const alive = (id) => id && windows.has(id) && !windows.get(id).isDestroyed() && windowKinds.get(id) !== 'ide';
+  if (alive(lastWorkbenchId)) return lastWorkbenchId;
+  return [...windows.keys()].find(alive) ?? null;
+}
+/** IDE windows whose project went back: their record is deleted, and closing must not write it again. */
+const forgottenWindows = new Set();
+
 function windowIdOf(event) {
   const win = BrowserWindow.fromWebContents(event.sender);
   for (const [id, candidate] of windows) if (candidate === win) return id;
   return null;
 }
 
-function createWindow(windowId = randomUUID(), bounds = null) {
+function createWindow(windowId = randomUUID(), bounds = null, kind = 'main') {
+  const ide = kind === 'ide';
   const win = new BrowserWindow({
     ...(bounds ?? {}),
     width: bounds?.width ?? 1500,
@@ -1613,11 +1685,11 @@ function createWindow(windowId = randomUUID(), bounds = null) {
     show: false,
     backgroundColor: '#11131a',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
-    trafficLightPosition: { x: 14, y: 16 },
+    trafficLightPosition: ide ? { x: 12, y: 12 } : { x: 14, y: 16 },
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       // The renderer needs to know which workspace it is showing.
-      additionalArguments: [`--smart-terminal-window=${windowId}`],
+      additionalArguments: [`--smart-terminal-window=${windowId}`, `--smart-terminal-window-kind=${ide ? 'ide' : 'main'}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -1629,6 +1701,7 @@ function createWindow(windowId = randomUUID(), bounds = null) {
   });
 
   windows.set(windowId, win);
+  windowKinds.set(windowId, ide ? 'ide' : 'main');
 
   /*
    * Put the window back where it was, and mean it.
@@ -1738,6 +1811,7 @@ function createWindow(windowId = randomUUID(), bounds = null) {
 
   win.on('closed', () => {
     windows.delete(windowId);
+    windowKinds.delete(windowId);
     groupsByWindow.delete(windowId);
     resourceGovernor?.forgetWindow(windowId);
     /*
@@ -1784,7 +1858,7 @@ function createWindow(windowId = randomUUID(), bounds = null) {
       db?.endSession(sessionId, null);
     }
     releaseTreesOf(windowId);
-    db?.closeWindow(windowId);
+    if (!forgottenWindows.has(windowId)) db?.closeWindow(windowId);
   });
 
   // Keep navigation inside the app; anything else opens in the real browser.
@@ -1985,7 +2059,28 @@ function registerIpc() {
     // only to grouped ones: a session can be put in a group at any time, and
     // adding its tools would otherwise mean restarting it. What it may reach is
     // decided when it asks, never here.
-    if (kind === 'claude' && mcpConfigPath && options.sessionId) {
+    // One secret per start: the same one goes into the environment below and, when the app's own server is up, into the config.
+    const sessionSecret = options.sessionId ? sessionSecrets.issue(options.sessionId) : '';
+    if (kind === 'claude' && options.sessionId && mcpHttp?.url()) {
+      /*
+       * The app's own server, over HTTP: no process per session. The config is
+       * this session's alone — its secret is in it — readable by this user only,
+       * and removed when the session ends.
+       */
+      const file = sessionMcpConfig(options.sessionId);
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(
+          file,
+          `${JSON.stringify({ mcpServers: { 'smart-terminal': { type: 'http', url: mcpHttp.url(), headers: { Authorization: `Bearer ${options.sessionId}:${sessionSecret}` } } } }, null, 2)}\n`,
+          { mode: 0o600 },
+        );
+        extraArgs.push('--mcp-config', file);
+      } catch (error) {
+        console.log(`[mcp] could not write ${file}: ${error.message}; using a process for this session`);
+        if (mcpConfigPath) extraArgs.push('--mcp-config', mcpConfigPath);
+      }
+    } else if (kind === 'claude' && mcpConfigPath && options.sessionId) {
       extraArgs.push('--mcp-config', mcpConfigPath);
     }
 
@@ -2014,6 +2109,24 @@ function registerIpc() {
       const wanted = String(options.autocompact).trim().toLowerCase();
       if (wanted === 'auto' || /^\d+k?$/.test(wanted)) extraArgs.push('--autocompact', wanted);
     }
+    // A project's session is told what it is for, once, at the end of its system prompt.
+    if (kind === 'claude' && options.project && typeof options.project.root === 'string') {
+      const mode = options.project.mode === 'agent' ? 'agent' : 'onDemand';
+      if (options.sessionId) projectSessions.set(options.sessionId, { root: options.project.root, mode });
+      // Through a file: the launch line is typed into a shell, and a prompt with new lines and apostrophes in it
+      // does not survive being quoted for one.
+      if (typeof options.project.prompt === 'string' && options.project.prompt.trim()) {
+        try {
+          const dir = path.join(app.getPath('userData'), 'project-prompts');
+          fs.mkdirSync(dir, { recursive: true });
+          const file = path.join(dir, `${String(options.sessionId || randomUUID()).replace(/[^\w-]/g, '')}.txt`);
+          fs.writeFileSync(file, options.project.prompt.slice(0, 8000));
+          extraArgs.push('--append-system-prompt-file', file);
+        } catch (error) {
+          console.log(`[project-session] could not write its prompt: ${error.message}`);
+        }
+      }
+    }
 
     const result = ptys.create({
       profile,
@@ -2026,7 +2139,7 @@ function registerIpc() {
       env: {
         SMART_TERMINAL_SESSION_ID: options.sessionId || '',
         // Known to this session and to the app, and in no roster: how a session proves it is the one it says it is.
-        SMART_TERMINAL_SESSION_SECRET: options.sessionId ? sessionSecrets.issue(options.sessionId) : '',
+        SMART_TERMINAL_SESSION_SECRET: sessionSecret,
         // How a hook finds its way home. The MCP server is told the same path
         // through its own config; a hook is a plain child of Claude, so the
         // only way it can be told is the environment the shell was given.
@@ -2756,13 +2869,14 @@ function registerIpc() {
 
   ipcMain.on('workspace:save', (event, state) => {
     const windowId = windowIdOf(event);
-    if (!windowId) return;
+    if (!windowId || forgottenWindows.has(windowId)) return;
     // Reach is read at the moment a session asks, not when it started, so changing
     // it takes effect on every running session without restarting any of them.
     if (state.settings?.sessionMessaging) messagingReach = state.settings.sessionMessaging;
     // Same reason: the account the advisor spends on is read when it is asked.
     if ('advisorProfileId' in (state.settings ?? {})) advisorProfileId = state.settings.advisorProfileId;
     if ('tellSessions' in (state.settings ?? {})) tellSessions = Boolean(state.settings.tellSessions);
+    if (state.settings?.sessionHistoryReach) historyReach = state.settings.sessionHistoryReach === 'all' ? 'all' : 'project';
     // Written on every change: a crash then costs at most the last few hundred ms.
     // In one transaction: one commit for the window, its groups and its sessions, not one each.
     db.transaction(() => saveWorkspaceOf(windowId, state));
@@ -2885,7 +2999,8 @@ function registerIpc() {
   ipcMain.handle('project:set', (_e, { root, patch } = {}) => ({ ok: true, config: projectStructure.set(String(root ?? ''), patch ?? {}) }));
   ipcMain.handle('project:modules', (_e, { root } = {}) => {
     try {
-      return { ok: true, modules: projectStructure.modules(String(root ?? '')) };
+      const found = projectStructure.project(String(root ?? ''));
+      return { ok: true, ...found };
     } catch (error) {
       return { ok: false, error: String(error?.message ?? error), modules: [] };
     }
@@ -3141,6 +3256,7 @@ function registerIpc() {
     commitFiles: (root, { sha }) => git.commitFiles(root, sha),
     // What Push would send, for the confirmation before it.
     outgoing: (root, options) => git.outgoing(root, options ?? {}),
+    fetchQuietly: (root) => git.fetchQuietly(root),
     blame: (root, { file }) => git.blame(root, file),
     head: (root) => git.head(root),
     diff: (root, options) => git.diff(root, options ?? {}),
@@ -3964,7 +4080,114 @@ function registerIpc() {
   ipcMain.on('window:reopen', () => {
     const found = db.lastClosedWindow([...windows.keys()]);
     if (!found) return;
-    createWindow(found.id, found.bounds);
+    createWindow(found.id, found.bounds, found.kind);
+  });
+
+  /*
+   * A project taken out into an IDE window of its own.
+   *
+   * The new window's workspace is written before the window exists, so it
+   * boots straight into the project the way any window boots into what it had
+   * — there is no "tell it what to open once it is up". What cannot be written
+   * there — the unsaved edits, the running terminals — waits as a hand-over the
+   * window takes once it has started. A project already in an IDE window is
+   * not opened twice: that window comes to the front instead.
+   */
+  // What a folder is showing, for its project's session: the file in front and the ones open.
+  ipcMain.on('ide:showing', (_e, { sessionId, active, open } = {}) => {
+    if (typeof sessionId !== 'string' || !sessionId) return;
+    ideShowing.set(sessionId, {
+      active: typeof active === 'string' ? active : null,
+      open: Array.isArray(open) ? open.filter((one) => typeof one === 'string').slice(0, 50) : [],
+    });
+  });
+
+  ipcMain.handle('window:open-ide', (event, payload = {}) => {
+    const from = windowIdOf(event);
+    if (!from || !payload.root || !Array.isArray(payload.panels) || !payload.panels.length) return { ok: false, error: 'Nothing to take out.' };
+    for (const [id, kind] of windowKinds) {
+      if (kind !== 'ide' || id === from) continue;
+      const stored = db.loadWorkspace(id);
+      if ((stored?.panels ?? []).some((panel) => panel?.kind === 'files' && panel.root === payload.root)) {
+        const win = windows.get(id);
+        if (win && !win.isDestroyed()) {
+          if (win.isMinimized()) win.restore();
+          win.focus();
+        }
+        return { ok: true, focused: true, windowId: id };
+      }
+    }
+    const id = randomUUID();
+    db.saveWorkspace(id, {
+      layout: payload.layout,
+      settings: payload.settings ?? {},
+      activeLeaf: payload.activeLeaf ?? null,
+      bounds: payload.bounds ?? null,
+      groups: [],
+      minimized: [],
+      panels: payload.panels,
+      sections: [],
+    });
+    db.setWindowKind(id, 'ide');
+    holdHandoff(id, { from, buffers: payload.buffers ?? [], sessions: payload.sessions ?? [] });
+    createWindow(id, payload.bounds ?? null, 'ide');
+    return { ok: true, windowId: id };
+  });
+
+  /*
+   * And back: the IDE window's project goes into the workbench window last in
+   * front — or a new one when there is none — and the IDE window closes once
+   * the workbench has taken it, not before, so its terminals are never left
+   * with nobody to belong to.
+   */
+  ipcMain.handle('window:return-ide', (event, payload = {}) => {
+    const from = windowIdOf(event);
+    if (!from || !Array.isArray(payload.panels) || !payload.panels.length) return { ok: false, error: 'Nothing to move back.' };
+    const target = lastWorkbenchWindow();
+    const deliver = (to) => holdHandoff(to, { from, closeFrom: true, panels: payload.panels, buffers: payload.buffers ?? [], sessions: payload.sessions ?? [] });
+    if (target) {
+      deliver(target);
+      const win = windows.get(target);
+      if (win.isMinimized()) win.restore();
+      win.focus();
+      win.webContents.send('window:handoff');
+    } else {
+      const id = randomUUID();
+      deliver(id);
+      createWindow(id, null, 'main');
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('window:take-handoff', (event) => {
+    const to = windowIdOf(event);
+    const handoff = to ? handoffs.get(to) : null;
+    if (!handoff) return null;
+    handoffs.delete(to);
+    // The terminals are this window's now: on record, in the routing, and what they printed on the way.
+    const output = {};
+    for (const session of handoff.sessions) {
+      if (!session?.id) continue;
+      db.updateSession(session.id, { windowId: to });
+      if (!session.ptyId) continue;
+      windowByPty.set(session.ptyId, to);
+      const held = heldPtyOutput.get(session.ptyId) ?? [];
+      heldPtyOutput.delete(session.ptyId);
+      output[session.ptyId] = held.filter((one) => one.channel === 'pty:data').map((one) => one.payload.data).join('');
+      // An exit that happened on the way still has to reach somebody.
+      for (const one of held) if (one.channel !== 'pty:data') sendToPtyOwner(one.channel, one.payload);
+    }
+    if (handoff.closeFrom) {
+      const win = windows.get(handoff.from);
+      if (win && !win.isDestroyed()) {
+        // Nothing of its own is left in it to ask about, and it is not coming back.
+        closingWindows.add(handoff.from);
+        db.forgetWindow(handoff.from);
+        forgottenWindows.add(handoff.from);
+        win.close();
+      }
+    }
+    return { ...handoff, output };
   });
   ipcMain.handle('app:version', () => buildInfo);
 
@@ -4435,11 +4658,14 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   registerIpc();
   drawMenu();
   // The Groups menu is the window in front's.
-  app.on('browser-window-focus', () => drawMenuSoon());
+  app.on('browser-window-focus', (_event, win) => {
+    for (const [id, candidate] of windows) if (candidate === win && windowKinds.get(id) !== 'ide') lastWorkbenchId = id;
+    drawMenuSoon();
+  });
 
   // Bring back every window that was open, the way an editor does.
   const previous = db.openWindows();
-  if (previous.length) previous.forEach(({ id, bounds }) => createWindow(id, bounds));
+  if (previous.length) previous.forEach(({ id, bounds, kind }) => createWindow(id, bounds, kind));
   else createWindow();
   // After the windows: a review resumed from a previous launch must have somewhere to be seen.
   reviewService?.start();
@@ -4528,6 +4754,23 @@ function startMessaging() {
     mcpConfigPath = null;
   }
 
+  // And the same server inside the app, over HTTP, so a session needs no process of its own for its tools.
+  // Until it is listening — or if it cannot listen — sessions start with the process above, as they always have.
+  try {
+    fs.rmSync(path.join(dir, 'mcp'), { recursive: true, force: true }); // configs of sessions that are not running any more
+  } catch {
+    /* nothing to tidy */
+  }
+  if (process.env.SMART_TERMINAL_MCP_PROCESS !== '1') {
+    const server = new McpHttp({ bridge: socketPath, verify: (id, secret) => sessionSecrets.verify(id, secret) });
+    server
+      .start()
+      .then(() => {
+        mcpHttp = server;
+      })
+      .catch((error) => console.log(`[mcp] the in-app server could not listen (${error.message}); sessions use a process each`));
+  }
+
   /*
    * What a session may ask of Jenkins. It can ask to run a job; a native
    * dialog — not something a terminal or a model can answer — is where a
@@ -4606,6 +4849,26 @@ function startMessaging() {
     onTimelogbook: (request) => (timelogbookService ? timelogbookService.handleSession(request) : { ok: false, error: 'Timelogbook is not running.' }),
     onKubrik: (request) => (kubrikService ? kubrikService.handleSession(request) : { ok: false, error: 'Kubrik OS is not running.' }),
     onTeam: (request) => (teamService ? teamService.handleSession(request) : { ok: false, error: 'This app is not signed in to a company\'s team server.' }),
+    onHistory: (request) => {
+      const id = request.session?.id;
+      const root = projectSessions.get(id)?.root ?? db.getSession(id)?.startCwd ?? null;
+      if (!root && historyReach !== 'all') return { ok: false, error: 'Smart Terminal does not know which project this session is for.' };
+      return sessionHistory.answer(db, { id, root }, historyReach, request);
+    },
+    onIde: (request) => {
+      const id = request.session?.id;
+      const project = projectSessions.get(id);
+      const showing = ideShowing.get(id);
+      const root = project?.root ?? db.getSession(id)?.startCwd ?? null;
+      const lines = [
+        `Project: ${root ?? 'unknown'}`,
+        `How to work: ${project?.mode === 'agent' ? 'as an agent — act on your own within the project, and say what you did' : 'on demand — do what you are asked, and ask before anything beyond it'}`,
+        `History you can read: ${historyReach === 'all' ? 'every session on this machine' : 'the sessions of this project'} (history_sessions, history_search, history_read)`,
+        showing?.active ? `In front: ${showing.active}` : 'In front: no file',
+        showing?.open?.length ? `Open: ${showing.open.join(', ')}` : null,
+      ].filter(Boolean);
+      return { ok: true, text: lines.join('\n') };
+    },
     verifySession: (id, secret) => sessionSecrets.verify(id, secret),
     // Sessions the app knows but is not running. Without this, a message to a
     // session that has ended comes back as "no such session", which is false and

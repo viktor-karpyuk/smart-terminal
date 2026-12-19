@@ -17,9 +17,7 @@
 const net = require('node:net');
 const readline = require('node:readline');
 
-const BRIDGE = process.env.SMART_TERMINAL_BRIDGE || '';
-const TOKEN = process.env.SMART_TERMINAL_BUS_TOKEN || '';
-const SESSION_ID = process.env.SMART_TERMINAL_SESSION_ID || '';
+const { identity } = require('./mcp-identity');
 /** Some answers read other PRs' branches with git; give them room, but not forever. */
 const TIMEOUT_MS = 60000;
 
@@ -104,12 +102,12 @@ const TOOLS = [
 
 function ask(tool, args) {
   return new Promise((resolve) => {
-    if (!BRIDGE || (!TOKEN && !SESSION_ID)) {
+    if (!identity().bridge || (!identity().busToken && !identity().sessionId)) {
       resolve({ ok: false, error: 'This Claude is not connected to Smart Terminal, so there is no bus to talk to.' });
       return;
     }
     let settled = false;
-    const socket = net.createConnection(BRIDGE);
+    const socket = net.createConnection(identity().bridge);
     const done = (value) => {
       if (settled) return;
       settled = true;
@@ -124,8 +122,8 @@ function ask(tool, args) {
     const timer = setTimeout(() => done({ ok: false, error: 'Smart Terminal did not answer.' }), TIMEOUT_MS);
     timer.unref?.();
     socket.on('connect', () => {
-      const identity = TOKEN ? { token: TOKEN } : { from: SESSION_ID };
-      socket.write(`${JSON.stringify({ op: 'bus', tool, args, ...identity })}\n`);
+      const who = identity().busToken ? { token: identity().busToken } : { from: identity().sessionId };
+      socket.write(`${JSON.stringify({ op: 'bus', tool, args, ...who })}\n`);
     });
     let buffer = '';
     socket.on('data', (chunk) => {

@@ -574,6 +574,17 @@ function restoreScreen(handle: TerminalHandle) {
     .catch(() => release(null));
 }
 
+/** What a terminal shows, scrollback and all, as text that redraws it: for a terminal moving to another window. */
+export function screenOf(id: string): string {
+  const handle = handles.get(id);
+  if (!handle) return '';
+  try {
+    return handle.serialize.serialize({ scrollback: KEPT_ROWS, excludeModes: true, excludeAltBuffer: true });
+  } catch {
+    return '';
+  }
+}
+
 /** Keep the screens that changed. On a timer, and once more as the window goes. */
 function keepScreens() {
   if (!featureOn('keep-scrollback')) return;

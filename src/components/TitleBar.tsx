@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { openQuickOpen } from './QuickOpen';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
 import { allTabs } from '../state/layout';
@@ -95,6 +96,16 @@ export function TitleBar() {
       </div>
 
       <div className="titlebar-actions">
+        {shown.search !== false && (
+          <button className="titlebar-search" onClick={() => openQuickOpen()} title="Files, commands (>), lines (:), symbols (@) and text (%)">
+            <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+              <circle cx="6.2" cy="6.2" r="3.9" />
+              <path d="M9.2 9.2L12 12" />
+            </svg>
+            <span>Search</span>
+            <kbd>⌘P</kbd>
+          </button>
+        )}
         <UpdateNotice />
         <HousekeepingButton />
         <CiBell />
@@ -453,8 +464,8 @@ function TitleBarItemsMenu({ at, onClose }: { at: { x: number; y: number }; onCl
     <Popover anchorPoint={at} menu onClose={onClose}>
       <div className="popover-header"><span>Show in the title bar</span></div>
       {TITLE_BAR_ITEMS.map(([key, label, what]) => (
-        <button key={key} className={`menu-item menu-check${shown[key] ? ' is-on' : ''}`} title={what} onClick={() => updateSettings({ titleBar: { ...shown, [key]: !shown[key] } })}>
-          <span>{shown[key] ? <i className="check">✓</i> : <i className="check" style={{ visibility: 'hidden' }}>✓</i>} {label}</span>
+        <button key={key} className={`menu-item menu-check${shown[key] !== false ? ' is-on' : ''}`} title={what} onClick={() => updateSettings({ titleBar: { ...shown, [key]: shown[key] === false } })}>
+          <span>{shown[key] !== false ? <i className="check">✓</i> : <i className="check" style={{ visibility: 'hidden' }}>✓</i>} {label}</span>
           <kbd>{what}</kbd>
         </button>
       ))}

@@ -24,7 +24,7 @@ const TIMEOUT = 120000;
 const FS = '\x1f';
 const RS = '\x1e';
 
-function run(root, args, { timeout = TIMEOUT } = {}) {
+function run(root, args, { timeout = TIMEOUT, env = null } = {}) {
   return new Promise((resolve) => {
     execFile(
       'git',
@@ -39,7 +39,7 @@ function run(root, args, { timeout = TIMEOUT } = {}) {
        * rounds of git. Reads here never need the refresh; anything that does
        * write the index takes its lock regardless.
        */
-      { cwd: root, timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } },
+      { cwd: root, timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', ...(env ?? {}) } },
       (error, stdout, stderr) => {
         if (!error) return resolve({ ok: true, stdout, stderr });
         resolve({
@@ -889,6 +889,23 @@ async function pull(root, { rebase = false } = {}) {
   return { ...result, changed: summarizePull(names.stdout, commits.stdout) };
 }
 const fetch = (root) => run(root, ['fetch', '--prune']);
+/**
+ * The fetch nobody asked for: run in the background so the tree can show what
+ * is waiting upstream. It must never stop to ask for anything — no password,
+ * no passphrase, no host key — so a repository that needs one is just skipped
+ * until the person fetches it themselves.
+ */
+const fetchQuietly = (root) =>
+  run(root, ['-c', 'credential.interactive=never', 'fetch', '--prune', '--no-write-fetch-head', '--quiet'], {
+    timeout: 60000,
+    env: {
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_ASKPASS: '',
+      SSH_ASKPASS: '',
+      GCM_INTERACTIVE: 'never',
+      SSH_ASKPASS_REQUIRE: 'never',
+    },
+  });
 const checkout = (root, ref) => named([ref], () => run(root, ['checkout', ref]));
 const createBranch = (root, name, from) => named(from ? [name, from] : [name], () => run(root, ['checkout', '-b', name, ...(from ? [from] : [])]));
 const deleteBranch = (root, name, { force = false } = {}) => named([name], () => run(root, ['branch', force ? '-D' : '-d', name]));
@@ -939,6 +956,7 @@ async function blame(root, file) {
 }
 
 module.exports = {
+  fetchQuietly,
   blame,
   run,
   mergeState,

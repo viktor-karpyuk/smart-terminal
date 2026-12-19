@@ -27,7 +27,7 @@ import type {
   PendingClose,
   SessionGroup,
 } from './types';
-import type { DropSide, ExtensionViewPanel, JenkinsPlace, LayoutNode, Profile, ReviewerPlace, Session, SessionKind, Settings } from './types';
+import type { DropSide, ExtensionViewPanel, IdeHandoff, IdeHandoffSession, JenkinsPlace, LayoutNode, Profile, ReviewerPlace, Session, SessionKind, Settings } from './types';
 import type {
   AuthStatus,
   DirEntry,
@@ -66,12 +66,14 @@ import {
   getTerminal,
   readTail,
   reportShownAgain,
+  screenOf,
   writeToTerminal,
   type TerminalLook,
 } from '../terminals/registry';
 import { NAME_MAX_DEFAULT, sessionLabel } from '../lib/labels';
 import { mediaKind } from '../lib/media';
 import { setLanguageRules } from '../lib/languages/host';
+import { onBuildEnded } from '../lib/buildStatus';
 
 /** Panels whose terminal is being started, so a second press cannot start another. */
 const openingTerminal = new Set<string>();
@@ -106,6 +108,9 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultProfileId: null,
   recordConversations: true,
   conversationRetentionDays: null,
+  sessionHistoryReach: 'project',
+  projectSessionMode: 'onDemand',
+  gitAutoFetchMinutes: 5,
   recordCommandOutput: true,
   autocompact: '',
   limitPattern:
@@ -156,7 +161,7 @@ export const DEFAULT_SETTINGS: Settings = {
   languagesOff: [],
   folderStyle: 'open-shut',
   hibernateMinutes: 5,
-  titleBar: { week: true, sessions: true, mem: true, swap: true, disk: true, load: true, today: true, cpuGraph: true, cpu: true, ram: true },
+  titleBar: { search: true, week: true, sessions: true, mem: true, swap: true, disk: true, load: true, today: true, cpuGraph: true, cpu: true, ram: true },
   tree: { fontSize: 'default', density: 'normal', iconSize: 'default', nameColour: null, detailColour: null, moduleBold: false, showDetail: true, showPath: false },
   sidebarShowSessions: true,
   sidebarShowFolders: true,
@@ -1212,6 +1217,10 @@ export const useStore = create<State>((set, get) => ({
     // A fresh renderer owns no pty: anything still running belongs to a previous
     // load of this window and would otherwise linger unreachable.
     window.api.pty.releaseOrphans();
+    // What another window handed this one, asked for before anything mounts: an unsaved edit has to be in
+    // place before the editor that shows it reads the file from disk. After the orphans, so the terminals
+    // it brings are never taken for this window's leftovers.
+    const handoff = await window.api.ideWindow.take().catch(() => null);
 
     const settings = { ...DEFAULT_SETTINGS, ...(saved.settings || {}) };
     // A tree look saved before one of its parts existed keeps the rest and takes the new part's default.
@@ -1232,7 +1241,7 @@ export const useStore = create<State>((set, get) => ({
         // a fresh shell, instead of showing a slot with nothing behind it.
         // A search is not restored either: a folder that opens into the middle of
         // one nobody remembers making is a folder that looks empty.
-        .map((panel) => [panel.id, panel.kind === 'files' ? { ...panel, terminalId: null, find: '' } : panel.kind === 'extension' ? { ...panel, term: undefined } : panel]),
+        .map((panel) => [panel.id, panel.kind === 'files' ? { ...panel, terminalId: null, sideSessionId: null, sideSessions: [], find: '' } : panel.kind === 'extension' ? { ...panel, term: undefined } : panel]),
     );
     // What each extension panel asked to be given back, handed to its frame when the frame says it is ready.
     for (const panel of Object.values(basePanels)) {
@@ -1249,6 +1258,9 @@ export const useStore = create<State>((set, get) => ({
       activeLeafId: allLeaves(baseLayout)[0]?.id ?? '',
       ready: true,
     });
+    // A window made to take a project — or one a project is being moved back into — takes what was handed to it.
+    if (handoff) applyHandoff(handoff);
+    window.api.ideWindow.onHandoff(() => void takeHandoff());
 
     /*
      * The update state, and then whatever it becomes.
@@ -5342,6 +5354,8 @@ async function spawnInto(
     resumeCommand?: boolean;
     /** Where the session first opened, as a second place to look for its conversation. */
     startCwd?: string;
+    /** A project's session: what it is told about its project when it starts. */
+    project?: { root: string; mode: 'onDemand' | 'agent'; prompt: string } | null;
   },
 ) {
   const { sessionId, profile, kind, cwd, customTitle } = args;
@@ -5429,6 +5443,7 @@ async function spawnInto(
           : {}),
       // A copy: the old conversation is read, and this one is written under the new id above.
       ...(args.forkFrom && claudeSessionId && !args.resumeSessionId ? { forkFrom: args.forkFrom } : {}),
+      ...(args.project ? { project: args.project } : {}),
     });
     /*
      * The tab may be gone: starting takes a moment, and closing one that says
@@ -5548,3 +5563,317 @@ export function terminalFontSizeFor(state: Pick<State, 'sessions' | 'groups' | '
 export function reapplyTerminalSizes() {
   applyGroupAppearance(() => useStore.getState());
 }
+
+/* ---------- A project in an IDE window of its own ---------- */
+
+/** Everything a folder panel takes with it to another window: itself, its docked tools, its unsaved edits, its terminal. */
+function bundleOf(panelId: string) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files') return null;
+  const docked = (panel.dockTools ?? []).map((id) => state.panels[id]).filter((one): one is Panel => Boolean(one));
+  // The terminal docked under it, still running; one taken out into the workbench as a tab of its own stays there.
+  const shellId = panel.terminalId && !panel.terminalOut && state.sessions[panel.terminalId] ? panel.terminalId : null;
+  const sideIds = sideSessionsOf(panel, state.sessions);
+  const sideId = panel.sideSessionId && sideIds.includes(panel.sideSessionId) ? panel.sideSessionId : (sideIds[0] ?? null);
+  const sessions: IdeHandoffSession[] = [
+    ...(shellId ? [{ id: shellId, panelId, slot: 'terminal' as const, ptyId: state.sessions[shellId].ptyId, session: state.sessions[shellId], screen: screenOf(shellId) }] : []),
+    ...sideIds.map((id) => ({ id, panelId, slot: 'side' as const, ptyId: state.sessions[id].ptyId, session: state.sessions[id], screen: screenOf(id) })),
+  ];
+  const buffers = panel.open
+    .map((path) => state.buffers[path])
+    .filter((buffer): buffer is Buffer => Boolean(buffer && !buffer.loading && buffer.text !== buffer.savedText));
+  const moved: FilePanel = { ...panel, terminalId: shellId, terminalOut: shellId ? panel.terminalOut ?? null : null, sideSessionId: sideId, sideSessions: sideIds };
+  return { panel: moved, panels: [moved, ...docked], buffers, sessions };
+}
+
+/** The panel, its tools and its terminal leave this window: forgotten here, and nothing stopped. */
+function letGo(bundle: NonNullable<ReturnType<typeof bundleOf>>) {
+  const panelId = bundle.panel.id;
+  for (const one of bundle.sessions) {
+    // The other window keeps the screen from now on; an old copy here would come back above it.
+    window.api.pty.forgetScrollback(one.id);
+    if (one.ptyId) ptyIndex.delete(one.ptyId);
+    disposeTerminal(one.id);
+    outputTails.delete(one.id);
+    window.clearTimeout(busyTimers.get(one.id));
+    busyTimers.delete(one.id);
+  }
+  followTree(panelId, null);
+  followTree(`${panelId}:git`, null);
+  for (const panel of bundle.panels) forgetPanel(panel.id);
+  useStore.setState((prev) => {
+    const panels = { ...prev.panels };
+    for (const panel of bundle.panels) delete panels[panel.id];
+    const sessions = { ...prev.sessions };
+    for (const one of bundle.sessions) delete sessions[one.id];
+    // An unsaved edit lives in one window at a time: it went, unless another folder here still shows the file.
+    const stillOpen = new Set(Object.values(panels).flatMap((panel) => (panel.kind === 'files' ? panel.open : [])));
+    const buffers = { ...prev.buffers };
+    for (const buffer of bundle.buffers) if (!stillOpen.has(buffer.path)) delete buffers[buffer.path];
+    const layout = removeTab(prev.layout, panelId);
+    const leaves = allLeaves(layout);
+    return {
+      panels,
+      sessions,
+      buffers,
+      layout,
+      activeLeafId: leaves.some((leaf) => leaf.id === prev.activeLeafId) ? prev.activeLeafId : (leaves[0]?.id ?? ''),
+      zoomedLeafId: leaves.some((leaf) => leaf.id === prev.zoomedLeafId) ? prev.zoomedLeafId : null,
+      minimized: prev.minimized.filter((entry) => entry.sessionId !== panelId),
+    };
+  });
+  schedulePersist(() => useStore.getState());
+}
+
+/**
+ * Take a project out into an IDE window of its own: the folder, its open
+ * files, its unsaved edits, its tool windows and its running terminal. When
+ * it is already in one, that window comes to the front and nothing moves.
+ */
+export async function openInIdeWindow(panelId: string): Promise<{ ok: boolean; focused?: boolean; error?: string }> {
+  const bundle = bundleOf(panelId);
+  if (!bundle) return { ok: false, error: 'Only a folder can go into an IDE window.' };
+  const leaf = makeLeaf([panelId]);
+  const answer = await window.api.ideWindow.open({
+    root: bundle.panel.root,
+    layout: leaf,
+    activeLeaf: leaf.id,
+    settings: useStore.getState().settings,
+    panels: bundle.panels,
+    buffers: bundle.buffers,
+    sessions: bundle.sessions,
+    bounds: null,
+  });
+  if (answer.ok && !answer.focused) letGo(bundle);
+  return answer;
+}
+
+/** The IDE window's project, back into the workbench as a tab; this window then closes. */
+export async function moveBackToWorkbench(): Promise<{ ok: boolean; error?: string }> {
+  const state = useStore.getState();
+  const panelId = allTabs(state.layout).find((id) => state.panels[id]?.kind === 'files');
+  const bundle = panelId ? bundleOf(panelId) : null;
+  if (!bundle) return { ok: false, error: 'There is no project here to move back.' };
+  const answer = await window.api.ideWindow.giveBack({ panels: bundle.panels, buffers: bundle.buffers, sessions: bundle.sessions });
+  if (answer.ok) letGo(bundle);
+  return answer;
+}
+
+/** Take what another window handed this one: unsaved edits, running terminals and, coming back, the panels. */
+async function takeHandoff() {
+  const handoff = await window.api.ideWindow.take().catch(() => null);
+  if (handoff) applyHandoff(handoff);
+}
+
+function applyHandoff(handoff: IdeHandoff) {
+  const arriving = handoff.panels ?? [];
+  useStore.setState((prev) => {
+    const buffers = { ...prev.buffers };
+    for (const buffer of handoff.buffers) buffers[buffer.path] = buffer;
+    const sessions = { ...prev.sessions };
+    for (const one of handoff.sessions) sessions[one.id] = one.session;
+    const panels = { ...prev.panels };
+    for (const panel of arriving) panels[panel.id] = panel;
+    // Each terminal back under the folder it belonged to: a window's boot leaves a folder's terminal empty.
+    for (const one of handoff.sessions) {
+      const owner = panels[one.panelId];
+      if (owner?.kind !== 'files') continue;
+      if (one.slot === 'side') {
+        const list = [...new Set([...(owner.sideSessions ?? []), one.id])];
+        panels[one.panelId] = { ...owner, sideSessions: list, sideSessionId: owner.sideSessionId && list.includes(owner.sideSessionId) ? owner.sideSessionId : one.id };
+      } else panels[one.panelId] = { ...owner, terminalId: one.id };
+    }
+    let layout = prev.layout;
+    let activeLeafId = prev.activeLeafId;
+    const tab = arriving.find((panel) => panel.kind === 'files');
+    if (tab) {
+      const leafId = findLeaf(layout, activeLeafId) ? activeLeafId : (allLeaves(layout)[0]?.id ?? '');
+      layout = insertTab(layout, leafId, tab.id);
+      activeLeafId = leafId;
+    }
+    return { buffers, sessions, panels, layout, activeLeafId };
+  });
+  // Its screen as it left, then whatever it printed on the way, then the live output.
+  for (const one of handoff.sessions) {
+    if (one.ptyId) ptyIndex.set(one.ptyId, one.id);
+    if (one.screen) writeToTerminal(one.id, one.screen);
+    const since = one.ptyId ? handoff.output[one.ptyId] : '';
+    if (since) writeToTerminal(one.id, since);
+  }
+  for (const panel of arriving) if (panel.kind === 'files') void useStore.getState().followFolderGit(panel.id);
+  schedulePersist(() => useStore.getState());
+}
+
+/* ---------- A project's own session, at the right of its folder ---------- */
+
+/** What a project's session is told when it starts: what it is for, what it can see, and how to work. */
+function projectPrompt(root: string, projectFile: string | null | undefined, mode: 'onDemand' | 'agent', reach: 'project' | 'all') {
+  return [
+    `You are the session of the project at ${root}${projectFile ? ` (opened from ${projectFile})` : ''}, docked beside it in Smart Terminal's IDE.`,
+    'You are a normal session. What is different is what you can see:',
+    '- ide_context: the file in front and the files open in the IDE right now. Ask it before acting on "this file" or "the open one".',
+    `- history_sessions, history_search, history_read: the other sessions this machine has kept — ${reach === 'all' ? 'every one of them' : "this project's"} — what was asked, answered and run in them. Look there for earlier work, decisions and failures before redoing anything, and say which session you found it in.`,
+    mode === 'agent'
+      ? 'How to work: as an agent. Take the next step on your own within this project and keep going until the task is done; say what you did as you go. Build failures in this project are sent to you: look at why and fix them. Anything that publishes outside this machine — pushing, opening a pull request, deploying — still needs the person to say yes.'
+      : 'How to work: on demand. Do what you are asked; ask before going beyond it.',
+  ].join('\n');
+}
+
+/** The sessions docked in a folder that are still there, in order. */
+export function sideSessionsOf(panel: FilePanel, sessions: Record<string, Session>): string[] {
+  const ids = [...(panel.sideSessions ?? []), ...(panel.sideSessionId ? [panel.sideSessionId] : [])];
+  return [...new Set(ids)].filter((id) => sessions[id]);
+}
+
+function patchFolder(panelId: string, patch: Partial<FilePanel>) {
+  useStore.getState().patchPanel(panelId, patch);
+}
+
+/** The Sessions tool window: shown or put away. Opening it with nothing in it offers to start or continue one. */
+export async function toggleProjectSession(panelId: string, { fresh = false }: { fresh?: boolean } = {}) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files' || !panel.root) return;
+  if (fresh) {
+    await startProjectSession(panelId);
+    return;
+  }
+  const live = sideSessionsOf(panel, state.sessions);
+  if (!live.length && !(panel.sideKept ?? []).length && !panel.sideOpen) {
+    await startProjectSession(panelId);
+    return;
+  }
+  patchFolder(panelId, { sideOpen: !panel.sideOpen, ...(live.length && !live.includes(panel.sideSessionId ?? '') ? { sideSessionId: live[0] } : {}) });
+}
+
+/**
+ * A new session for the project, docked in its folder: in a group when one is
+ * given, continuing a conversation when one is given.
+ */
+export async function startProjectSession(panelId: string, { groupId = null, resume }: { groupId?: string | null; resume?: string } = {}) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files' || !panel.root) return;
+  const profile = state.profiles.find((p) => p.id === state.settings.defaultProfileId) ?? state.profiles[0];
+  if (!profile) return;
+  const mode = state.settings.projectSessionMode ?? 'onDemand';
+  const reach = state.settings.sessionHistoryReach ?? 'project';
+  const sessionId = crypto.randomUUID();
+  patchFolder(panelId, { sideSessions: [...sideSessionsOf(panel, state.sessions), sessionId], sideSessionId: sessionId, sideOpen: true });
+  await spawnInto(useStore.setState as never, useStore.getState, {
+    sessionId,
+    profile,
+    kind: 'claude',
+    cwd: panel.root,
+    customTitle: null,
+    groupId,
+    ...(resume ? { resumeSessionId: resume } : {}),
+    autopilot: mode === 'agent',
+    project: { root: panel.root, mode, prompt: projectPrompt(panel.root, panel.projectFile, mode, reach) },
+  });
+  const started = useStore.getState().sessions[sessionId];
+  if (started?.claudeSessionId) {
+    const now = useStore.getState().panels[panelId];
+    if (now?.kind === 'files') {
+      const kept = (now.sideKept ?? []).filter((one) => one.conversation !== started.claudeSessionId);
+      patchFolder(panelId, { sideConversation: started.claudeSessionId, sideKept: [{ conversation: started.claudeSessionId, title: null, groupId }, ...kept].slice(0, 12) });
+    }
+  }
+  if (groupId) applyGroupAppearance(useStore.getState);
+  tellShowing(panelId);
+}
+
+/** Put a session docked here in front. */
+export function showSideSession(panelId: string, sessionId: string) {
+  patchFolder(panelId, { sideSessionId: sessionId, sideOpen: true });
+  useStore.getState().markActivity?.(sessionId);
+}
+
+/** Close one of the folder's sessions; the next one takes the front. */
+export function closeSideSession(panelId: string, sessionId: string) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files') return;
+  state.requestClose(sessionId);
+  // Asked about first when it is running; gone from the list once it is gone.
+  const tidy = () => {
+    const now = useStore.getState();
+    const current = now.panels[panelId];
+    if (!current || current.kind !== 'files') return;
+    const left = sideSessionsOf(current, now.sessions);
+    patchFolder(panelId, { sideSessions: left, sideSessionId: left.includes(current.sideSessionId ?? '') ? current.sideSessionId : (left[0] ?? null) });
+  };
+  tidy();
+  window.setTimeout(tidy, 400);
+}
+
+/** A session from the workbench, brought into the folder: its tab goes, it is docked here. */
+export function bringIntoSide(panelId: string, sessionId: string) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files' || !state.sessions[sessionId]) return;
+  useStore.setState((prev) => {
+    const layout = removeTab(prev.layout, sessionId);
+    const leaves = allLeaves(layout);
+    return {
+      layout,
+      activeLeafId: leaves.some((leaf) => leaf.id === prev.activeLeafId) ? prev.activeLeafId : (leaves[0]?.id ?? ''),
+      minimized: prev.minimized.filter((entry) => entry.sessionId !== sessionId),
+    };
+  });
+  patchFolder(panelId, { sideSessions: [...sideSessionsOf(panel, state.sessions), sessionId], sideSessionId: sessionId, sideOpen: true });
+  tellShowing(panelId);
+}
+
+/** And back out: a tab of the workbench again, in the pane in front. */
+export function sendToWorkbench(panelId: string, sessionId: string) {
+  const state = useStore.getState();
+  const panel = state.panels[panelId];
+  if (!panel || panel.kind !== 'files') return;
+  const left = sideSessionsOf(panel, state.sessions).filter((id) => id !== sessionId);
+  patchFolder(panelId, { sideSessions: left, sideSessionId: left[0] ?? null });
+  useStore.setState((prev) => {
+    const leafId = findLeaf(prev.layout, prev.activeLeafId) ? prev.activeLeafId : (allLeaves(prev.layout)[0]?.id ?? '');
+    return { layout: insertTab(prev.layout, leafId, sessionId), activeLeafId: leafId };
+  });
+  schedulePersist(() => useStore.getState());
+}
+
+/** A group made of sessions docked in a folder. Not `createGroup`, which gathers its members into a pane of their own. */
+export function groupSideSessions(sessionIds: string[], name: string) {
+  const id = crypto.randomUUID();
+  const used = new Set(useStore.getState().groups.map((g) => g.color));
+  const color = GROUP_COLORS.find((c) => !used.has(c)) ?? GROUP_COLORS[0];
+  useStore.setState((state) => ({
+    groups: [...state.groups, { id, name, color, fontSize: null, collapsed: false, arrangement: 'tabs' as const }],
+    sessions: withGroup(state.sessions, sessionIds, id),
+  }));
+  window.api.groups.save(useStore.getState().groups);
+  applyGroupAppearance(useStore.getState);
+  schedulePersist(() => useStore.getState());
+  return id;
+}
+
+/** Tell a folder's project session what the folder shows: the file in front, the files open. */
+export function tellShowing(panelId: string) {
+  const panel = useStore.getState().panels[panelId];
+  if (!panel || panel.kind !== 'files') return;
+  for (const id of panel.sideSessions ?? []) window.api.ideWindow.showing(id, panel.active ?? null, panel.open ?? []);
+}
+
+// An agent hears about a build that failed in its project, without being asked to look.
+onBuildEnded((task) => {
+  if (task.status !== 'failed') return;
+  const state = useStore.getState();
+  if ((state.settings.projectSessionMode ?? 'onDemand') !== 'agent') return;
+  for (const panel of Object.values(state.panels)) {
+    if (panel.kind !== 'files' || !panel.root || !panel.sideSessionId) continue;
+    const session = state.sessions[panel.sideSessionId];
+    if (!session?.ptyId || !(task.cwd === panel.root || task.cwd.startsWith(`${panel.root}/`))) continue;
+    const sideId = panel.sideSessionId;
+    const what = `The build "${task.title}"${task.module ? ` of ${task.module}` : ''} failed${task.error ? `: ${task.error}` : ''} (${task.command}, in ${task.cwd}). Find out why and fix it.`;
+    state.sendInput(sideId, what);
+    window.setTimeout(() => useStore.getState().sendInput(sideId, '\r'), 150);
+  }
+});
