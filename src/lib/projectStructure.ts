@@ -6,9 +6,11 @@ import type { FolderMark, ProjectConfig } from '../global';
  * once and kept, and the window that edits it, opened from anywhere (⌘;).
  */
 
+export type StructureSection = 'project' | 'modules' | 'libraries' | 'facets' | 'artifacts' | 'sdks' | 'global' | 'problems';
+
 interface State {
   byRoot: Record<string, ProjectConfig>;
-  open: { root: string; section: 'project' | 'modules' | 'sdks' } | null;
+  open: { root: string; section: StructureSection } | null;
 }
 
 export const useProjectStructure = create<State>(() => ({ byRoot: {}, open: null }));
@@ -46,12 +48,21 @@ export function useFolderMark(root: string, path: string): FolderMark | null {
 export function excludedGlobs(root: string): string[] {
   const config = useProjectStructure.getState().byRoot[root];
   if (!config) return [];
-  return Object.entries(config.marks)
+  const folders = Object.entries(config.marks)
     .filter(([, mark]) => mark === 'excluded')
     .map(([relative]) => `${relative}/**`);
+  // A module's "Exclude files": its name patterns, anywhere under it.
+  const files = Object.entries(config.excludeFiles ?? {}).flatMap(([module, patterns]) =>
+    patterns
+      .split(';')
+      .map((one) => one.trim())
+      .filter(Boolean)
+      .map((pattern) => (module === '.' ? `**/${pattern}` : `${module}/**/${pattern}`)),
+  );
+  return [...folders, ...files];
 }
 
-export function openProjectStructure(root: string, section: 'project' | 'modules' | 'sdks' = 'project') {
+export function openProjectStructure(root: string, section: StructureSection = 'project') {
   loadProjectConfig(root);
   useProjectStructure.setState({ open: { root, section } });
 }

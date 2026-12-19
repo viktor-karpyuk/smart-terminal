@@ -2928,7 +2928,8 @@ function registerIpc() {
   ipcMain.handle('project:set', (_e, { root, patch } = {}) => ({ ok: true, config: projectStructure.set(String(root ?? ''), patch ?? {}) }));
   ipcMain.handle('project:modules', (_e, { root } = {}) => {
     try {
-      return { ok: true, modules: projectStructure.modules(String(root ?? '')) };
+      const found = projectStructure.project(String(root ?? ''));
+      return { ok: true, ...found };
     } catch (error) {
       return { ok: false, error: String(error?.message ?? error), modules: [] };
     }
