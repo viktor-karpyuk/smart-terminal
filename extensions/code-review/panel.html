@@ -1646,6 +1646,9 @@
 
   /** Something about this PR changed on the other side: read it again, but not under someone's typing. */
   function scheduleReload() {
+    // Behind another tab, a reload is the whole dashboard read for nobody, after
+    // every reviewer event. It is noted, and done once the panel is shown again.
+    if (state.showing === false) { state.staleWhileHidden = true; return; }
     clearTimeout(state.reloadTimer);
     state.reloadTimer = setTimeout(function () {
       var active = document.activeElement;
@@ -8500,6 +8503,7 @@
   host.on('showing', function (payload) {
     state.showing = !payload || payload.showing !== false;
     if (state.showing && !state.started) start();
+    else if (state.showing && state.staleWhileHidden) { state.staleWhileHidden = false; scheduleReload(); }
   });
 
   /* The pull request's terminal was opened, hidden or ended from the app's side. */

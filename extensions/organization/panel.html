@@ -361,10 +361,18 @@
     }, function (e) { state.error = e.message; draw(); });
   }
   host.on('context', load);
+  // Behind another tab, nothing here is read: the polls wait, and showing it catches up.
+  var showing = true;
+  host.on('showing', function (payload) {
+    var was = showing;
+    showing = !payload || payload.showing !== false;
+    if (showing && !was && !state.busy) load();
+  });
   // The report goes out on its own clock; keep "last sent" honest without asking the server.
-  setInterval(function () { if (!state.busy) load(); }, 60000);
+  setInterval(function () { if (showing && !document.hidden && !state.busy) load(); }, 60000);
   // Who has a session open in the browser changes by the second; only redrawn when something did.
   setInterval(function () {
+    if (!showing || document.hidden) return;
     if (state.busy || !state.overview || !state.overview.signedIn) return;
     call('overview').then(function (o) {
       if (JSON.stringify(o) === JSON.stringify(state.overview)) return;

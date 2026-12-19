@@ -140,6 +140,14 @@
   }
 
   host.on('context', refresh);
-  setInterval(function () { if (!state.busy && document.activeElement && document.activeElement.id !== 'text') refresh(); else if (!state.busy) loadTeam().then(function () {}); }, 5000);
+  // Behind another tab nobody reads the chat: two calls to the company server every
+  // five seconds were made for nobody. Shown again, it catches up at once.
+  var showing = true;
+  host.on('showing', function (payload) {
+    var was = showing;
+    showing = !payload || payload.showing !== false;
+    if (showing && !was) refresh();
+  });
+  setInterval(function () { if (!showing || document.hidden) return; if (!state.busy && document.activeElement && document.activeElement.id !== 'text') refresh(); else if (!state.busy) loadTeam().then(function () {}); }, 5000);
   host.ready();
 </script>
