@@ -37,8 +37,10 @@ test('a database from the released build migrates to the same tables as a new on
   const { ReviewStore, MIGRATIONS } = require('../electron/review-store');
   const old = new sqlite.DatabaseSync(':memory:');
   old.exec('CREATE TABLE cr_schema (version INTEGER NOT NULL)');
-  for (const step of MIGRATIONS.slice(0, -1)) old.exec(step);
-  old.prepare('INSERT INTO cr_schema (version) VALUES (?)').run(MIGRATIONS.length - 1);
+  // The schema the released build left: the steps after it are what this run adds.
+  const RELEASED = 10;
+  for (const step of MIGRATIONS.slice(0, RELEASED)) old.exec(step);
+  old.prepare('INSERT INTO cr_schema (version) VALUES (?)').run(RELEASED);
   insert(old, 'cr_repo', { id: 'r1', name: 'app' });
   insert(old, 'cr_pr', { repo_id: 'r1', pr_id: 7, state: 'OPEN' });
   insert(old, 'cr_finding_fix', { id: 'f1', finding_id: 'x1', repo_id: 'r1', pr_id: 7, branch: 'feature', state: 'DONE', created_at: '2026-01-01', returned_at: '2026-01-02' });

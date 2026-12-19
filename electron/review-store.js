@@ -283,6 +283,14 @@ const MIGRATIONS = [
    ALTER TABLE cr_finding_fix ADD COLUMN correction_error TEXT;
    ALTER TABLE cr_finding_fix ADD COLUMN landed_id TEXT;
    UPDATE cr_finding_fix SET landed_id = 'before' WHERE returned_at IS NOT NULL`,
+
+  // 12 — indexes for what the sweeps ask every couple of minutes: open PRs by state,
+  // and the notes, publications, fixes and usage looked up per PR or by time.
+  `CREATE INDEX IF NOT EXISTS cr_pr_state ON cr_pr(state, repo_id);
+   CREATE INDEX IF NOT EXISTS cr_local_note_pr ON cr_local_note(repo_id, pr_id);
+   CREATE INDEX IF NOT EXISTS cr_publication_pr ON cr_publication(repo_id, pr_id);
+   CREATE INDEX IF NOT EXISTS cr_fix_finding ON cr_finding_fix(finding_id);
+   CREATE INDEX IF NOT EXISTS cr_cli_usage_at ON cr_cli_usage(at)`,
 ];
 
 /** Who asked for a task typed into the workshop: the person at the keyboard. */
@@ -673,22 +681,41 @@ class ReviewStore {
       this.db.exec('ROLLBACK');
       // A pref written inside it is undone, and so must be the copy of it.
       this.prefsKept = null;
+      this.factsKept = null;
       throw error;
     }
   }
 
+  /**
+   * The statement for this SQL, compiled once. The sweeps ask the same few dozen
+   * questions every couple of minutes, for ever; a few are built with a list in
+   * them, so the cache is emptied when it grows past what the fixed ones need.
+   */
+  statement(sql) {
+    this.compiled ??= new Map();
+    let kept = this.compiled.get(sql);
+    if (!kept) {
+      if (this.compiled.size >= 400) this.compiled.clear();
+      kept = this.db.prepare(sql);
+      this.compiled.set(sql, kept);
+    }
+    return kept;
+  }
+
   all(sql, ...params) {
-    return this.db.prepare(sql).all(...params);
+    return this.statement(sql).all(...params);
   }
 
   get(sql, ...params) {
-    return this.db.prepare(sql).get(...params);
+    return this.statement(sql).get(...params);
   }
 
   run(sql, ...params) {
     // Any write to the prefs forgets the copy prefs() keeps.
     if (sql.includes('cr_pref')) this.prefsKept = null;
-    return this.db.prepare(sql).run(...params);
+    // And any write at all, what boardFacts() worked out.
+    this.factsKept = null;
+    return this.statement(sql).run(...params);
   }
 
   // --- preferences -------------------------------------------------------
@@ -864,8 +891,13 @@ class ReviewStore {
   }
 
   prs(repoId, { states } = {}) {
-    const rows = this.all('SELECT * FROM cr_pr WHERE repo_id = ?', repoId).map(prRow);
-    return states ? rows.filter((pr) => states.includes(pr.state)) : rows;
+    // Filtered in SQL: a repository's merged and declined history is most of its
+    // rows, and every one was parsed only to be thrown away, ten times a sweep.
+    if (states?.length) {
+      const marks = states.map(() => '?').join(', ');
+      return this.all(`SELECT * FROM cr_pr WHERE repo_id = ? AND state IN (${marks})`, repoId, ...states).map(prRow);
+    }
+    return this.all('SELECT * FROM cr_pr WHERE repo_id = ?', repoId).map(prRow);
   }
 
   openPrs() {
@@ -2000,6 +2032,21 @@ class ReviewStore {
    * replies, stances. One pass over a handful of grouped queries.
    */
   boardFacts(repoId = null) {
+    /*
+     * Kept until the next write: every window's sidebar and the open dashboard ask
+     * after each reviewer event, and the answer is the same until something is
+     * stored. A minute at most, for a write that did not go through run().
+     */
+    const k = repoId ?? '*';
+    const kept = this.factsKept?.get(k);
+    if (kept && Date.now() - kept.at < 60_000) return kept.facts;
+    const facts = this.#boardFacts(repoId);
+    this.factsKept ??= new Map();
+    this.factsKept.set(k, { at: Date.now(), facts });
+    return facts;
+  }
+
+  #boardFacts(repoId) {
     const where = repoId ? 'WHERE repo_id = ?' : '';
     const params = repoId ? [repoId] : [];
     const key = (row) => `${row.repo_id}#${row.pr_id}`;
@@ -2037,7 +2084,14 @@ class ReviewStore {
     for (const row of latestAny) factFor(row).lastStatus = row.status;
     if (reviewIds.length) {
       const doneSet = new Set(reviewIds);
-      for (const row of this.all(`SELECT * FROM cr_finding ${where}`, ...params)) {
+      // Only the findings of the reviews that count, not every finding ever written.
+      const found = this.all(
+        `SELECT f.* FROM cr_finding f WHERE f.review_id IN (
+           SELECT r.id FROM cr_review r JOIN (SELECT repo_id, pr_id, MAX(created_at) AS at FROM cr_review WHERE status = 'DONE' ${repoId ? 'AND repo_id = ?' : ''} GROUP BY repo_id, pr_id) m
+             ON m.repo_id = r.repo_id AND m.pr_id = r.pr_id AND m.at = r.created_at WHERE r.status = 'DONE')`,
+        ...params,
+      );
+      for (const row of found) {
         const fact = factFor(row);
         const finding = findingRow(row);
         if (!doneSet.has(row.review_id)) continue;

@@ -225,10 +225,14 @@ test('a report names the folders that changed', async () => {
   watcher.watch(root);
   try {
     fs.writeFileSync(path.join(root, 'src', 'new.ts'), 'x');
-    await heard(seen, 1);
-    assert.equal(seen[0].kind, 'tree');
-    assert.ok(seen[0].dirs.includes(path.join(root, 'src')), `src is among ${seen[0].dirs}`);
-    assert.equal(seen[0].structural, true, 'a file appearing changes a listing');
+    // A loaded machine can deliver the folder's own creation late, as a burst of its own.
+    const deadline = Date.now() + 8000;
+    const named = () => seen.find((one) => one.dirs?.includes(path.join(root, 'src')));
+    while (!named() && Date.now() < deadline) await new Promise((done) => setTimeout(done, 100));
+    const report = named();
+    assert.ok(report, `src is among ${JSON.stringify(seen)}`);
+    assert.equal(report.kind, 'tree');
+    assert.equal(report.structural, true, 'a file appearing changes a listing');
   } finally {
     watcher.stop();
   }
