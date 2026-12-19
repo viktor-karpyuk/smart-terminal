@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState, memo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import type { LeafNode } from '../state/types';
 import { useStore } from '../state/store';
@@ -28,7 +28,7 @@ import { Popover } from './Popover';
 import { sessionLabel } from '../lib/labels';
 import { panelLabel } from '../state/store';
 
-export function Pane({ leaf }: { leaf: LeafNode }) {
+function PaneView({ leaf }: { leaf: LeafNode }) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const caretRef = useRef<HTMLButtonElement>(null);
   const [dropSide, setDropSide] = useState<Side | null>(null);
@@ -138,9 +138,20 @@ export function Pane({ leaf }: { leaf: LeafNode }) {
     measure();
     const resize = new ResizeObserver(measure);
     resize.observe(strip);
-    const children = new MutationObserver(measure);
+    // A busy dot or a spinner coming and going in any tab is a mutation; they are
+    // measured once a frame, not once each — every measure is a forced layout.
+    let frame = 0;
+    const soon = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        measure();
+      });
+    };
+    const children = new MutationObserver(soon);
     children.observe(strip, { childList: true, subtree: true, characterData: true });
     return () => {
+      if (frame) cancelAnimationFrame(frame);
       resize.disconnect();
       children.disconnect();
     };
@@ -655,3 +666,6 @@ function TabList({ leafId, tabs, active }: { leafId: string; tabs: string[]; act
     </>
   );
 }
+
+/** Memoized: a pane whose leaf did not change is left alone when the layout around it does. */
+export const Pane = memo(PaneView);

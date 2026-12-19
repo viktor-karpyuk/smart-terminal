@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow';
 import { useEffect } from 'react';
 import { QuickOpen } from './components/QuickOpen';
 import { PushDialog } from './components/PushDialog';
@@ -42,7 +43,29 @@ import { startAutoSave } from './lib/autoSave';
 export function App() {
   const ready = useStore((s) => s.ready);
   const layout = useStore((s) => s.layout);
-  const settings = useStore((s) => s.settings);
+  // Only the settings this component reads: any other one changing (a sidebar
+  // list's height while it is dragged) re-rendered the whole window.
+  const settings = useStore(
+    useShallow((s) => ({
+      fontSize: s.settings.fontSize,
+      editorFontSize: s.settings.editorFontSize,
+      sidebarVisible: s.settings.sidebarVisible,
+      sidebarWidth: s.settings.sidebarWidth,
+      sidebarShowSessions: s.settings.sidebarShowSessions,
+      sidebarShowMonitor: s.settings.sidebarShowMonitor,
+      sidebarShowFolders: s.settings.sidebarShowFolders,
+      sidebarPanelOpen: s.settings.sidebarPanelOpen,
+      languagesOff: s.settings.languagesOff,
+      codeStyle: s.settings.codeStyle,
+      tree: s.settings.tree,
+      corners: s.settings.corners,
+      uiScale: s.settings.uiScale,
+      accent: s.settings.accent,
+      lightTheme: s.settings.lightTheme,
+      darkTheme: s.settings.darkTheme,
+      theme: s.settings.theme,
+    })),
+  );
   const zoomedLeafId = useStore((s) => s.zoomedLeafId);
   const profileEditorOpen = useStore((s) => s.profileEditorOpen);
   const usagePanelOpen = useStore((s) => s.usagePanelOpen);
@@ -131,7 +154,7 @@ export function App() {
       // That set every terminal to the global size; the groups and tabs with their own get theirs back.
       reapplyTerminalSizes();
     };
-    applyLook(settings);
+    applyLook(useStore.getState().settings);
     if (settings.theme !== 'system') return;
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     media.addEventListener('change', apply);
