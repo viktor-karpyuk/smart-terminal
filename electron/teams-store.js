@@ -59,6 +59,10 @@ const MIGRATIONS = [
    );
    CREATE INDEX IF NOT EXISTS tm_message_when ON tm_message(created_at DESC);
    CREATE INDEX IF NOT EXISTS tm_message_key ON tm_message(dedupe_key, state)`,
+  // The outbox read by state, and the per-app and per-person ceilings counted by when it went.
+  `CREATE INDEX IF NOT EXISTS tm_message_state ON tm_message(state, created_at);
+   CREATE INDEX IF NOT EXISTS tm_message_app_sent ON tm_message(app_id, state, sent_at);
+   CREATE INDEX IF NOT EXISTS tm_message_person_sent ON tm_message(person_id, state, sent_at)`,
 ];
 
 /** The time, by whichever clock the store was given — the same one the service decides by. */

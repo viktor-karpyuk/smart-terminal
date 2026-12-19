@@ -4077,6 +4077,7 @@ function registerIpc() {
   });
   ipcMain.on('db:end-session', (_e, { sessionId, exitCode }) => {
     liveSessions.delete(sessionId);
+    adoptWaits.delete(sessionId);
     autopilot?.forget(sessionId);
     // Anything still queued for it would be delivered to nobody.
     db.dropMessagesFor(sessionId);
@@ -5281,6 +5282,9 @@ function migrateWorkspaceIntoDb() {
  * it. Noticing that a session is running one lets it be treated like any other:
  * continued later, moved to another account, read back.
  */
+/** Sessions running a Claude whose conversation has not been found yet, and when to look again. */
+const adoptWaits = new Map();
+
 function adoptStartedByHand({ id, cwd, foreground }) {
   if (!foreground || !foreground.includes('claude')) return;
 
@@ -5290,6 +5294,15 @@ function adoptStartedByHand({ id, cwd, foreground }) {
   if (!sessionId) return;
   const row = db.getSession(sessionId);
   if (!row || row.claudeSessionId) return;
+
+  /*
+   * A Claude sitting at its prompt has no transcript yet, and looking for one is a
+   * listing of its projects folder and a stat of every conversation in it. Asked
+   * every five seconds for as long as it sat there; now less and less often, up
+   * to once a minute, until one turns up.
+   */
+  const held = adoptWaits.get(sessionId);
+  if (held && Date.now() < held.next) return;
 
   const profile = profiles.get(row.profileId);
   const workdir = cwd || row.lastCwd || row.startCwd;
@@ -5301,7 +5314,12 @@ function adoptStartedByHand({ id, cwd, foreground }) {
     // transcript, and one conversation cannot belong to two terminals.
     taken: claimedConversations(sessionId),
   });
-  if (!found) return;
+  if (!found) {
+    const wait = Math.min(60_000, (held?.wait ?? 2500) * 2);
+    adoptWaits.set(sessionId, { wait, next: Date.now() + wait });
+    return;
+  }
+  adoptWaits.delete(sessionId);
 
   db.updateSession(sessionId, { claudeSessionId: found });
   // Now that there is a conversation, follow it like any other.

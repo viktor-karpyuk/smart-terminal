@@ -26,7 +26,10 @@ const MAX_BYTES = 2 * 1024 * 1024;
 /** Folders nobody opens a tree to look at. Dimmed, not hidden — see the design. */
 const NOISE = new Set(['.git', 'node_modules', '.DS_Store', 'dist', 'release', '.next', '__pycache__']);
 
-/** `.git` is a directory in a checkout and a file in a worktree or submodule. */
+/**
+ * `.git` is a directory in a checkout and a file in a worktree or submodule.
+ * Asked without holding the main thread: a listing asks it of every folder in it, all at once.
+ */
 function hasGit(dir) {
   try {
     fs.statSync(path.join(dir, '.git'));
@@ -35,6 +38,13 @@ function hasGit(dir) {
     return false;
   }
 }
+
+function hasGitSoon(dir) {
+  return fsp.stat(path.join(dir, '.git')).then(() => true, () => false);
+}
+
+/** One collator for every listing: building one per comparison was most of a big folder's sort. */
+const BY_NAME = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 /**
  * A file is binary if its first chunk holds a NUL. Crude, and the same rule
@@ -89,15 +99,17 @@ async function listDir(dirPath) {
       // A folder holding a `.git` is a checkout of its own — a submodule, a
       // sibling repository, a vendored dependency. Saying so is the difference
       // between a tree of folders and a tree that knows what it is looking at.
-      repo: isDirectory && hasGit(full),
+      repo: isDirectory,
       noise: NOISE.has(entry.name) || entry.name.startsWith('.'),
     });
   }
+  // Asked together rather than one blocking stat per folder.
+  await Promise.all(out.map(async (one) => { if (one.repo) one.repo = await hasGitSoon(one.path); }));
   // Folders first, then by name — the order every file tree has used for forty
   // years, and the one a person's eye is already trained on.
   out.sort((a, b) => {
     if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
-    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    return BY_NAME.compare(a.name, b.name);
   });
   return out;
 }
