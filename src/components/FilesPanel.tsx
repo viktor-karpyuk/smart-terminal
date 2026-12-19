@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { RepoSync } from './RepoSync';
 import { BuildMark, buildWords } from './BuildMark';
 import { listenFolderNotice, tellFolder } from '../lib/folderNotice';
 import { belongsTo, onBuildEnded, useModuleBuild } from '../lib/buildStatus';
@@ -2906,6 +2907,7 @@ function Row({
         {look.errors > 0 && <span className="files-errors" title={`${look.errors} error${look.errors === 1 ? '' : 's'} in this file`}>{look.errors}</span>}
         {look.git && <GitLetter mark={look.git} />}
         {!look.git && entry.isDirectory && look.gitBelow && <span className={`files-git-dot is-${look.gitBelow}`} title="Changes inside" />}
+        {entry.repo && !renaming && <RepoSync root={entry.path} />}
         {/* Its own checkout, not just a folder: a submodule, a sibling
             repository, something vendored in. Worth knowing before you open it. */}
         {entry.repo && (

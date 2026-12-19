@@ -5852,6 +5852,15 @@ body.is-col-resizing { cursor: col-resize; user-select: none; }
 .push-spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.35); border-top-color: #fff; animation: batch-spin .8s linear infinite; }
 @keyframes batch-spin { to { transform: rotate(360deg); } }
 
+/* Incoming and outgoing commits beside a repository, as IntelliJ draws them. */
+:root { --sync-in: #548af7; --sync-out: #5fb865; }
+:root[data-theme='light'] { --sync-in: #3574f0; --sync-out: #3d8f3a; }
+.repo-sync { display: inline-flex; align-items: center; gap: 5px; margin-left: 6px; flex: 0 0 auto; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.repo-sync-in, .repo-sync-out { display: inline-flex; align-items: center; gap: 1px; font-weight: 600; }
+.repo-sync-in { color: var(--sync-in); }
+.repo-sync-out { color: var(--sync-out); }
+.project-branch .repo-sync { margin-left: 2px; }
+.pb-popup kbd .repo-sync { margin: 0 4px 0 0; }
 /* Quick Open: the search pill in the title bar, and the box it opens at the top of the window. */
 .titlebar-search { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 6px 0 9px; margin-right: 6px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg-input); color: var(--text-dim); font-size: var(--fs-sm); -webkit-app-region: no-drag; cursor: pointer; }
 .titlebar-search:hover { color: var(--text); border-color: var(--border-strong); }

@@ -544,6 +544,8 @@ export interface Settings {
   recordCommandOutput: boolean;
   /** Days a conversation is kept; null keeps everything. Older rows and saved copies are removed. */
   conversationRetentionDays: number | null;
+  /** Minutes between quiet fetches of the open projects' repositories, for the incoming arrows; 0 never fetches on its own. */
+  gitAutoFetchMinutes?: number;
   /** Interface appearance. `system` follows the OS setting. */
   theme: 'system' | 'light' | 'dark';
   /**

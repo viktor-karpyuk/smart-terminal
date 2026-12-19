@@ -105,6 +105,7 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultProfileId: null,
   recordConversations: true,
   conversationRetentionDays: null,
+  gitAutoFetchMinutes: 5,
   recordCommandOutput: true,
   autocompact: '',
   limitPattern:

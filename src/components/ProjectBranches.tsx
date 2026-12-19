@@ -4,7 +4,8 @@ import { useShallow } from 'zustand/react/shallow';
 import { useStore, asFilePanel } from '../state/store';
 import { Popover } from './Popover';
 import { BranchMenuBody } from './GitPanel';
-import { commonBranches, loadProjectRepos, repoColour, runInAll, useProjectGit } from '../lib/projectGit';
+import { commonBranches, loadProjectRepos, repoColour, runInAll, useProjectGit, watchIncoming } from '../lib/projectGit';
+import { SyncCounts } from './RepoSync';
 
 /*
  * IntelliJ's branch widget, for a project: beside its name, the branch it is
@@ -22,11 +23,16 @@ export function ProjectBranchWidget({ panelId }: { panelId: string }) {
   const busy = useProjectGit((s) => (root ? s.busy[root] : null));
   // One string of the branches, so the chip draws again only when one of them moves.
   const branches = useStore((s) => repos.map((repo) => (s.repos[repo.root]?.detached ? 'HEAD' : s.repos[repo.root]?.branch ?? '')).join('|'));
+  // What is waiting to come in and to go out, summed over every repository of the project.
+  const incoming = useStore((s) => repos.reduce((n, repo) => n + (s.repos[repo.root]?.behind ?? 0), 0));
+  const outgoing = useStore((s) => repos.reduce((n, repo) => n + (s.repos[repo.root]?.ahead ?? 0), 0));
   const [open, setOpen] = useState(false);
   const chip = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (root) void loadProjectRepos(root);
+    if (!root) return;
+    void loadProjectRepos(root);
+    return watchIncoming(root);
   }, [root]);
 
   if (!root || !repos.length) return null;
@@ -53,6 +59,7 @@ export function ProjectBranchWidget({ panelId }: { panelId: string }) {
           </svg>
         )}
         <span className="project-branch-name">{label}</span>
+        <SyncCounts incoming={incoming} outgoing={outgoing} what={repos.length > 1 ? `the ${repos.length} repositories` : 'this repository'} />
         <span className="git-branch-caret">⌄</span>
       </button>
       {open && <ProjectBranchPopup panelId={panelId} root={root} anchorEl={chip.current} onClose={() => setOpen(false)} />}
@@ -130,11 +137,11 @@ function ProjectBranchPopup({ panelId, root, anchorEl, onClose }: { panelId: str
           <>
             <button className="menu-item" disabled={Boolean(busy)} onClick={() => all('pull', 'Updating')}>
               <span><Ico name="update" />Update Project</span>
-              <kbd>{behind ? `pull ↓${behind}` : 'pull every repository'}</kbd>
+              <kbd>{behind ? <SyncCounts incoming={behind} outgoing={0} what="the project" /> : null}pull every repository</kbd>
             </button>
             <button className="menu-item" disabled={Boolean(busy)} onClick={() => all('push', 'Pushing')}>
               <span><Ico name="push" />Push…</span>
-              <kbd>{ahead ? `↑${ahead} commits` : 'what is ahead'}</kbd>
+              <kbd>{ahead ? <><SyncCounts incoming={0} outgoing={ahead} what="the project" />commits</> : 'what is ahead'}</kbd>
             </button>
             <button className="menu-item" disabled={Boolean(busy)} onClick={() => all('fetch', 'Fetching')}>
               <span><Ico name="fetch" />Fetch</span>
@@ -178,8 +185,7 @@ function ProjectBranchPopup({ panelId, root, anchorEl, onClose }: { panelId: str
                 </span>
                 <kbd>
                   {state?.files.length ? <em className="pb-dirty" title="Uncommitted changes">●</em> : null}
-                  {state?.ahead ? <em className="git-ahead">↑{state.ahead}</em> : null}
-                  {state?.behind ? <em className="git-behind">↓{state.behind}</em> : null}
+                  <SyncCounts incoming={state?.behind ?? 0} outgoing={state?.ahead ?? 0} what={repo.name} />
                   {state ? (state.detached ? 'detached' : state.branch ?? '') : '…'} ›
                 </kbd>
               </button>
