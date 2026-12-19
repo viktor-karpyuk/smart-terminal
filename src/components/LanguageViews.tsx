@@ -8,6 +8,7 @@ import { Popover } from './Popover';
 import type { BuildAction, DirEntry, GitFile, IconSpec, WorkbenchContributions } from '../global';
 import { asFilePanel, useStore } from '../state/store';
 import { CodeIcon, badgeOverlay } from './CodeIcon';
+import { RepoSync } from './RepoSync';
 import { MARK_COLOR, MARK_LABEL, useFolderMark } from '../lib/projectStructure';
 import { MkItem, MkSep, MkSub } from './MenuKit';
 import {
@@ -693,6 +694,7 @@ function ViewRow({
       <span className={`files-name${!node.children && node.path ? ' is-file' : ''}`}>{look?.label ?? node.label}</span>
       {(node.isDirectory || node.children) && <BuildMark task={moduleBuild} />}
       {node.detail && <span className="files-hint">{node.detail}</span>}
+      {isModule && node.path && <RepoSync root={node.path} />}
       {where && <span className="files-hint files-where">{where}</span>}
       {look && (look.errors ?? 0) > 0 && <span className="files-errors" title="Errors in this file">{look.errors}</span>}
     </div>

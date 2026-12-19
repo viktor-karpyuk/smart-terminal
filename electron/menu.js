@@ -63,6 +63,8 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
       label: 'Session',
       submenu: [
         { label: 'New Window', accelerator: 'CmdOrCtrl+Shift+N', click: () => newWindow() },
+        // The folder in front, out into a window that is only the IDE; in an IDE window, back into the workbench.
+        { label: 'Open in IDE Window', accelerator: 'CmdOrCtrl+Alt+E', click: action('open-ide') },
         // The browser shortcut, because it is the same act: the window you just
         // closed, back with everything that was in it.
         {

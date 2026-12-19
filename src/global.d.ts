@@ -11,6 +11,10 @@ import type {
   Settings,
   JenkinsPlace,
   ReviewerPlace,
+  Buffer as EditorBuffer,
+  IdeHandoff,
+  IdeHandoffSession,
+  IdeOpenPayload,
 } from './state/types';
 
 export interface PtyCreateOptions {
@@ -36,6 +40,8 @@ export interface PtyCreateOptions {
   autocompact?: string | null;
   cwd?: string;
   kind?: 'claude' | 'shell' | 'login';
+  /** A project's session: its folder, how it works, and what it is told about them when it starts. */
+  project?: { root: string; mode: 'onDemand' | 'agent'; prompt: string } | null;
   cols?: number;
   rows?: number;
   extraArgs?: string[];
@@ -1138,6 +1144,15 @@ declare global {
     api: {
       platform: string;
       windowId: string;
+      /** The whole workbench, or one project in an IDE window of its own. */
+      windowKind: 'main' | 'ide';
+      ideWindow: {
+        open(payload: IdeOpenPayload): Promise<{ ok: boolean; focused?: boolean; windowId?: string; error?: string }>;
+        giveBack(payload: { panels: Panel[]; buffers: EditorBuffer[]; sessions: IdeHandoffSession[] }): Promise<{ ok: boolean; error?: string }>;
+        take(): Promise<IdeHandoff | null>;
+        onHandoff(handler: () => void): () => void;
+        showing(sessionId: string, active: string | null, open: string[]): void;
+      };
       newWindow(): void;
       /** Open the last window that was closed, with everything that was in it. */
       reopenWindow(): void;

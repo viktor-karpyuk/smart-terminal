@@ -1,4 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { ProjectSessionSide, RightStripe } from './ProjectSession';
+import { RepoSync } from './RepoSync';
 import { BuildMark, buildWords } from './BuildMark';
 import { listenFolderNotice, tellFolder } from '../lib/folderNotice';
 import { belongsTo, onBuildEnded, useModuleBuild } from '../lib/buildStatus';
@@ -475,9 +477,14 @@ export function FilesPanel({ panelId }: { panelId: string }) {
         )}
       </div>
       </div>
+      {/* The project's sessions, when they dock along the foot. */}
+      <ProjectSessionSide panelId={panelId} place="bottom" />
       {/* Its tool windows, docked at its foot: Services, Find, Debug. */}
       <ToolDock panelId={panelId} />
       </div>
+      {/* The project's sessions at the right, and the stripe with one button for each. */}
+      <ProjectSessionSide panelId={panelId} place="right" />
+      <RightStripe panelId={panelId} />
     </div>
   );
 }
@@ -2576,7 +2583,8 @@ function FindBox({ panelId, root }: { panelId: string; root: string }) {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'p' && !event.shiftKey) {
+      // ⌘P is Quick Open's now (files by name across the folder); ⌥⌘F reaches this box, the tree's own filter.
+      if ((event.metaKey || event.ctrlKey) && event.altKey && event.key.toLowerCase() === 'f' && !event.shiftKey) {
         // Only the folder somebody is actually in: several are often open, and
         // every one of them is listening.
         const { layout, activeLeafId } = useStore.getState();
@@ -2905,6 +2913,7 @@ function Row({
         {look.errors > 0 && <span className="files-errors" title={`${look.errors} error${look.errors === 1 ? '' : 's'} in this file`}>{look.errors}</span>}
         {look.git && <GitLetter mark={look.git} />}
         {!look.git && entry.isDirectory && look.gitBelow && <span className={`files-git-dot is-${look.gitBelow}`} title="Changes inside" />}
+        {entry.repo && !renaming && <RepoSync root={entry.path} />}
         {/* Its own checkout, not just a folder: a submodule, a sibling
             repository, something vendored in. Worth knowing before you open it. */}
         {entry.repo && (

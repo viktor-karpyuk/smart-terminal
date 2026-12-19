@@ -59,7 +59,7 @@ class MessageBridge {
    * @param {(id: string) => boolean} deps.isFree   idle at a Claude prompt, no dialog up
    * @param {object} deps.store               the queue: queue/pending/markDelivered/markRead
    */
-  constructor({ socketPath, reach, roster, write, isFree, store, health = null, lookup = null, onHook = null, onBus = null, onJenkins = null, onForge = null, onTimelogbook = null, onKubrik = null, onTeam = null, verifySession = null }) {
+  constructor({ socketPath, reach, roster, write, isFree, store, health = null, lookup = null, onHook = null, onBus = null, onJenkins = null, onForge = null, onTimelogbook = null, onKubrik = null, onTeam = null, onHistory = null, onIde = null, verifySession = null }) {
     this.socketPath = socketPath;
     this.reach = reach;
     this.roster = roster;
@@ -90,6 +90,10 @@ class MessageBridge {
      * for what must not be done in another session's name; without it the id alone is believed, as it always was.
      */
     this.verifySession = verifySession;
+    /** The other sessions, read from the database, as far as the person lets a session see. */
+    this.onHistory = onHistory;
+    /** What the IDE is showing a session's project: the open file, the open tabs. */
+    this.onIde = onIde;
     this.server = null;
     this.sweep = null;
   }
@@ -327,6 +331,18 @@ class MessageBridge {
       return this.onKubrik({ ...rest, session: { id: me.id, name: me.name } });
     }
     // The team through the company's server, like Timelogbook: only for a session that proved who it is.
+    // Reading what other sessions said is reading their whole conversations: only for a session that proves it is itself.
+    if (op === 'history' || op === 'ide') {
+      const handler = op === 'history' ? this.onHistory : this.onIde;
+      if (!handler) return { ok: false, error: 'Smart Terminal cannot answer that here.' };
+      if (this.verifySession && !this.verifySession(me.id, request.secret)) {
+        return { ok: false, error: 'This session could not prove who it is, so Smart Terminal will not read other sessions for it.' };
+      }
+      const { secret, ...rest } = request;
+      void secret;
+      return handler({ ...rest, session: { id: me.id, name: me.name } });
+    }
+
     if (op === 'team') {
       if (!this.onTeam) return { ok: false, error: 'This app is not signed in to a company\'s team server.' };
       if (this.verifySession && !this.verifySession(me.id, request.secret)) {
