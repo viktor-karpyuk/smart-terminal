@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
 import { STORAGE } from '../state/types';
-import type { CompactionRecord, DbCell, DbHealth, DbPage, DbTable, HistorySample, Norms } from '../global';
+import type { CompactionRecord, DbCell, DbPage, HistorySample, Norms } from '../global';
 import type { Finding, SessionAnalysis } from '../state/types';
 import { cutName } from '../lib/labels';
 import { useNameMax } from '../lib/useNameMax';
+import { openSettingsOn } from './AppearancePanel';
 
 /*
  * Where Claude compacts itself if nobody compacts it first.
@@ -72,18 +73,16 @@ export function MonitorPanel({ panelId }: { panelId: string }) {
             />
           ))}
 
-          {/* The other thing the app keeps, asked the same question. */}
-          <button
-            className={`monitor-row is-storage${chosen === STORAGE ? ' is-on' : ''}`}
-            onClick={() => pick(panelId, STORAGE)}
-          >
-            <span className="tab-dot" style={{ background: 'var(--text-dim)' }} />
-            <span className="monitor-row-name">Storage</span>
-          </button>
         </aside>
 
         <section className="monitor-detail">
-          {chosen === STORAGE && <Storage />}
+          {/* The database lives in Settings → Storage now; a monitor saved on it says where it went. */}
+          {chosen === STORAGE && (
+            <p className="empty-state">
+              The database moved to Settings → Storage.{' '}
+              <button className="ghost-btn tiny" onClick={() => openSettingsOn('storage')}>Open it</button>
+            </p>
+          )}
           {!chosen && <p className="empty-state">Pick a session to see how it is going.</p>}
           {chosen && chosen !== STORAGE && !current && (
             <p className="empty-state">Reading its transcript…</p>
@@ -901,261 +900,8 @@ function Against({
   );
 }
 
-/**
- * How the database is doing, and what can be done about it.
- *
- * Three readings, kept apart because they mean different things. What it weighs.
- * How much of that weight is holding nothing — deleting rows only frees pages
- * for reuse, so a database that has had a lot removed stays exactly as big, and
- * that gap is the closest thing SQLite has to going bad. And rows that outlived
- * what they belonged to.
- *
- * Every button here is asked for by name. Nothing tidies on a timer, and nothing
- * tidies because this was opened: deleting somebody's history as a side effect of
- * looking at a panel would be indefensible however old the history is.
- */
-/** What a tidying operation reports back, which is what the caller describes. */
-type MaintenanceResult = Awaited<ReturnType<typeof window.api.analysis.dbMaintain>>;
-
-function Storage() {
-  const [health, setHealth] = useState<DbHealth | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [said, setSaid] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState<string | null>(null);
-
-  const read = (deep = false) => {
-    setBusy(deep ? 'checking' : 'reading');
-    window.api.analysis
-      .dbHealth(deep)
-      .then(setHealth)
-      // Said, not left on "Reading the database…" for good.
-      .catch((error) => setSaid(`The database could not be read: ${String(error?.message ?? error)}`))
-      .finally(() => setBusy(null));
-  };
-
-  useEffect(() => {
-    read(false);
-    // Read once when it opens. Polling a database to watch it not change is the
-    // sort of thing that makes a panel expensive to leave open.
-  }, []);
-
-  const run = async (key: string, options: Parameters<typeof window.api.analysis.dbMaintain>[0], describe: (r: MaintenanceResult) => string) => {
-    setBusy(key);
-    setConfirming(null);
-    try {
-      const result = await window.api.analysis.dbMaintain(options);
-      setHealth(result.after);
-      setSaid(describe(result));
-    } catch (error) {
-      setSaid(`That did not work: ${String((error as Error)?.message ?? error)}`);
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  if (!health) return <p className="empty-state">{said && !busy ? said : 'Reading the database…'}</p>;
-
-  const orphans =
-    health.orphans.chunks + health.orphans.stats + health.orphans.briefs + health.orphans.messages + health.orphans.history;
-  const historyRows = health.tables.find((table) => table.name === 'session_history')?.rows ?? 0;
-  const wastedShare = health.bytes ? Math.round((health.wasted / health.bytes) * 100) : 0;
-
-  const ask = (key: string, label: string, detail: string, options: Parameters<typeof window.api.analysis.dbMaintain>[0], describe: (r: MaintenanceResult) => string, danger = false) =>
-    confirming === key ? (
-      <span className="storage-confirm">
-        <em>{detail}</em>
-        <button className={danger ? 'danger-btn tiny' : 'ghost-btn tiny'} onClick={() => run(key, options, describe)}>
-          Yes, do it
-        </button>
-        <button className="ghost-btn tiny" onClick={() => setConfirming(null)}>
-          No
-        </button>
-      </span>
-    ) : (
-      <button className="ghost-btn tiny" disabled={Boolean(busy)} onClick={() => setConfirming(key)}>
-        {label}
-      </button>
-    );
-
-  return (
-    <>
-      <div className="monitor-stats">
-        <div className="monitor-stat">
-          <span className="monitor-stat-label">On disk</span>
-          <strong>{bytes(health.onDisk)}</strong>
-          <small>{bytes(health.walBytes)} of it the write-ahead log</small>
-        </div>
-        <div className="monitor-stat">
-          <span className="monitor-stat-label">Holding nothing</span>
-          <strong>{bytes(health.wasted)}</strong>
-          <small>{wastedShare}% of the file, {health.freePages} free pages</small>
-        </div>
-        <div className="monitor-stat">
-          <span className="monitor-stat-label">Snapshots</span>
-          <strong>{bytes(health.snapshotBytes)}</strong>
-          <small>conversation copies, beside the file</small>
-        </div>
-        <div className="monitor-stat">
-          <span className="monitor-stat-label">Sessions</span>
-          <strong>{health.sessions.total}</strong>
-          <small>{health.sessions.open} still open</small>
-        </div>
-        <div className="monitor-stat">
-          <span className="monitor-stat-label">Orphaned rows</span>
-          <strong>{orphans}</strong>
-          <small>{orphans ? 'outlived their session' : 'nothing left behind'}</small>
-        </div>
-        <div className="monitor-stat">
-          <span className="monitor-stat-label">Integrity</span>
-          <strong>{health.integrity ?? '—'}</strong>
-          <small>{health.integrity ? 'checked just now' : 'not checked yet'}</small>
-        </div>
-      </div>
-
-      <Tables />
-
-      <p className="usage-note">
-        The file itself is tended here. What sits beside it — saved conversations, build caches in your worktrees, the reviewer's clones, old installers and backups — is in{' '}
-        <button className="link-btn" onClick={() => useStore.getState().openHousekeeping()}>
-          Housekeeping
-        </button>
-        .
-      </p>
-
-      <h3 className="monitor-heading">Tidying</h3>
-      {said && <p className="usage-note">{said}</p>}
-      <div className="storage-actions">
-        {ask(
-          'orphans',
-          `Clear ${orphans} orphaned row${orphans === 1 ? '' : 's'}`,
-          'Rows whose session no longer exists. Nothing else refers to them.',
-          { orphans: true },
-          (r) => `Removed ${r.done.find((d) => d.op === 'orphans')?.rows ?? 0} rows.`,
-        )}
-        {ask(
-          'transcripts',
-          'Forget conversations older than 90 days',
-          `Deletes the kept conversations of sessions that ended over 90 days ago. The record of what ran stays.`,
-          { transcriptsOlderThanDays: 90 },
-          (r) => `Forgot ${r.done.find((d) => d.op === 'transcripts')?.rows ?? 0} conversations.`,
-        )}
-        {historyRows > 0 &&
-          ask(
-            'history',
-            'Trim readings older than a year',
-            'Removes monitor readings older than a year. The sessions and their conversations stay.',
-            { historyOlderThanDays: 365 },
-            (r) => `Trimmed ${r.done.find((d) => d.op === 'history')?.rows ?? 0} readings.`,
-          )}
-        {ask(
-          'sessions',
-          `Delete ${health.sessions.olderThan90} session${health.sessions.olderThan90 === 1 ? '' : 's'} older than 90 days`,
-          `Removes those sessions entirely — their record, conversation, messages and readings. This cannot be undone.`,
-          { olderThanDays: 90 },
-          (r) => `Deleted ${r.done.find((d) => d.op === 'sessions')?.rows ?? 0} sessions.`,
-          true,
-        )}
-        <button
-          className="ghost-btn tiny"
-          disabled={Boolean(busy)}
-          title="Folds the write-ahead log back into the file. It grows while the app runs and is only checkpointed when SQLite feels like it."
-          onClick={() =>
-            run('checkpoint', { checkpoint: true }, (r) => {
-              const freed = r.done.find((d) => d.op === 'checkpoint')?.bytes ?? 0;
-              return freed ? `Folded ${bytes(freed)} of log back in.` : 'The log was already folded in.';
-            })
-          }
-        >
-          {busy === 'checkpoint' ? 'Folding…' : `Fold in the ${bytes(health.walBytes)} log`}
-        </button>
-        <button
-          className="ghost-btn tiny"
-          disabled={Boolean(busy)}
-          title="Re-measures the indexes, so a query plan chosen when the database was empty is not still in use now that it is not."
-          onClick={() => run('optimize', { optimize: true }, () => 'Indexes re-measured.')}
-        >
-          {busy === 'optimize' ? 'Measuring…' : 'Re-measure indexes'}
-        </button>
-        <button
-          className="ghost-btn tiny"
-          disabled={Boolean(busy)}
-          title="Throws away the search index and builds it again from the conversations themselves."
-          onClick={() =>
-            run('search', { rebuildSearch: true }, (r) => {
-              const failed = r.done.find((d) => d.op === 'search')?.error;
-              return failed ? `The search index refused: ${failed}` : 'Search index rebuilt.';
-            })
-          }
-        >
-          {busy === 'search' ? 'Rebuilding…' : 'Rebuild the search index'}
-        </button>
-        <button
-          className="ghost-btn tiny"
-          disabled={Boolean(busy)}
-          title="Rewrites the file so the empty pages are given back. Takes a few seconds."
-          onClick={() => run('reclaim', { reclaim: true }, (r) => `Gave back ${bytes(r.freed)}.`)}
-        >
-          {busy === 'reclaim' ? 'Compacting…' : `Reclaim ${bytes(health.wasted)}`}
-        </button>
-        <button className="ghost-btn tiny" disabled={Boolean(busy)} onClick={() => read(true)}>
-          {busy === 'checking' ? 'Checking…' : 'Check integrity'}
-        </button>
-      </div>
-    </>
-  );
-}
-
-/**
- * The tables, and what is in them.
- *
- * Read-only, and it names tables rather than sending statements: there is no
- * version of looking at your own data that needs arbitrary SQL, and an app that
- * will run a string typed into it will run one that arrived some other way.
- *
- * Long values arrive cut down — a transcript chunk is tens of kilobytes and
- * there is no reason to move that to show forty characters of it — with the
- * full thing fetched only for the one cell somebody opens.
- */
-function Tables() {
-  const [tables, setTables] = useState<DbTable[]>([]);
-  const [chosen, setChosen] = useState<string | null>(null);
-
-  useEffect(() => {
-    window.api.analysis.dbTables().then(setTables);
-  }, []);
-
-  if (!tables.length) return null;
-  const widest = Math.max(...tables.map((table) => table.bytes ?? 0), 1);
-
-  return (
-    <>
-      <h3 className="monitor-heading">What is taking the room</h3>
-      <div className="monitor-tools">
-        {tables.map((table) => (
-          <button
-            className={`monitor-tool is-table${chosen === table.name ? ' is-on' : ''}`}
-            key={table.name}
-            onClick={() => setChosen(chosen === table.name ? null : table.name)}
-            title={`${table.columns.length} columns — click to look inside`}
-          >
-            <span className="monitor-tool-name">{table.name}</span>
-            <span className="monitor-bar">
-              <span className="monitor-bar-fill is-ok" style={{ width: `${Math.round(((table.bytes ?? 0) / widest) * 100)}%` }} />
-            </span>
-            <small>
-              {table.rows.toLocaleString()} rows{table.bytes ? ` · ${bytes(table.bytes)}` : ''}
-            </small>
-          </button>
-        ))}
-      </div>
-
-      {chosen && <TableRows name={chosen} onClose={() => setChosen(null)} />}
-    </>
-  );
-}
-
 /** One table's rows, a page at a time, with somewhere to type a filter. */
-function TableRows({ name, onClose }: { name: string; onClose(): void }) {
+export function TableRows({ name, onClose }: { name: string; onClose(): void }) {
   const [page, setPage] = useState<DbPage | null>(null);
   const [offset, setOffset] = useState(0);
   const [search, setSearch] = useState('');
@@ -1372,12 +1118,6 @@ function when(at: number | null, spanMs: number) {
     : stamp.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 }
 
-function bytes(value: number) {
-  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
-  if (value >= 1024 ** 2) return `${Math.round(value / 1024 ** 2)} MB`;
-  if (value >= 1024) return `${Math.round(value / 1024)} KB`;
-  return `${value} B`;
-}
 
 function tokens(value: number) {
   if (value >= 1000000) return `${(value / 1000000).toFixed(value < 10000000 ? 1 : 0)}M`;

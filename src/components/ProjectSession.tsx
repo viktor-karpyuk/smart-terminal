@@ -187,6 +187,22 @@ function AddMenu({ panelId, anchorEl, onClose }: { panelId: string; anchorEl: HT
 const MIN_WIDTH = 300;
 const MIN_HEIGHT = 140;
 
+/** Folds the panel away, keeping its session running: the stripe's button brings it back. */
+function HideButton({ panelId, place }: { panelId: string; place: 'right' | 'bottom' }) {
+  return (
+    <button
+      className="icon-btn tiny"
+      title="Hide the panel — the session keeps running"
+      aria-label="Hide the panel"
+      onClick={() => useStore.getState().patchPanel(panelId, { sideOpen: false })}
+    >
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+        {place === 'right' ? <path d="M6 4l4 4-4 4" /> : <path d="M4 6l4 4 4-4" />}
+      </svg>
+    </button>
+  );
+}
+
 /** The session picked, open beside the editor or along the foot. */
 export function ProjectSessionSide({ panelId, place }: { panelId: string; place: 'right' | 'bottom' }) {
   const panel = useStore((s) => asFilePanel(s.panels[panelId]) as FilePanel | null);
@@ -207,12 +223,32 @@ export function ProjectSessionSide({ panelId, place }: { panelId: string; place:
     if (sideId) tellShowing(panelId);
   }, [panelId, sideId, active, openCount]);
 
+  /*
+   * A session that ended some other way — it exited, or was closed from its tab
+   * — takes the panel with it too. Only when there was one: the empty panel a
+   * person opened on purpose, to start a session, stays.
+   */
+  const hadSession = useRef(false);
+  const showing = Boolean(panel?.sideOpen && sideId && session);
+  useEffect(() => {
+    if (showing) hadSession.current = true;
+    else if (hadSession.current && panel?.sideOpen && !session) {
+      hadSession.current = false;
+      patchPanel(panelId, { sideOpen: false });
+    }
+  }, [showing, session, panel?.sideOpen, panelId, patchPanel]);
+
   const myPlace = panel?.sidePlace ?? 'right';
   if (!panel?.sideOpen || myPlace !== place) return null;
 
   if (!sideId || !session) {
     return (
       <aside className={`project-side is-${place} is-empty`} style={place === 'right' ? { width: Math.max(MIN_WIDTH, panel.sideWidth ?? 440) } : { height: Math.max(MIN_HEIGHT, panel.sideHeight ?? 300) }}>
+        <header className="project-side-head">
+          <span className="project-side-name">Project session</span>
+          <span style={{ flex: 1 }} />
+          <HideButton panelId={panelId} place={place} />
+        </header>
         <div className="project-side-empty">
           <p>No session open for this project.</p>
           <button className="primary-btn" onClick={() => void startProjectSession(panelId)}>
@@ -295,6 +331,7 @@ export function ProjectSessionSide({ panelId, place }: { panelId: string; place:
             </svg>
           </button>
         )}
+        <HideButton panelId={panelId} place={place} />
         <button className="icon-btn tiny" title="Close this session" aria-label="Close session" onClick={() => closeSideSession(panelId, session.id)}>
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
             <path d="m4.5 4.5 7 7M11.5 4.5l-7 7" />

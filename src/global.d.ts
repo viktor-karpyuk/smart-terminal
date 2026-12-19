@@ -1064,8 +1064,14 @@ export interface BuildResult {
 export interface DbTable {
   name: string;
   rows: number;
+  /** On disk, from SQLite's page counts; null where they could not be read. */
   bytes: number | null;
+  /** What its indexes take, apart from the table. */
+  indexBytes?: number | null;
   columns: string[];
+  /** The feature it belongs to, and its name for people. */
+  group?: string;
+  groupLabel?: string;
 }
 
 /** A value too long to move whole, cut down with its real length noted. */
@@ -1084,8 +1090,19 @@ export interface DbPage {
 }
 
 /** How the database is doing: what it weighs, what of that is empty, what is rot. */
+/** What a clean-up older than some days would take. */
+export interface RetentionPreview {
+  days: number;
+  sessions: number;
+  transcripts: number;
+  history: number;
+  messages: { rows: number; bytes: number };
+}
+
 export interface DbHealth {
   pageSize: number;
+  /** 0 none, 1 full, 2 incremental. */
+  autoVacuum?: number;
   bytes: number;
   wasted: number;
   pages: number;
@@ -1261,6 +1278,7 @@ declare global {
           olderThanDays?: number | null;
           transcriptsOlderThanDays?: number | null;
           historyOlderThanDays?: number | null;
+          messagesOlderThanDays?: number | null;
           checkpoint?: boolean;
           optimize?: boolean;
           rebuildSearch?: boolean;
@@ -1270,7 +1288,8 @@ declare global {
           freed: number;
           after: DbHealth;
         }>;
-        dbTables(): Promise<DbTable[]>;
+        dbTables(fresh?: boolean): Promise<DbTable[]>;
+        dbRetentionPreview(days: number): Promise<RetentionPreview>;
         dbTableRows(query: {
           name: string;
           limit?: number;

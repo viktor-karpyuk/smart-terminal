@@ -5803,7 +5803,12 @@ export function closeSideSession(panelId: string, sessionId: string) {
     const current = now.panels[panelId];
     if (!current || current.kind !== 'files') return;
     const left = sideSessionsOf(current, now.sessions);
-    patchFolder(panelId, { sideSessions: left, sideSessionId: left.includes(current.sideSessionId ?? '') ? current.sideSessionId : (left[0] ?? null) });
+    // The last one closed takes the panel with it, rather than leaving an empty column beside the editor.
+    patchFolder(panelId, {
+      sideSessions: left,
+      sideSessionId: left.includes(current.sideSessionId ?? '') ? current.sideSessionId : (left[0] ?? null),
+      ...(left.length ? {} : { sideOpen: false }),
+    });
   };
   tidy();
   window.setTimeout(tidy, 400);

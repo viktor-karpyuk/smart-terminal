@@ -24,6 +24,7 @@ const { ProfileStore, discoverAccountDirs } = require('./profiles');
 const { accountsRoot, authStatus, ensureConfigDir, invalidateAuthCache, suggestConfigDirs } = require('./auth');
 const { JsonStore } = require('./store');
 const { Database } = require('./database');
+const { sizeReader } = require('./db-sizes');
 const { buildMenu } = require('./menu');
 const { WorktreeCleanup } = require('./worktree-cleanup');
 const { createOffer } = require('./worktree-offer');
@@ -2486,6 +2487,8 @@ function registerIpc() {
     return housekeepingMonitor?.report() ?? null;
   });
 
+  // The tables' sizes, read off the main thread from the same file.
+  const tableSizes = sizeReader(path.join(app.getPath('userData'), 'smart-terminal.db'));
   ipcMain.handle('db:health', (_e, { deep = false } = {}) => {
     const health = db.health({ deep });
     const file = path.join(app.getPath('userData'), 'smart-terminal.db');
@@ -2649,15 +2652,28 @@ function registerIpc() {
   /** Tidying, and only what was asked for. Never on a timer, never as a side effect. */
   ipcMain.handle('db:maintain', (_e, options = {}) => {
     storageKept = null;
+    tableSizes.forget();
     return db.maintain(options ?? {});
   });
 
-  /** Every table, with what it holds — the list a browser starts from. */
-  ipcMain.handle('db:tables', () => {
+  ipcMain.handle('db:retention-preview', (_e, { days } = {}) => db.retentionPreview(days));
+
+  /*
+   * Every table, with what it holds — the list a browser starts from.
+   *
+   * Measured in a worker from SQLite's page counts. Summing every value of every
+   * table here, as this did, held the main process still for seconds on a
+   * large database each time Storage was opened.
+   */
+  ipcMain.handle('db:tables', async (_e, { fresh = false } = {}) => {
     try {
-      return db.tables();
+      return await tableSizes.read({ fresh });
     } catch {
-      return [];
+      try {
+        return db.tables();
+      } catch {
+        return [];
+      }
     }
   });
 

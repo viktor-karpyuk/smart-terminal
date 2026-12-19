@@ -16,6 +16,7 @@ import {
 } from '../lib/looks';
 import { RESOURCE_DEFAULT_SHARE, defaultLimits } from '../lib/housekeeping';
 import type { Settings } from '../state/types';
+import { Storage } from './StorageSection';
 import { CodeStyleSection, LanguagesSection } from './CodeStyleSection';
 import { TITLE_BAR_ITEMS } from '../lib/titleBarItems';
 
@@ -46,7 +47,7 @@ const FONT_CANDIDATES = [
 /** What follows the chosen font, so a missing glyph still lands somewhere sane. */
 const FALLBACK = '"SF Mono", Menlo, ui-monospace, monospace';
 
-type Section = 'look' | 'terminal' | 'files' | 'code' | 'languages' | 'sessions' | 'resources' | 'conversations';
+type Section = 'look' | 'terminal' | 'files' | 'code' | 'languages' | 'sessions' | 'resources' | 'conversations' | 'storage';
 
 const SECTIONS: Array<[Section, string, string]> = [
   ['look', 'Look', 'Theme, accent, text size'],
@@ -57,6 +58,7 @@ const SECTIONS: Array<[Section, string, string]> = [
   ['sessions', 'Sessions', 'Naming, messages, monitor'],
   ['resources', 'Resources', 'CPU and memory limits'],
   ['conversations', 'Conversations', 'What is kept'],
+  ['storage', 'Storage', 'Database size and tidying'],
 ];
 
 /** The section last looked at, so reopening the window goes back to it. */
@@ -193,6 +195,8 @@ const SECTION_KEYS: Record<Section, Array<keyof Settings>> = {
   sessions: ['projectSessionMode', 'sessionHistoryReach', 'askSessionName', 'nameMaxChars', 'sessionMessaging', 'sessionSuggestions', 'sessionAlerts', 'tellSessions', 'autocompact', 'advisorProfileId'],
   resources: ['limitCores', 'limitMemoryGb', 'maxRunningClaude', 'pauseOnMinimize', 'scrollback', 'hibernateMinutes'],
   conversations: ['recordConversations', 'recordCommandOutput'],
+  // Buttons only: nothing here is a setting to put back.
+  storage: [],
 };
 
 /** Not shared with a team: this machine's limits, its profiles, where its sidebar is. */
@@ -349,6 +353,7 @@ function SettingsBody() {
             {section === 'sessions' && <SessionsSection />}
             {section === 'resources' && <ResourcesSection />}
             {section === 'conversations' && <ConversationsSection />}
+            {section === 'storage' && <Storage />}
           </div>
           <SettingsFoot section={section} />
         </div>
