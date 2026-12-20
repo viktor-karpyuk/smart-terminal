@@ -24,7 +24,7 @@ const COLUMNS = [
 /** Timelogbook as the tools answer it, with every call written down. */
 function fakeTimelogbook() {
   const tasks = {
-    'KBK-12': { key: 'KBK-12', title: 'Fix the login page', projectId: 'p1', version: 1, status: { id: 'todo', category: 'TODO' }, assignee: null },
+    'KBK-12': { key: 'KBK-12', title: 'Fix the login page', projectId: 'p1', version: 1, status: { id: 'todo', category: 'OPEN' }, assignee: null },
   };
   const calls = [];
   const answer = (data) => ({ isError: false, data, text: JSON.stringify(data) });
@@ -105,6 +105,19 @@ test('each event moves a task one column on, unless the project says where', () 
   assert.strictEqual(targetFor(COLUMNS, 'review', 'merged', { merged: 'qa' }), 'qa');
   assert.strictEqual(targetFor(COLUMNS, 'doing', 'pr', { pr: 'none' }), null);
   assert.strictEqual(targetFor(COLUMNS, 'nowhere', 'pr'), null);
+});
+
+test('by default a task follows the workflow it is in, as Timelogbook allows it', () => {
+  // The Kubrik OS board, as it is: a BLOCKED beside To Do, a QA_BLOCKED after review.
+  const board = ['To Do', 'BLOCKED', 'In Progress', 'IN_REVIEW', 'Ready To Deploy', 'QA_BLOCKED', 'QA/Testing', 'Done'].map((name, i) => ({ id: `c${i}`, name, statuses: [{ id: `s${i}`, label: name }] }));
+  const category = { s0: 'OPEN', s1: 'OPEN', s7: 'DONE' };
+  const allowedFrom = (from) => board.map((c) => c.statuses[0]).filter((st) => st.id !== from).map((st) => ({ ...st, category: category[st.id] ?? 'IN_PROGRESS' }));
+  assert.strictEqual(targetFor(board, 's0', 'start', {}, allowedFrom('s0')), 's2');
+  assert.strictEqual(targetFor(board, 's2', 'pr', {}, allowedFrom('s2')), 's3');
+  assert.strictEqual(targetFor(board, 's3', 'merged', {}, allowedFrom('s3')), 's4');
+  assert.strictEqual(targetFor(board, 's3', 'closed', {}, allowedFrom('s3')), 's2');
+  // A move the workflow does not allow from here is not proposed.
+  assert.strictEqual(targetFor(board, 's2', 'pr', {}, allowedFrom('s2').filter((a) => a.id !== 's3')), 's4');
 });
 
 test('a minute is shared among the task sessions worked on in it', () => {

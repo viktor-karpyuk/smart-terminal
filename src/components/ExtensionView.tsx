@@ -997,6 +997,13 @@ function Frame({
         const handed = await window.api.analysis.handOver(sessionId, String(begun.brief ?? ''));
         return { ok: true, sessionId, delivered: handed.delivered ?? false, notes: begun.notes ?? [] };
       }
+      // More for a task's session, from the task: delivered as the person's own words at its prompt.
+      if (name === 'tasks.tell') {
+        const id = String(args.sessionId ?? '');
+        if (!store.sessions[id]) return { ok: false, error: 'That session is closed.' };
+        const handed = await window.api.analysis.handOver(id, String(args.text ?? ''));
+        return { ok: true, delivered: handed.delivered ?? false };
+      }
       if (name === 'tasks.openSession') {
         const id = String(args.sessionId ?? '');
         if (!store.sessions[id]) return { ok: false, error: 'That session is closed.' };

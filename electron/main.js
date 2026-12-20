@@ -4472,6 +4472,14 @@ if (isPrimaryInstance) app.whenReady().then(() => {
       store: tasksStore(path.join(app.getPath('userData'), 'tasks.json')),
       // The same answers the worktree inventory keeps: gh, or the Code Reviewer's forge for the repository.
       pulls: async (root, branch) => (housekeeping?.pulls ? housekeeping.pulls.lookup(root, branch) : null),
+      // Every pull request the Code Reviewer follows, open or closed, for the cards that name a task.
+      knownPulls: () => {
+        if (!reviewService || !db?.db) return [];
+        return db.db
+          .prepare(`SELECT p.pr_id AS number, p.title, p.source, p.target, p.url, p.state, p.updated_on AS updatedAt, p.is_draft AS draft, r.name AS repo
+                    FROM cr_pr p LEFT JOIN cr_repo r ON r.id = p.repo_id ORDER BY p.updated_on DESC LIMIT 5000`)
+          .all();
+      },
       sessions: () => [...liveSessions].map((id) => ({ id, lastOutputAt: lastOutputBySession.get(id) ?? null, lastTypedAt: db?.getSession(id)?.lastWorkedAt ?? null })),
       idleSeconds: () => powerMonitor.getSystemIdleTime(),
       locked: () => screenLocked,

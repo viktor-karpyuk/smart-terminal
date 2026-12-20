@@ -27,6 +27,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { weekOf, weekMinutes, planLoads, resolveTargets, loadDrafts } = require('./hours-sync');
+const { taskKey } = require('./review-rules');
 
 const MINUTE = 60_000;
 /** Longer than this without touching the computer is away, and not counted. */
@@ -79,20 +80,41 @@ function branchFor(key, title = '') {
  *
  * @returns {string|null} the status id to move to, or null for no move
  */
-function targetFor(columns, statusId, stage, configured = {}) {
+function targetFor(columns, statusId, stage, configured = {}, allowed = null) {
   const set = configured?.[stage];
   if (set === 'none') return null;
   if (set) return set === statusId ? null : set;
   const cols = (columns ?? []).filter((c) => (c.statuses ?? []).length);
-  const at = cols.findIndex((c) => c.statuses.some((s) => s.id === statusId));
+  // What the workflow lets this task go to now, with each status's category, when Timelogbook said.
+  const reachable = Array.isArray(allowed) ? new Map(allowed.map((a) => [a.id, a])) : null;
+  /*
+   * A status worth moving to by itself: one the workflow allows from here, not one
+   * still "not started" (a BLOCKED beside To Do), and not a holding pen (BLOCKED,
+   * QA_BLOCKED, ON HOLD, WAITING), which is somewhere a person puts a task, never
+   * where an event should.
+   */
+  const fit = (status, column) => {
+    if (status.id === statusId) return false;
+    if (/block|hold|wait|paus/i.test(`${status.label ?? ''} ${column.name ?? ''}`)) return false;
+    if (!reachable) return true;
+    const known = reachable.get(status.id);
+    if (!known) return false;
+    return stage === 'merged' ? known.category !== 'OPEN' : known.category === 'IN_PROGRESS';
+  };
+  const firstFrom = (index) => {
+    for (let i = Math.max(0, index); i < cols.length; i += 1) {
+      for (const status of cols[i].statuses) if (fit(status, cols[i])) return status.id;
+    }
+    return null;
+  };
   if (stage === 'closed') {
-    const back = configured?.start || cols[1]?.statuses[0]?.id || null;
+    const back = configured?.start || firstFrom(1);
     return back && back !== statusId ? back : null;
   }
+  const at = cols.findIndex((c) => c.statuses.some((s) => s.id === statusId));
   // A status the board does not show: nothing to count on from.
   if (at < 0) return null;
-  const next = cols[at + 1];
-  return next ? next.statuses[0].id : null;
+  return firstFrom(at + 1);
 }
 
 /** Split each minute among the task sessions active in it, so no minute is counted twice. */
@@ -149,10 +171,12 @@ class TasksService {
    * @param {(options:object) => Promise<string|null>} [deps.chooseFolder]
    * @param {typeof git} [deps.git]
    */
-  constructor({ timelogbook, store, pulls, sessions = () => [], idleSeconds = () => 0, locked = () => false, emit = () => {}, chooseFolder = async () => null, git: runGit = git, now = () => Date.now(), log = () => {} }) {
+  constructor({ timelogbook, store, pulls, knownPulls = () => [], sessions = () => [], idleSeconds = () => 0, locked = () => false, emit = () => {}, chooseFolder = async () => null, git: runGit = git, now = () => Date.now(), log = () => {} }) {
     this.tl = timelogbook;
     this.store = store;
     this.pulls = pulls;
+    this.knownPulls = knownPulls;
+    this.prCache = null;
     this.sessions = sessions;
     this.idleSeconds = idleSeconds;
     this.locked = locked;
@@ -240,7 +264,12 @@ class TasksService {
   async board({ projectId, spaceId = null, kanban = false, mine = false, q = '' } = {}) {
     if (!projectId) throw new Error('Which project?');
     const where = { projectId, ...(spaceId ? { spaceId } : {}) };
-    const board = await this.ask('tasks_get_board', { ...where, kanban });
+    let board = await this.ask('tasks_get_board', { ...where, kanban });
+    // No sprint running: the open tasks that are in none, rather than an empty board.
+    if (!kanban && board.noActiveSprint) {
+      kanban = true;
+      board = { ...(await this.ask('tasks_get_board', { ...where, kanban: true })), noActiveSprint: true };
+    }
     const columns = board.columns ?? [];
     const sprintId = board.sprint?.id ?? null;
     const filled = await Promise.all(
@@ -257,6 +286,18 @@ class TasksService {
       }),
     );
     this.remember(projectId, columns);
+    // Which kind of status each column is — not started, working, done — from the tasks in it, or from before.
+    const data = this.store.get();
+    const kinds = (data.projects[projectId].categories ??= {});
+    let learned = false;
+    for (const column of filled) {
+      for (const task of column.tasks) {
+        const id = task.status?.id;
+        if (id && task.status?.category && kinds[id] !== task.status.category) { kinds[id] = task.status.category; learned = true; }
+      }
+    }
+    if (learned) this.store.save();
+    for (const column of filled) column.category = (column.statuses ?? []).map((st) => kinds[st.id]).find(Boolean) ?? null;
     return { ...board, columns: filled, settings: this.settingsOf(projectId) };
   }
 
@@ -282,10 +323,134 @@ class TasksService {
   }
 
   decorate(task) {
-    const link = this.link(task?.key);
-    if (!link) return task;
+    if (!task?.key) return task;
+    const prs = this.prsOf(task.key);
+    const link = this.link(task.key);
+    if (!link) return prs.length ? { ...task, prs } : task;
     const live = this.sessions().some((s) => s.id === link.sessionId);
-    return { ...task, link: { sessionId: link.sessionId, live, branch: link.branch, stage: link.stage, pr: link.pr ?? null, minutes: Math.round(Object.values(link.minutes ?? {}).reduce((a, b) => a + b, 0)), suggest: link.suggest ?? null } };
+    if (link.pr?.url && !prs.some((pr) => pr.url === link.pr.url)) prs.unshift({ ...link.pr, repo: path.basename(link.repo ?? '') });
+    return { ...task, prs, link: { sessionId: link.sessionId, live, branch: link.branch, worktree: link.worktree, stage: link.stage, pr: link.pr ?? null, minutes: Math.round(Object.values(link.minutes ?? {}).reduce((a, b) => a + b, 0)), suggest: link.suggest ?? null } };
+  }
+
+  /**
+   * The pull requests that name a task, in their branch or their title, among
+   * every one the Code Reviewer knows — opened here or anywhere else, by anyone.
+   * Read once a minute at most: the board asks for every card.
+   */
+  prsOf(key) {
+    const at = this.now();
+    if (!this.prCache || at - this.prCache.at > MINUTE) {
+      const byKey = new Map();
+      let rows = [];
+      try {
+        rows = this.knownPulls() ?? [];
+      } catch (error) {
+        this.log(`[tasks] pull requests: ${error.message}`);
+      }
+      for (const row of rows) {
+        const named = taskKey(row.source, row.title);
+        if (!named) continue;
+        const list = byKey.get(named) ?? [];
+        list.push({ number: row.number, url: row.url || null, state: String(row.state || 'OPEN').toUpperCase(), title: row.title, repo: row.repo, target: row.target, branch: row.source, updatedAt: row.updatedAt || null, draft: Boolean(row.draft) });
+        byKey.set(named, list);
+      }
+      const order = { OPEN: 0, MERGED: 1 };
+      for (const list of byKey.values()) list.sort((a, b) => (order[a.state] ?? 2) - (order[b.state] ?? 2) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+      this.prCache = { at, byKey };
+    }
+    return [...(this.prCache.byKey.get(String(key).toUpperCase()) ?? [])];
+  }
+
+  /** Everything about one task a developer works from: the task, its subtasks, comments, activity, hours and pull requests. */
+  async detail({ key } = {}) {
+    if (!key) throw new Error('Which task?');
+    if (isPersonal(key)) {
+      const task = await this.ask('me_get_task', { key });
+      return { task: this.decorate(task), comments: [], subtasks: [], activity: [], hours: null, personal: true };
+    }
+    const task = await this.ask('tasks_get_task', { key });
+    const settled = (p) => p.then((v) => v).catch((error) => ({ error: error.message }));
+    const [comments, subtasks, activity, hours] = await Promise.all([
+      settled(this.ask('tasks_list_comments', { key })),
+      task.subtasks?.total ? settled(this.ask('tasks_list_subtasks', { key })) : Promise.resolve({ items: [] }),
+      this.hasTool('tasks_get_task_activity') ? settled(this.ask('tasks_get_task_activity', { key })) : Promise.resolve({ items: [] }),
+      this.hasTool('tasks_get_task_hours') ? settled(this.ask('tasks_get_task_hours', { key })) : Promise.resolve(null),
+    ]);
+    const link = this.link(key);
+    return {
+      task: this.decorate(task),
+      comments: comments.items ?? [],
+      commentsError: comments.error ?? null,
+      moreComments: Boolean(comments.page?.hasMore),
+      subtasks: (subtasks.items ?? []).map((t) => this.decorate(t)),
+      activity: (activity?.items ?? []).slice(0, 40),
+      hours: hours && !hours.error ? hours : null,
+      minutesHere: link ? Math.round(Object.values(link.minutes ?? {}).reduce((a, b) => a + b, 0)) : 0,
+      instructions: this.noteOf(key),
+      projectPrompt: this.settingsOf(task.projectId).prompt,
+      people: this.people.get(task.projectId) ?? null,
+    };
+  }
+
+  /** What the person wants a task's session told, beyond the task itself: kept here, handed over on Start. */
+  instructions({ key, text = '' } = {}) {
+    if (!key) throw new Error('Which task?');
+    const data = this.store.get();
+    data.notes ??= {};
+    const clean = String(text ?? '').slice(0, 8000);
+    if (clean.trim()) data.notes[String(key).toUpperCase()] = clean;
+    else delete data.notes[String(key).toUpperCase()];
+    this.store.save();
+    return { kept: Boolean(clean.trim()) };
+  }
+
+  noteOf(key) {
+    return this.store.get().notes?.[String(key ?? '').toUpperCase()] ?? '';
+  }
+
+  /** The person's comment on a task, as written. */
+  async comment({ key, text } = {}) {
+    const body = String(text ?? '').trim();
+    if (!key || !body) throw new Error('Nothing to say.');
+    await this.ask('tasks_add_comment', { key, text: body }, { write: true });
+    return { commented: true };
+  }
+
+  /** The person changed fields of a task: what they sent, nothing else. */
+  async update({ key, fields = {} } = {}) {
+    const task = await this.ask('tasks_get_task', { key });
+    const allowed = ['title', 'description', 'priority', 'labels', 'startDate', 'dueDate', 'estimate', 'storyPoints'];
+    const change = Object.fromEntries(Object.entries(fields).filter(([name]) => allowed.includes(name)));
+    if (!Object.keys(change).length) return { task: this.decorate(task) };
+    const saved = await this.ask('tasks_update_task', { key, version: task.version, ...change }, { write: true });
+    return { saved };
+  }
+
+  /** On someone of the project's team, on the person, or on nobody. */
+  async assign({ key, assigneeId = undefined, me = false } = {}) {
+    const task = await this.ask('tasks_get_task', { key });
+    const to = me ? await this.me(task.projectId) : assigneeId ?? null;
+    if (me && !to) throw new Error('This app could not tell which person you are in that project: assign it in Timelogbook once, and it will know.');
+    await this.ask('tasks_assign_task', { key, assigneeId: to, version: task.version }, { write: true });
+    return { assigned: to };
+  }
+
+  async assignable({ projectId, q = '' } = {}) {
+    const found = await this.ask('tasks_list_assignable', { projectId, ...(q ? { q } : {}), size: 50 });
+    return { people: found.items ?? [], me: await this.me(projectId) };
+  }
+
+  /** A subtask of a task, or a task in a column of the board. */
+  async create({ projectId, spaceId = null, title, parentKey = null, type = null } = {}) {
+    if (!projectId || !String(title ?? '').trim()) throw new Error('A title, and where it goes.');
+    const created = await this.ask('tasks_create_task', { projectId, ...(spaceId ? { spaceId } : {}), title: String(title).trim(), ...(parentKey ? { parentKey } : {}), ...(type ? { type } : {}) }, { write: true });
+    return { created };
+  }
+
+  /** Follow a task's changes in Timelogbook's notifications, or stop. */
+  async watch({ key, on = true } = {}) {
+    await this.ask('tasks_watch_task', { key, watch: Boolean(on) }, { write: true });
+    return { watching: Boolean(on) };
   }
 
   link(key) {
@@ -296,7 +461,7 @@ class TasksService {
 
   settingsOf(projectId) {
     const kept = this.store.get().projects[projectId] ?? {};
-    return { repo: kept.repo ?? null, base: kept.base ?? null, autoMove: Boolean(kept.autoMove), stages: kept.stages ?? {}, columns: kept.columns ?? [] };
+    return { repo: kept.repo ?? null, base: kept.base ?? null, autoMove: Boolean(kept.autoMove), stages: kept.stages ?? {}, columns: kept.columns ?? [], prompt: kept.prompt ?? '' };
   }
 
   /** The columns last seen, so a move made with no board open can still go "one column on". */
@@ -309,7 +474,7 @@ class TasksService {
     this.store.save();
   }
 
-  async configure({ projectId, repo, base, autoMove, stages, name } = {}) {
+  async configure({ projectId, repo, base, autoMove, stages, name, prompt } = {}) {
     if (!projectId) throw new Error('Which project?');
     const data = this.store.get();
     const kept = (data.projects[projectId] ??= {});
@@ -323,6 +488,7 @@ class TasksService {
     if (base !== undefined) kept.base = base || null;
     if (autoMove !== undefined) kept.autoMove = Boolean(autoMove);
     if (name !== undefined) kept.name = name;
+    if (prompt !== undefined) kept.prompt = String(prompt ?? '').slice(0, 8000);
     if (stages !== undefined) {
       kept.stages = {};
       for (const stage of STAGES) if (stages?.[stage]) kept.stages[stage] = String(stages[stage]);
@@ -388,7 +554,7 @@ class TasksService {
     }
     const task = await this.ask('tasks_get_task', { key });
     const settings = this.settingsOf(task.projectId);
-    const to = targetFor(settings.columns, task.status?.id, stage, settings.stages);
+    const to = targetFor(settings.columns, task.status?.id, stage, settings.stages, task.allowedStatuses);
     if (!to) return { moved: false, why: 'no-target' };
     if (!unasked && !settings.autoMove) return { moved: false, why: 'ask', to, label: this.labelOf(settings.columns, to) };
     try {
@@ -455,8 +621,9 @@ class TasksService {
             .catch((error) => notes.push(`It could not be assigned to you: ${error.message}`));
         } else notes.push('It has nobody assigned, and this app could not tell which person you are in that project: assign it in Timelogbook.');
       }
-      if (task.status?.category === 'TODO') {
-        const to = targetFor(settings.columns, task.status?.id, 'start', settings.stages);
+      // Not started yet (OPEN in Timelogbook's words): it goes to its first working column.
+      if (task.status?.category === 'OPEN' || task.status?.category === 'TODO') {
+        const to = targetFor(settings.columns, task.status?.id, 'start', settings.stages, task.allowedStatuses);
         if (to) {
           await this.ask('tasks_change_status', { key, statusId: to, version: task.version }, { write: true }).catch((error) =>
             notes.push(`It could not be moved to ${this.labelOf(settings.columns, to)}: ${error.message}`),
@@ -467,7 +634,7 @@ class TasksService {
 
     const branch = known?.branch ?? branchFor(key, task.title);
     const worktree = await this.worktreeFor(settings, branch);
-    const brief = await this.brief(key, task.title, branch);
+    const brief = await this.brief(key, task.title, branch, { project: settings.prompt, task: this.noteOf(key) });
 
     const data = this.store.get();
     data.links[key] = {
@@ -520,7 +687,7 @@ class TasksService {
     return 'HEAD';
   }
 
-  async brief(key, title, branch) {
+  async brief(key, title, branch, extra = {}) {
     let text = `I am working on the Timelogbook task ${key}${title ? ` — ${title}` : ''}.`;
     try {
       const made = await this.tl.brief({ key, title });
@@ -528,11 +695,14 @@ class TasksService {
     } catch (error) {
       this.log(`[tasks] brief for ${key}: ${error.message}`);
     }
-    return [
+    const lines = [
       text,
       '',
       `This session is in a worktree of its own, on the branch ${branch}, made for this task. Commit here. When the work is ready, push the branch and open the pull request from it, with ${key} in its title: the task moves on the board when the pull request is opened and when it is merged.`,
-    ].join('\n');
+    ];
+    if (String(extra.project ?? '').trim()) lines.push('', 'How work is done on this project:', String(extra.project).trim());
+    if (String(extra.task ?? '').trim()) lines.push('', 'For this task in particular:', String(extra.task).trim());
+    return lines.join('\n');
   }
 
   /** The session opened for a started task. */
@@ -696,6 +866,14 @@ class TasksService {
       board: () => this.board(args),
       personal: () => this.personal(args),
       task: () => this.task(args),
+      detail: () => this.detail(args),
+      instructions: () => this.instructions(args),
+      comment: () => this.comment(args),
+      update: () => this.update(args),
+      assign: () => this.assign(args),
+      assignable: () => this.assignable(args),
+      create: () => this.create(args),
+      watch: () => this.watch(args),
       configure: () => this.configure(args),
       pickRepo: () => this.pickRepo(args),
       move: () => this.move(args),
