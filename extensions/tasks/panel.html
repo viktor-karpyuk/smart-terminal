@@ -316,7 +316,8 @@
     call('state').then(function (s) {
       state.connected = s.connected;
       if (!s.connected) { render(); return; }
-      return call('spaces').then(function (r) {
+      return call('spaces').catch(function (e) { state.spacesError = e.message; throw e; }).then(function (r) {
+        state.spacesError = '';
         state.spaces = r.spaces || []; state.personal = Boolean(r.personal);
         var before = kept();
         if (before) state.mine = Boolean(before.mine);
@@ -337,7 +338,11 @@
     return p.then(function (b) {
       if (state.where !== asked) return;
       state.board = b; state.error = '';
-    }).catch(function (e) { state.error = e.message; })
+    }).catch(function (e) {
+      state.error = e.message;
+      // Told to slow down: the board is not read again by itself for a while.
+      if (/too many|demasiadas|rate|429/i.test(e.message)) state.quietUntil = Date.now() + 5 * 60000;
+    })
       .then(function () { state.loading = false; render(); });
   }
 
@@ -422,6 +427,7 @@
   }
 
   function boardHtml() {
+    if (!state.where && state.spacesError) return '<div class="empty"><div class="mark">' + ICON.board + '</div><h2>Timelogbook did not answer</h2><p class="dim">' + esc(state.spacesError) + '</p><button class="btn" id="retry">Try again</button></div>';
     if (!state.where) return '<div class="empty"><div class="mark">' + ICON.board + '</div><h2>No boards yet</h2><p class="dim">You are on no project with a task board, and Timelogbook offers no to-dos to this key.</p></div>';
     var b = state.board;
     if (!b) return '<div class="board"></div>';
@@ -897,6 +903,7 @@
   // Read again while it is being looked at; hidden, nothing is asked of Timelogbook.
   setInterval(function () {
     if (!state.showing || document.hidden || state.tab !== 'board' || state.loading || state.dragKey || state.adding !== null) return;
+    if (state.quietUntil && Date.now() < state.quietUntil) return;
     if (state.connected) loadBoard();
   }, 60000);
 

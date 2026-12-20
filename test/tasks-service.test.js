@@ -143,7 +143,8 @@ test('Start puts the task on the person, in progress, on a worktree of its own',
   assert.strictEqual(r.branch, 'KBK-12-fix-the-login-page');
   assert.ok(fs.existsSync(r.cwd));
   assert.strictEqual(execFileSync('git', ['branch', '--show-current'], { cwd: r.cwd }).toString().trim(), r.branch);
-  assert.match(r.brief, /Brief of KBK-12/);
+  assert.match(r.brief, /task KBK-12 — Fix the login page/);
+  assert.doesNotMatch(r.brief, /"version"|allowedStatuses/);
   assert.match(r.brief, /KBK-12-fix-the-login-page/);
   assert.deepStrictEqual(timelogbook.tasks['KBK-12'].assignee, { id: 'person-me' });
   assert.strictEqual(timelogbook.tasks['KBK-12'].status.id, 'doing');

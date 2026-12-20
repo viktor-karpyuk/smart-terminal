@@ -305,19 +305,41 @@ class TasksService {
     }
     const columns = board.columns ?? [];
     const sprintId = board.sprint?.id ?? null;
-    const filled = await Promise.all(
-      columns.map(async (column) => {
-        const statusId = (column.statuses ?? []).map((s) => s.id);
-        if (!statusId.length) return { ...column, tasks: [] };
-        const args = { ...where, statusId, size: 50, ...(sprintId && !kanban ? { sprintId } : {}), ...(mine ? { mine: true } : {}), ...(q ? { q } : {}) };
+    /*
+     * One search for the whole board, shared out by status — not one per column.
+     * A board of eight columns read every minute was eight calls a minute per
+     * window, and Timelogbook answers that with "too many calls".
+     */
+    const statusIds = [...new Set(columns.flatMap((column) => (column.statuses ?? []).map((st) => st.id)))];
+    const found = [];
+    let more = false;
+    let failed = null;
+    if (statusIds.length) {
+      const args = { ...where, statusId: statusIds, size: 100, ...(sprintId && !kanban ? { sprintId } : {}), ...(mine ? { mine: true } : {}), ...(q ? { q } : {}) };
+      for (let page = 0; page < 3; page += 1) {
         try {
-          const found = await this.ask('tasks_search_tasks', args);
-          return { ...column, tasks: (found.items ?? []).map((task) => this.decorate(task)), more: Boolean(found.page?.hasMore) };
+          const answer = await this.ask('tasks_search_tasks', { ...args, page });
+          found.push(...(answer.items ?? []));
+          more = Boolean(answer.page?.hasMore);
+          if (!more) break;
         } catch (error) {
-          return { ...column, tasks: [], error: error.message };
+          failed = error;
+          break;
         }
-      }),
-    );
+      }
+      if (failed && !found.length) throw failed;
+    }
+    const byStatus = new Map();
+    for (const task of found) {
+      const id = task.status?.id;
+      if (!byStatus.has(id)) byStatus.set(id, []);
+      byStatus.get(id).push(this.decorate(task));
+    }
+    const filled = columns.map((column) => ({
+      ...column,
+      tasks: (column.statuses ?? []).flatMap((st) => byStatus.get(st.id) ?? []),
+      more: more && (column.total ?? 0) > (column.statuses ?? []).reduce((n, st) => n + (byStatus.get(st.id)?.length ?? 0), 0),
+    }));
     this.remember(projectId, columns);
     // Which kind of status each column is — not started, working, done — from the tasks in it, or from before.
     const data = this.store.get();
@@ -791,22 +813,62 @@ class TasksService {
     return 'HEAD';
   }
 
+  /**
+   * What the session is handed: the task as a person would read it — not the
+   * tool's JSON — then where it is working and what the person added.
+   */
   async brief(key, title, branch, extra = {}) {
-    let text = `I am working on the Timelogbook task ${key}${title ? ` — ${title}` : ''}.`;
+    const personal = isPersonal(key);
+    const lines = [];
     try {
-      const made = await this.tl.brief({ key, title });
-      if (made?.text) text = made.text;
+      const task = await this.ask(personal ? 'me_get_task' : 'tasks_get_task', { key });
+      const [comments, subtasks] = personal
+        ? [{ items: [] }, { items: [] }]
+        : await Promise.all([
+            this.ask('tasks_list_comments', { key }).catch(() => ({ items: [] })),
+            task.subtasks?.total ? this.ask('tasks_list_subtasks', { key }).catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
+          ]);
+      lines.push(`I am working on the Timelogbook task ${key} — ${task.title ?? title ?? ''}.`, '');
+      const facts = [
+        task.type?.label && `Type: ${task.type.label}`,
+        task.status?.label && `Status: ${task.status.label}`,
+        task.priority?.label && `Priority: ${task.priority.label}`,
+        task.epic && `Epic: ${[task.epic.key, task.epic.title].filter(Boolean).join(' — ')}`,
+        task.parent && `Parent: ${task.parent}`,
+        task.sprint?.name && `Sprint: ${task.sprint.name}`,
+        task.labels?.length && `Labels: ${task.labels.join(', ')}`,
+        task.estimate && `Estimate: ${task.estimate}`,
+        task.storyPoints != null && `Story points: ${task.storyPoints}`,
+        task.dueDate && `Due: ${task.dueDate}`,
+        task.reporter && `Reported by: ${task.reporter}`,
+      ].filter(Boolean);
+      if (facts.length) lines.push(...facts.map((f) => `- ${f}`), '');
+      lines.push('## Description', '', String(task.description ?? '').trim() || '(none)', '');
+      const subs = subtasks.items ?? [];
+      if (subs.length) {
+        lines.push('## Subtasks', '');
+        for (const st of subs) lines.push(`- ${st.key} — ${st.title}${st.status?.label ? ` [${st.status.label}]` : ''}`);
+        lines.push('');
+      }
+      const said = (comments.items ?? []).slice(0, 10).reverse();
+      if (said.length) {
+        lines.push('## Comments (oldest first)', '');
+        for (const c of said) lines.push(`${c.by ?? 'Someone'}${c.at ? ` (${c.at})` : ''}: ${String(c.text ?? '').trim()}`, '');
+      }
     } catch (error) {
       this.log(`[tasks] brief for ${key}: ${error.message}`);
+      lines.push(`I am working on the Timelogbook task ${key}${title ? ` — ${title}` : ''}.`, '');
     }
-    const lines = [
-      text,
+    lines.push(
+      '## How to work',
       '',
       `This session is in a worktree of its own, on the branch ${branch}, made for this task. Commit here. When the work is ready, push the branch and open the pull request from it, with ${key} in its title: the task moves on the board when the pull request is opened and when it is merged.`,
-    ];
-    if (String(extra.project ?? '').trim()) lines.push('', 'How work is done on this project:', String(extra.project).trim());
-    if (String(extra.task ?? '').trim()) lines.push('', 'For this task in particular:', String(extra.task).trim());
-    return lines.join('\n');
+      this.tl?.claudeOn?.() ? 'You can read more from Timelogbook with the timelogbook MCP tools (the board, the sprint, linked tasks).' : null,
+      'Read the task, look at this repository, and tell me how you would approach it before changing anything.',
+    );
+    if (String(extra.project ?? '').trim()) lines.push('', '## How work is done on this project', '', String(extra.project).trim());
+    if (String(extra.task ?? '').trim()) lines.push('', '## For this task in particular', '', String(extra.task).trim());
+    return lines.filter((line) => line !== null).join('\n');
   }
 
   /** The session opened for a started task. */
