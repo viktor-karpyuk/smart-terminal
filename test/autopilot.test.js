@@ -262,3 +262,17 @@ test('the Return arrives separately from the text, or Claude never sends it', as
   h.auto.stop();
   assert.deepStrictEqual(h.sent[1], '\r');
 });
+
+test('a dialog laid out with cursor moves is still a dialog', () => {
+  // Claude Code's folder-trust question, byte for byte as it reaches the pty: no
+  // spaces between the words, only moves of the cursor.
+  const screen =
+    '\r\r\n\u001b[2GFiles\u001b[8Ghere\u001b[13Gcan\u001b[17Grun\u001b[21Gcode\u001b[26Gwithout\u001b[34Gasking.\r\r\n' +
+    '\u001b[2G\u001b]8;id=tq3bj3;https://code.claude.com/docs/en/permissions#project-allow-rules-and-workspace-trust\u0007' +
+    '\u001b[38;2;168;168;168mLearn more: https://code.claude.com/docs/en/permissions\u001b[39m\u001b]8;;\u0007\r\r\n\r\r\n' +
+    '\u001b[2G\u001b[38;2;177;185;249m\u276f\u001b[4GNo,\u001b[8Gexit\u001b[39m\r\r\n\u001b[4GYes,\u001b[9GI\u001b[11Gtrust\u001b[17Gthis\u001b[22Gfolder\r\r\n\r\r\n' +
+    '\u001b[2G\u001b[38;2;168;168;168menter\u001b[8Gto\u001b[11Gconfirm\u001b[19G\u00b7\u001b[21Gesc\u001b[25Gto\u001b[28Gcancel\u001b[39m\r\r\n\u001b[1C\u001b[4A\u001b[>0q\u001b[?u\u001b]7501;?\u0007\u001b[c';
+  assert.strictEqual(looksLikeADecision(screen), true);
+  // A numbered choice drawn the same way.
+  assert.strictEqual(looksLikeADecision('\u001b[2G\u276f\u001b[4G1.\u001b[7GYes\r\n\u001b[4G2.\u001b[7GNo'), true);
+});
