@@ -937,6 +937,8 @@ export interface IdeHandoffSession {
 
 /** What a window writes for the IDE window it is making: the project's panels, and the window around them. */
 export interface IdeOpenPayload {
+  /** A project's IDE (the default), or one extension view on its own. */
+  kind?: 'ide' | 'panel';
   root: string;
   layout: LayoutNode;
   activeLeaf: string;

@@ -1,6 +1,6 @@
 import { useState, memo } from 'react';
 import { ProjectBranchWidget } from './ProjectBranches';
-import { openInIdeWindow, useStore } from '../state/store';
+import { openInIdeWindow, openInPanelWindow, useStore } from '../state/store';
 import { leafOfTab } from '../state/layout';
 import { Popover } from './Popover';
 import { PANEL_MIME } from '../lib/drag';
@@ -243,6 +243,24 @@ function PanelTabView({
           }}
           title="Open in IDE Window (⌥⌘E) — this folder in a window of its own, with its files, edits and terminal"
           aria-label="Open in IDE window"
+        >
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="2" y="4.5" width="9.5" height="9" rx="1.2" />
+            <path d="M6 2.5h7.5V10M9 7l4.5-4.5" />
+          </svg>
+        </button>
+      )}
+      {/* An extension's view, out into a window of its own: a board on a second screen. */}
+      {panel.kind === 'extension' && window.api.windowKind === 'main' && (
+        <button
+          className="tab-min tab-ide"
+          onMouseDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            void openInPanelWindow(panelId);
+          }}
+          title="Open in a window of its own — on another screen; Back to the workbench brings it here again"
+          aria-label="Open in a window of its own"
         >
           <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
             <rect x="2" y="4.5" width="9.5" height="9" rx="1.2" />

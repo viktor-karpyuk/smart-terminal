@@ -1174,7 +1174,7 @@ interface Window {
       platform: string;
       windowId: string;
       /** The whole workbench, or one project in an IDE window of its own. */
-      windowKind: 'main' | 'ide';
+      windowKind: 'main' | 'ide' | 'panel';
       ideWindow: {
         open(payload: IdeOpenPayload): Promise<{ ok: boolean; focused?: boolean; windowId?: string; error?: string }>;
         giveBack(payload: { panels: Panel[]; buffers: EditorBuffer[]; sessions: IdeHandoffSession[] }): Promise<{ ok: boolean; error?: string }>;

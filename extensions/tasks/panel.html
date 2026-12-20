@@ -499,11 +499,12 @@
     h += '<div class="main-col top"><h2>' + esc(t.title) + '</h2>';
 
     // What a developer does with it, first.
-    h += '<div class="devbox"><div class="row">';
-    if (link && link.live) h += '<button class="btn primary" data-open="' + esc(link.sessionId) + '">' + ICON.term + 'Open its session</button>';
-    else if (!done) h += '<button class="btn go" data-start="' + esc(t.key) + '"' + (state.busy[t.key] ? ' disabled' : '') + '>' + ICON.play + (link ? 'Resume in a session' : 'Start in a session') + '</button>';
-    if (!d.personal && (!t.assignee || !t.assignee.id || (d.people && t.assignee.id !== d.people))) h += '<button class="btn" data-assignme="1">Assign to me</button>';
-    h += '</div>';
+    var actions = '<div class="row">';
+    if (link && link.live) actions += '<button class="btn primary" data-open="' + esc(link.sessionId) + '">' + ICON.term + 'Open its session</button>';
+    else if (!done) actions += '<button class="btn go" data-start="' + esc(t.key) + '"' + (state.busy[t.key] ? ' disabled' : '') + '>' + (state.busy[t.key] ? '<span class="spin"></span>' : ICON.play) + (link ? 'Resume in a session' : 'Start in a session') + '</button>';
+    if (!d.personal && (!t.assignee || !t.assignee.id || (d.people && t.assignee.id !== d.people))) actions += '<button class="btn" data-assignme="1">Assign to me</button>';
+    actions += '</div>';
+    h += '<div class="devbox">';
     if (link) {
       h += '<div class="row">' + ICON.branch + '<span class="mono">' + esc(link.branch) + '</span>' + (link.minutes ? '<span class="spacer"></span><span class="dim">' + ICON.clock + ' ' + hm(link.minutes) + ' effective</span>' : '') + '</div>';
       if (link.worktree) h += '<div class="row dim mono" style="font-size:11px">' + esc(link.worktree) + '</div>';
@@ -511,6 +512,15 @@
     h += '<label class="field"><span>Instructions for Claude <span class="faint">— added to what the session is handed on Start' + (d.projectPrompt ? ', after this board\'s own' : '') + '</span></span>'
       + '<textarea id="instructions" rows="3" placeholder="Anything the session should know or do: where to start, what not to touch, how to test it, which PR to base on…" style="font:inherit;font-size:12.5px;color:var(--text);background:var(--bg-input);border:1px solid var(--border);border-radius:8px;padding:8px 10px;resize:vertical">' + esc(d.instructions || '') + '</textarea></label>';
     if (link && link.live) h += '<div class="row"><button class="btn sm" id="sendInstructions">Send these to its session now</button></div>';
+    // Which repository, asked here the first time: the likely ones first, any folder at the end.
+    var ask = state.repoAsk && state.repoAsk.key === t.key ? state.repoAsk : null;
+    if (ask) {
+      h += '<div class="field"><span><b>Which repository is ' + esc(ask.project || 'this project') + '\'s work in?</b> <span class="faint">Asked once: every task of this board starts there.</span></span>'
+        + '<div class="row"><select id="repoPick" style="flex:1;min-width:0">';
+      (ask.repos || []).forEach(function (r, i) { h += '<option value="' + esc(r.path) + '"' + (i === 0 ? ' selected' : '') + '>' + esc(r.name) + (r.score && i < 3 ? '  ★' : '') + '  —  ' + esc(r.path) + '</option>'; });
+      if (!(ask.repos || []).length) h += '<option value="">No repository known yet</option>';
+      h += '</select></div><div class="row">' + ((ask.repos || []).length ? '<button class="btn go" id="useRepo">' + ICON.play + 'Use it and start</button>' : '') + '<button class="btn" id="otherRepo">Another folder…</button><button class="btn ghost" id="cancelRepo">Cancel</button></div></div>';
+    } else h += actions;
     h += '</div>';
 
     h += '</div><div class="side-col">';
@@ -676,12 +686,10 @@
     host.call('tasks.start', { key: key }).then(function (r) {
       if (r && r.ok === false) throw new Error(r.error || 'The task could not be started.');
       if (r && r.needsRepo) {
-        // Asked once, remembered for the project.
-        return call('pickRepo', { projectId: r.projectId, name: r.project }).then(function (p) {
-          delete state.busy[key];
-          if (!p.picked) { state.note = { text: 'Start needs the repository this project\'s work happens in.', action: 'pickRepo', label: 'Choose repository…', key: key }; return; }
-          return startTask(key);
-        });
+        // Asked once, in the task, and remembered for the project.
+        state.repoAsk = { key: key, projectId: r.projectId, project: r.project, repos: r.repos || [] };
+        if (state.open !== key) openTask(key);
+        return;
       }
       if (r && r.notes && r.notes.length) state.note = { text: r.notes.join(' ') };
       return loadBoard().then(refreshOpen);
@@ -745,6 +753,14 @@
     }
     else if (el.dataset.watch) call('watch', { key: state.open, on: true }).then(function () { say('You will get Timelogbook\'s notices about ' + state.open); }).catch(function (err) { say(err.message, true); });
     else if (el.id === 'sendComment') sendComment();
+    else if (el.id === 'useRepo' || el.id === 'otherRepo') {
+      var asking = state.repoAsk;
+      if (!asking) return;
+      var chosen = el.id === 'useRepo' ? ($('repoPick') && $('repoPick').value) : null;
+      var p = chosen ? call('configure', { projectId: asking.projectId, repo: chosen, name: asking.project }).then(function () { return { picked: true }; }) : call('pickRepo', { projectId: asking.projectId, name: asking.project });
+      p.then(function (r) { if (!r.picked) return; state.repoAsk = null; startTask(asking.key); }).catch(function (err) { say(err.message, true); }).then(render);
+    }
+    else if (el.id === 'cancelRepo') { state.repoAsk = null; render(); }
     else if (el.id === 'sendInstructions') {
       var text = ($('instructions') && $('instructions').value || '').trim();
       var lk = state.detail && state.detail.task && state.detail.task.link;

@@ -13,8 +13,10 @@ const windowId =
   process.argv.find((arg) => arg.startsWith('--smart-terminal-window='))?.split('=')[1] ?? 'main';
 
 /** What this window is: the whole workbench, or one project in an IDE window of its own. */
-const windowKind =
-  process.argv.find((arg) => arg.startsWith('--smart-terminal-window-kind='))?.split('=')[1] === 'ide' ? 'ide' : 'main';
+const windowKind = (() => {
+  const named = process.argv.find((arg) => arg.startsWith('--smart-terminal-window-kind='))?.split('=')[1];
+  return named === 'ide' || named === 'panel' ? named : 'main';
+})();
 
 contextBridge.exposeInMainWorld('api', {
   platform: process.platform,

@@ -1678,7 +1678,7 @@ function holdHandoff(windowId, handoff) {
 /** The workbench window last in front: where a project moved back from an IDE window goes. */
 let lastWorkbenchId = null;
 function lastWorkbenchWindow() {
-  const alive = (id) => id && windows.has(id) && !windows.get(id).isDestroyed() && windowKinds.get(id) !== 'ide';
+  const alive = (id) => id && windows.has(id) && !windows.get(id).isDestroyed() && windowKinds.get(id) === 'main';
   if (alive(lastWorkbenchId)) return lastWorkbenchId;
   return [...windows.keys()].find(alive) ?? null;
 }
@@ -1692,11 +1692,13 @@ function windowIdOf(event) {
 }
 
 function createWindow(windowId = randomUUID(), bounds = null, kind = 'main') {
-  const ide = kind === 'ide';
+  // A workbench, a project's IDE, or one panel — an extension's — taken out on its own.
+  const shown = kind === 'ide' || kind === 'panel' ? kind : 'main';
+  const ide = shown !== 'main';
   const win = new BrowserWindow({
     ...(bounds ?? {}),
-    width: bounds?.width ?? 1500,
-    height: bounds?.height ?? 950,
+    width: bounds?.width ?? (shown === 'panel' ? 1280 : 1500),
+    height: bounds?.height ?? (shown === 'panel' ? 860 : 950),
     minWidth: 820,
     minHeight: 520,
     show: false,
@@ -1712,7 +1714,7 @@ function createWindow(windowId = randomUUID(), bounds = null, kind = 'main') {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       // The renderer needs to know which workspace it is showing.
-      additionalArguments: [`--smart-terminal-window=${windowId}`, `--smart-terminal-window-kind=${ide ? 'ide' : 'main'}`],
+      additionalArguments: [`--smart-terminal-window=${windowId}`, `--smart-terminal-window-kind=${shown}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -1724,7 +1726,7 @@ function createWindow(windowId = randomUUID(), bounds = null, kind = 'main') {
   });
 
   windows.set(windowId, win);
-  windowKinds.set(windowId, ide ? 'ide' : 'main');
+  windowKinds.set(windowId, shown);
 
   /*
    * Put the window back where it was, and mean it.
@@ -4152,8 +4154,11 @@ function registerIpc() {
 
   ipcMain.handle('window:open-ide', (event, payload = {}) => {
     const from = windowIdOf(event);
-    if (!from || !payload.root || !Array.isArray(payload.panels) || !payload.panels.length) return { ok: false, error: 'Nothing to take out.' };
+    // One panel on its own — an extension's — or a project's IDE.
+    const kind = payload.kind === 'panel' ? 'panel' : 'ide';
+    if (!from || (kind === 'ide' && !payload.root) || !Array.isArray(payload.panels) || !payload.panels.length) return { ok: false, error: 'Nothing to take out.' };
     for (const [id, kind] of windowKinds) {
+      if (payload.kind === 'panel') break;
       if (kind !== 'ide' || id === from) continue;
       const stored = db.loadWorkspace(id);
       if ((stored?.panels ?? []).some((panel) => panel?.kind === 'files' && panel.root === payload.root)) {
@@ -4176,9 +4181,9 @@ function registerIpc() {
       panels: payload.panels,
       sections: [],
     });
-    db.setWindowKind(id, 'ide');
+    db.setWindowKind(id, kind);
     holdHandoff(id, { from, buffers: payload.buffers ?? [], sessions: payload.sessions ?? [] });
-    createWindow(id, payload.bounds ?? null, 'ide');
+    createWindow(id, payload.bounds ?? null, kind);
     return { ok: true, windowId: id };
   });
 
@@ -4472,6 +4477,17 @@ if (isPrimaryInstance) app.whenReady().then(() => {
       store: tasksStore(path.join(app.getPath('userData'), 'tasks.json')),
       // The same answers the worktree inventory keeps: gh, or the Code Reviewer's forge for the repository.
       pulls: async (root, branch) => (housekeeping?.pulls ? housekeeping.pulls.lookup(root, branch) : null),
+      // Where the person works: the folders of their sessions, newest first, and the Code Reviewer's checkouts.
+      knownFolders: () => {
+        if (!db?.db) return [];
+        const folders = db.db.prepare('SELECT start_cwd AS a, last_cwd AS b FROM sessions ORDER BY started_at DESC LIMIT 400').all().flatMap((row) => [row.b, row.a]);
+        try {
+          folders.push(...db.db.prepare('SELECT local_path AS p FROM cr_repo').all().map((row) => row.p));
+        } catch {
+          /* no Code Reviewer */
+        }
+        return folders.filter(Boolean);
+      },
       // Every pull request the Code Reviewer follows, open or closed, for the cards that name a task.
       knownPulls: () => {
         if (!reviewService || !db?.db) return [];
@@ -4733,7 +4749,7 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   drawMenu();
   // The Groups menu is the window in front's.
   app.on('browser-window-focus', (_event, win) => {
-    for (const [id, candidate] of windows) if (candidate === win && windowKinds.get(id) !== 'ide') lastWorkbenchId = id;
+    for (const [id, candidate] of windows) if (candidate === win && windowKinds.get(id) === 'main') lastWorkbenchId = id;
     drawMenuSoon();
   });
 

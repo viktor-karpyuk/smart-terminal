@@ -125,6 +125,38 @@ function shareMinute(active) {
   return Object.fromEntries(keys.map((key) => [key, share]));
 }
 
+/**
+ * The repository a folder is in: its own checkout, or — for a worktree, whose
+ * `.git` is a file pointing into the main one's — the main checkout, which is
+ * where a task's worktree should be made from.
+ */
+function repoRootOf(folder) {
+  let dir = String(folder ?? '');
+  if (!path.isAbsolute(dir)) return null;
+  for (let i = 0; i < 40 && dir && dir !== path.dirname(dir); i += 1) {
+    const dotGit = path.join(dir, '.git');
+    let stat = null;
+    try {
+      stat = fs.statSync(dotGit);
+    } catch {
+      /* not here */
+    }
+    if (stat?.isDirectory()) return dir;
+    if (stat?.isFile()) {
+      try {
+        const pointer = /gitdir:\s*(.+)/.exec(fs.readFileSync(dotGit, 'utf8'))?.[1]?.trim();
+        const main = pointer && /^(.*)[\\/]\.git[\\/]worktrees[\\/]/.exec(pointer)?.[1];
+        if (main && fs.existsSync(path.join(main, '.git'))) return main;
+      } catch {
+        /* unreadable */
+      }
+      return dir;
+    }
+    dir = path.dirname(dir);
+  }
+  return null;
+}
+
 function git(args, cwd, timeout = 60_000) {
   return new Promise((resolve) => {
     execFile('git', args, { cwd, timeout, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
@@ -171,11 +203,12 @@ class TasksService {
    * @param {(options:object) => Promise<string|null>} [deps.chooseFolder]
    * @param {typeof git} [deps.git]
    */
-  constructor({ timelogbook, store, pulls, knownPulls = () => [], sessions = () => [], idleSeconds = () => 0, locked = () => false, emit = () => {}, chooseFolder = async () => null, git: runGit = git, now = () => Date.now(), log = () => {} }) {
+  constructor({ timelogbook, store, pulls, knownPulls = () => [], knownFolders = () => [], sessions = () => [], idleSeconds = () => 0, locked = () => false, emit = () => {}, chooseFolder = async () => null, git: runGit = git, now = () => Date.now(), log = () => {} }) {
     this.tl = timelogbook;
     this.store = store;
     this.pulls = pulls;
     this.knownPulls = knownPulls;
+    this.knownFolders = knownFolders;
     this.prCache = null;
     this.sessions = sessions;
     this.idleSeconds = idleSeconds;
@@ -498,6 +531,33 @@ class TasksService {
     return { settings: this.settingsOf(projectId) };
   }
 
+  /**
+   * The repositories this project's work could be in, best guess first: every
+   * git repository a session worked in or the Code Reviewer follows, ranked by
+   * how much its name has of the project's — "TimeLogBook" finds timelog-ms and
+   * timelogbookapp before anything else.
+   */
+  repos({ name = '', prefix = '' } = {}) {
+    const roots = new Map();
+    for (const folder of this.knownFolders() ?? []) {
+      const root = repoRootOf(folder);
+      if (root && !roots.has(root)) roots.set(root, { path: root, name: path.basename(root) });
+    }
+    const words = `${name} ${prefix}`.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 2);
+    const score = (repo) => {
+      const base = repo.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+      let points = 0;
+      for (const word of words) {
+        if (base.includes(word)) points += word.length * 2;
+        else if (word.length >= 4 && base.includes(word.slice(0, 4))) points += 3;
+      }
+      return points;
+    };
+    const ranked = [...roots.values()].map((repo) => ({ ...repo, score: score(repo) }));
+    ranked.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+    return { repos: ranked.slice(0, 60) };
+  }
+
   /** The folder a project's work happens in, picked by the person. */
   async pickRepo({ projectId, name = '' } = {}) {
     const folder = await this.chooseFolder({ title: `The repository for ${name || 'this project'}` });
@@ -609,7 +669,10 @@ class TasksService {
     const task = await this.ask(personal ? 'me_get_task' : 'tasks_get_task', { key });
     const projectId = personal ? 'personal' : task.projectId;
     const settings = this.settingsOf(projectId);
-    if (!settings.repo) return { needsRepo: true, projectId, project: task.project?.name ?? task.projectName ?? '' };
+    if (!settings.repo) {
+      const project = task.project?.name ?? task.projectName ?? this.store.get().projects[projectId]?.name ?? '';
+      return { needsRepo: true, projectId, project, ...this.repos({ name: project, prefix: String(key).split('-')[0] }) };
+    }
 
     const notes = [];
     if (!personal) {
@@ -876,6 +939,7 @@ class TasksService {
       watch: () => this.watch(args),
       configure: () => this.configure(args),
       pickRepo: () => this.pickRepo(args),
+      repos: () => this.repos(args),
       move: () => this.move(args),
       setDone: () => this.setDone(args),
       begin: () => this.begin(args),
@@ -897,4 +961,4 @@ class TasksService {
   }
 }
 
-module.exports = { TasksService, fileStore, branchFor, targetFor, shareMinute, STAGES, isPersonal, AWAY_AFTER_SECONDS };
+module.exports = { TasksService, fileStore, branchFor, targetFor, shareMinute, repoRootOf, STAGES, isPersonal, AWAY_AFTER_SECONDS };
