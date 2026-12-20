@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { allTabs } from '../state/layout';
 import { moveBackToWorkbench, useStore } from '../state/store';
 import { ExtensionView } from './ExtensionView';
+import { PanelBoundary } from './PanelBoundary';
 
 /**
  * One extension view in a window of its own — a board or a cluster on a second
@@ -36,7 +37,9 @@ export function PanelWindow() {
       </header>
       <div className="pane-body panel-window-body">
         {panelId ? (
-          <ExtensionView panelId={panelId} showing />
+          <PanelBoundary name="This view">
+            <ExtensionView panelId={panelId} showing />
+          </PanelBoundary>
         ) : (
           <div className="panel-failed">Nothing here: it went back to the workbench.</div>
         )}
