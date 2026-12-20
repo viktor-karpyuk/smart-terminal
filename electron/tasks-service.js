@@ -283,14 +283,18 @@ class TasksService {
   }
 
   /** The person's task spaces: every project they are on, and the spaces without a project they were added to. */
-  async spaces() {
+  async spaces({ fresh = false } = {}) {
+    // Which boards the person has changes seldom; read every time, it was pages of calls on every open.
+    if (!fresh && this.spacesKept && this.now() - this.spacesKept.at < 10 * MINUTE) return this.spacesKept.answer;
     const rows = [];
     for (let page = 0; page < 10; page += 1) {
       const answer = await this.ask('tasks_list_spaces', { page, size: 20 });
       rows.push(...(answer.items ?? answer.rows ?? []));
       if (!answer.page?.hasMore && !(answer.page && (page + 1) * 20 < (answer.page.totalElements ?? 0))) break;
     }
-    return { spaces: rows, personal: this.hasTool('me_search_my_tasks') };
+    const answer = { spaces: rows, personal: this.hasTool('me_search_my_tasks') };
+    this.spacesKept = { at: this.now(), answer };
+    return answer;
   }
 
   /** One space's board: its columns in order, and the tasks in each. */
@@ -1028,7 +1032,7 @@ class TasksService {
   async call(name, args = {}) {
     const verbs = {
       state: () => this.state(),
-      spaces: () => this.spaces(),
+      spaces: () => this.spaces(args),
       board: () => this.board(args),
       personal: () => this.personal(args),
       task: () => this.task(args),

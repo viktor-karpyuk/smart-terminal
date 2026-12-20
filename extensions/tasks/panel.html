@@ -332,7 +332,7 @@
 
   function loadBoard() {
     if (!state.where) { render(); return Promise.resolve(); }
-    state.loading = true; render();
+    state.loading = true; state.loadedAt = Date.now(); render();
     var asked = state.where;
     var p = asked.projectId === PERSONAL ? call('personal', { q: state.q }) : call('board', { projectId: asked.projectId, spaceId: asked.spaceId, mine: state.mine, q: state.q });
     return p.then(function (b) {
@@ -743,7 +743,7 @@
       var waiting = state.note && state.note.key;
       call('pickRepo', { projectId: state.where.projectId, name: '' }).then(function (r) { if (r.picked) { state.note = null; if (state.board) state.board.settings = r.settings; if (waiting) startTask(waiting); } }).catch(function (err) { say(err.message, true); }).then(render);
     }
-    else if (el.id === 'refresh') { loadBoard(); refreshOpen(); }
+    else if (el.id === 'refresh') { call('spaces', { fresh: true }).then(function (r) { state.spaces = r.spaces || state.spaces; }).catch(function () {}); loadBoard(); refreshOpen(); }
     else if (el.id === 'settings') { state.settingsOpen = !state.settingsOpen; state.open = null; render(); }
     else if (el.id === 'fullView') { state.full = !state.full; render(); }
     else if (el.id === 'closeDrawer') { state.full = false; state.open = null; state.detail = null; state.people = null; render(); }
@@ -904,8 +904,10 @@
   setInterval(function () {
     if (!state.showing || document.hidden || state.tab !== 'board' || state.loading || state.dragKey || state.adding !== null) return;
     if (state.quietUntil && Date.now() < state.quietUntil) return;
+    // Every call counts against the key's 60 a minute, which Claude sessions share.
+    if (state.loadedAt && Date.now() - state.loadedAt < 30000) return;
     if (state.connected) loadBoard();
-  }, 60000);
+  }, 180000);
 
   host.on('showing', function (payload) {
     var was = state.showing;
