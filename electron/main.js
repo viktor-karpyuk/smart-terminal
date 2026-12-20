@@ -112,6 +112,7 @@ const { RdbService } = require('./rdb-service');
 const { PfService } = require('./pf-service');
 const { JenkinsMcp } = require('./jenkins-mcp');
 const { TimelogbookService } = require('./timelogbook-service');
+const { TasksService, fileStore: tasksStore } = require('./tasks-service');
 const { KubrikService } = require('./kubrik-service');
 const { ForgeMcp } = require('./forge-mcp');
 const { SessionSecrets } = require('./session-secrets');
@@ -410,6 +411,8 @@ let jenkinsMcp = null;
 let forgeMcp = null;
 /** Timelogbook v4: the address and the API key, and the verbs its panel and Claude sessions may call. */
 let timelogbookService = null;
+/** Tasks: the person's Timelogbook boards, worked from here, over the Timelogbook connection. */
+let tasksService = null;
 /** Kubrik OS (kubrik.io): the same kind of door, to the ERP's MCP gateway. */
 let kubrikService = null;
 /** The native yes-or-no every tool that acts outward goes through; set once messaging starts. */
@@ -3686,6 +3689,10 @@ function registerIpc() {
   });
 
   /** Timelogbook: the same single door. The key never crosses it. */
+  ipcMain.handle('tasks:call', async (_e, { name, args } = {}) => {
+    if (!tasksService) return { ok: false, error: 'Tasks is not running: Timelogbook could not start.' };
+    return tasksService.call(String(name ?? ''), args ?? {});
+  });
   ipcMain.handle('timelogbook:call', async (_e, { name, args } = {}) => {
     if (!timelogbookService) return { ok: false, error: 'Timelogbook is not running.' };
     return timelogbookService.call(String(name ?? ''), args ?? {});
@@ -4459,6 +4466,24 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   jenkinsService = createJenkinsService();
   jenkinsService?.start();
   timelogbookService = createTimelogbookService();
+  if (timelogbookService) {
+    tasksService = new TasksService({
+      timelogbook: timelogbookService,
+      store: tasksStore(path.join(app.getPath('userData'), 'tasks.json')),
+      // The same answers the worktree inventory keeps: gh, or the Code Reviewer's forge for the repository.
+      pulls: async (root, branch) => (housekeeping?.pulls ? housekeeping.pulls.lookup(root, branch) : null),
+      sessions: () => [...liveSessions].map((id) => ({ id, lastOutputAt: lastOutputBySession.get(id) ?? null, lastTypedAt: db?.getSession(id)?.lastWorkedAt ?? null })),
+      idleSeconds: () => powerMonitor.getSystemIdleTime(),
+      locked: () => screenLocked,
+      emit: (event) => send('tasks:event', event),
+      chooseFolder: async ({ title }) => {
+        const picked = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow() ?? undefined, { title, properties: ['openDirectory'] });
+        return picked.canceled ? null : picked.filePaths[0] ?? null;
+      },
+      log: (line) => console.log(line),
+    });
+    tasksService.start();
+  }
   kubrikService = createKubrikService();
   // Connections that nobody is using are let go on a clock of its own.
   rdbService = createRdbService();
@@ -5495,6 +5520,7 @@ app.on('will-quit', () => {
   // Nothing is left in the background class by an app that is gone.
   resourceGovernor?.stop();
   jenkinsService?.stop();
+  tasksService?.stop();
   // Open connections are closed rather than left for each server to time out.
   rdbService?.stop();
   orgService?.stop();

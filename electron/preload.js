@@ -411,6 +411,10 @@ contextBridge.exposeInMainWorld('api', {
   },
 
   /** Timelogbook v4: one door, and one event for "the connection changed, read it again". */
+  taskBoard: {
+    call: (name, args) => ipcRenderer.invoke('tasks:call', { name, args }),
+    onEvent: (handler) => on('tasks:event', handler),
+  },
   timelogbook: {
     call: (name, args) => ipcRenderer.invoke('timelogbook:call', { name, args }),
     onEvent: (handler) => on('timelogbook:event', handler),

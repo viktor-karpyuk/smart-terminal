@@ -1,0 +1,438 @@
+<style>
+  body { overflow: hidden; }
+  .shell { display: flex; flex-direction: column; height: 100vh; }
+  .bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .bar h1 { font-size: 14px; margin: 0 6px 0 0; font-weight: 600; }
+  .spacer { flex: 1; }
+  .dim { color: var(--text-dim); } .faint { color: var(--text-faint); } .small { font-size: 11px; } .bad { color: var(--danger); } .ok { color: var(--ok); }
+  .btn { font: inherit; font-size: 12px; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; background: var(--bg-elevated); cursor: pointer; white-space: nowrap; }
+  .btn:hover:not([disabled]) { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent, var(--bg)); font-weight: 600; }
+  .btn.quiet { border-color: transparent; background: none; color: var(--text-dim); }
+  .btn.is-on { border-color: var(--accent); color: var(--text); }
+  .btn.small { font-size: 11px; padding: 2px 8px; }
+  .btn[disabled] { opacity: .5; cursor: default; }
+  select, input[type="text"] { font: inherit; font-size: 12px; color: var(--text); background: var(--bg-input); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; }
+  select:focus, input:focus { outline: none; border-color: var(--accent); }
+  label.check { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; }
+  .tabs { display: flex; gap: 2px; }
+  .tab { font: inherit; font-size: 12px; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--text-dim); padding: 4px 8px; cursor: pointer; }
+  .tab.is-on { color: var(--text); border-bottom-color: var(--accent); }
+  .main { flex: 1; min-height: 0; display: flex; }
+  .board { flex: 1; min-width: 0; display: flex; gap: 10px; padding: 12px 14px; overflow-x: auto; overflow-y: hidden; }
+  .col { flex: 0 0 272px; display: flex; flex-direction: column; min-height: 0; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; }
+  .col.drop { border-color: var(--accent); }
+  .col-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--text-dim); font-weight: 600; }
+  .col-head .n { font-weight: 400; color: var(--text-faint); }
+  .col-head .wip { color: var(--danger); text-transform: none; letter-spacing: 0; }
+  .cards { flex: 1; overflow-y: auto; padding: 0 8px 8px; display: grid; gap: 6px; align-content: start; }
+  .card { border: 1px solid var(--border); border-radius: 6px; padding: 8px 9px; background: var(--bg-elevated); display: grid; gap: 5px; cursor: grab; }
+  .card:hover { border-color: var(--text-faint); }
+  .card.dragging { opacity: .45; }
+  .card.mine-live { border-left: 3px solid var(--ok); }
+  .card .top { display: flex; gap: 6px; align-items: baseline; }
+  .card .key { font-family: var(--font-mono, ui-monospace, Menlo, monospace); font-size: 11px; color: var(--text-dim); }
+  .card .title { font-size: 12.5px; line-height: 1.35; overflow-wrap: anywhere; }
+  .card .meta { display: flex; gap: 6px; flex-wrap: wrap; font-size: 10.5px; color: var(--text-dim); align-items: center; }
+  .card .acts { display: flex; gap: 4px; align-items: center; }
+  .pill { font-size: 10px; padding: 0 6px; border-radius: 99px; border: 1px solid var(--border); color: var(--text-dim); white-space: nowrap; }
+  .pill.high { color: var(--danger); border-color: var(--danger); }
+  .pill.live { color: var(--ok); border-color: var(--ok); }
+  .pill.pr { color: var(--accent); border-color: var(--accent); }
+  .suggest { font-size: 11px; border: 1px dashed var(--accent); border-radius: 5px; padding: 5px 7px; display: grid; gap: 4px; }
+  .empty { padding: 24px; display: grid; gap: 10px; max-width: 560px; }
+  .flash { margin: 8px 14px 0; padding: 7px 11px; border-radius: 6px; font-size: 12px; background: var(--bg-elevated); border: 1px solid var(--border); }
+  .flash.bad { border-color: var(--danger); color: var(--danger); }
+  .side { flex: 0 0 340px; border-left: 1px solid var(--border); padding: 14px; overflow-y: auto; display: grid; gap: 12px; align-content: start; font-size: 12px; }
+  .side h2 { font-size: 11px; margin: 0; text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); font-weight: 600; }
+  .field { display: grid; gap: 4px; }
+  .field > span { color: var(--text-dim); }
+  .path { font-family: var(--font-mono, ui-monospace, Menlo, monospace); font-size: 11.5px; overflow-wrap: anywhere; }
+  .page { flex: 1; overflow: auto; padding: 14px; display: grid; gap: 12px; align-content: start; }
+  table.week { border-collapse: collapse; font-size: 12px; }
+  table.week th, table.week td { padding: 5px 9px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+  table.week th:first-child, table.week td:first-child { text-align: left; }
+  table.week .loaded { color: var(--ok); }
+  .sprint { font-size: 11.5px; color: var(--text-dim); }
+</style>
+<div class="shell" id="shell"><p class="dim" style="padding:14px">Loading…</p></div>
+<script>
+  /*
+   * Tasks. The app holds the Timelogbook connection and everything this panel
+   * cannot know by itself — which repository a project's work happens in, which
+   * session works on which task, what became of its pull request, how much time
+   * went into it. The panel asks for verbs (`tasks.*`); `tasks.start` opens the
+   * session, which only the app can do.
+   */
+  var PERSONAL = 'personal';
+  var state = {
+    connected: null, error: '', note: '', tab: 'board',
+    spaces: null, personal: false, where: null,
+    board: null, loading: false, mine: false, q: '',
+    settingsOpen: false, busy: {}, links: [],
+    week: null, weekDate: null, questions: [], picked: {}, loadResults: null,
+    showing: true, dragKey: null,
+  };
+  var $ = function (id) { return document.getElementById(id); };
+  function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; }); }
+  function call(name, args) {
+    return host.call('tasks.' + name, args || {}).then(function (r) {
+      if (r && r.ok === false) throw Object.assign(new Error(r.error || 'Something went wrong.'), { code: r.code });
+      return r;
+    });
+  }
+  function say(text, bad) { host.emit('notify', { text: String(text).slice(0, 300), kind: bad ? 'bad' : 'ok' }); }
+  function hm(minutes) { var m = Math.round(minutes || 0); return Math.floor(m / 60) + ':' + String(m % 60).padStart(2, '0'); }
+  function keep() { try { localStorage.setItem('tasks.where', JSON.stringify({ where: state.where, mine: state.mine })); } catch (e) { /* private */ } }
+  function kept() { try { return JSON.parse(localStorage.getItem('tasks.where') || 'null'); } catch (e) { return null; } }
+
+  // --- loading ------------------------------------------------------------------------------------------
+
+  function start() {
+    call('state').then(function (s) {
+      state.connected = s.connected; state.links = s.links || [];
+      if (!s.connected) { render(); return; }
+      return call('spaces').then(function (r) {
+        state.spaces = r.spaces || []; state.personal = Boolean(r.personal);
+        var before = kept();
+        if (before) state.mine = Boolean(before.mine);
+        var still = before && before.where && (before.where.projectId === PERSONAL || state.spaces.some(function (s) { return s.projectId === before.where.projectId && (s.spaceId || null) === (before.where.spaceId || null); }));
+        state.where = still ? before.where : state.spaces.length ? { projectId: state.spaces[0].projectId, spaceId: state.spaces[0].spaceId || null } : state.personal ? { projectId: PERSONAL } : null;
+        return loadBoard();
+      });
+    }).catch(function (e) { state.error = e.message; }).then(render);
+  }
+
+  function loadBoard() {
+    if (!state.where) { render(); return Promise.resolve(); }
+    state.loading = true; render();
+    var asked = state.where;
+    var p = asked.projectId === PERSONAL ? call('personal', { q: state.q }) : call('board', { projectId: asked.projectId, spaceId: asked.spaceId, mine: state.mine, q: state.q });
+    return p.then(function (b) {
+      if (state.where !== asked) return;
+      state.board = b; state.error = '';
+    }).catch(function (e) { state.error = e.message; })
+      .then(function () { state.loading = false; render(); });
+  }
+
+  function loadWeek() {
+    return call('week', state.weekDate ? { date: state.weekDate } : {}).then(function (w) { state.week = w; })
+      .catch(function (e) { state.error = e.message; }).then(render);
+  }
+
+  // --- drawing ------------------------------------------------------------------------------------------
+
+  function spaceName(s) { return (s.project || '') + (s.space ? ' · ' + s.space : '') + (s.prefix ? ' (' + s.prefix + ')' : ''); }
+
+  function render() {
+    var root = $('shell');
+    if (state.connected === null && !state.error) { root.innerHTML = '<p class="dim" style="padding:14px">Loading…</p>'; return; }
+    if (state.connected === false) {
+      root.innerHTML = '<div class="empty"><h1 style="font-size:15px;margin:0">Tasks</h1>'
+        + '<p>Tasks works through your Timelogbook connection, and Timelogbook is not connected yet.</p>'
+        + '<p class="dim">Open the <b>Timelogbook</b> extension, paste your API key (Timelogbook → Profile → API keys) and your Timelogbook address. Your boards show up here as soon as it is connected.</p>'
+        + '<div><button class="btn" id="retry">Try again</button></div></div>';
+      return;
+    }
+    var h = '<div class="bar"><h1>Tasks</h1><div class="tabs">'
+      + '<button class="tab' + (state.tab === 'board' ? ' is-on' : '') + '" data-tab="board">Board</button>'
+      + '<button class="tab' + (state.tab === 'hours' ? ' is-on' : '') + '" data-tab="hours">Hours</button></div>';
+    if (state.tab === 'board') {
+      h += '<select id="where" title="Board">';
+      (state.spaces || []).forEach(function (s, i) {
+        var on = state.where && state.where.projectId === s.projectId && (state.where.spaceId || null) === (s.spaceId || null);
+        h += '<option value="' + i + '"' + (on ? ' selected' : '') + '>' + esc(spaceName(s)) + (s.myOpenTasks ? ' — ' + esc(s.myOpenTasks) + ' mine' : '') + '</option>';
+      });
+      if (state.personal) h += '<option value="personal"' + (state.where && state.where.projectId === PERSONAL ? ' selected' : '') + '>My to-dos</option>';
+      h += '</select>';
+      if (!isPersonal()) h += '<label class="check"><input type="checkbox" id="mine"' + (state.mine ? ' checked' : '') + '> Only mine</label>';
+      h += '<input type="text" id="q" placeholder="Search…" value="' + esc(state.q) + '" style="width:150px">'
+        + '<span class="spacer"></span>'
+        + (state.loading ? '<span class="small dim">Loading…</span>' : '')
+        + '<button class="btn quiet" id="refresh" title="Read the board again">↻</button>'
+        + '<button class="btn' + (state.settingsOpen ? ' is-on' : '') + '" id="settings" title="Where this board\'s work happens, and how its tasks move">Settings</button>';
+    } else {
+      h += '<span class="spacer"></span>';
+    }
+    h += '</div>';
+    if (state.error) h += '<div class="flash bad">' + esc(state.error) + '</div>';
+    if (state.note) h += '<div class="flash">' + esc(state.note) + '</div>';
+    h += '<div class="main">' + (state.tab === 'board' ? boardHtml() + (state.settingsOpen ? settingsHtml() : '') : hoursHtml()) + '</div>';
+    var scroll = document.querySelector('.board');
+    var left = scroll ? scroll.scrollLeft : 0;
+    root.innerHTML = h;
+    var after = document.querySelector('.board');
+    if (after) after.scrollLeft = left;
+  }
+
+  function isPersonal() { return state.where && state.where.projectId === PERSONAL; }
+
+  function boardHtml() {
+    if (!state.where) return '<div class="empty"><p>You are on no project with a task board, and Timelogbook offers no to-dos to this key.</p></div>';
+    var b = state.board;
+    if (!b) return '<div class="board"></div>';
+    var h = '<div style="flex:1;min-width:0;display:flex;flex-direction:column">';
+    if (b.sprint) h += '<div class="sprint" style="padding:8px 14px 0">Sprint <b>' + esc(b.sprint.name) + '</b>' + (b.sprint.endDate ? ' · ends ' + esc(b.sprint.endDate) : '') + (b.sprint.overdue ? ' · <span class="bad">overdue</span>' : '') + (b.sprint.goal ? ' · ' + esc(b.sprint.goal) : '') + '</div>';
+    else if (b.noActiveSprint) h += '<div class="sprint" style="padding:8px 14px 0">No active sprint: the board is empty until one starts.</div>';
+    h += '<div class="board">';
+    (b.columns || []).forEach(function (col, ci) {
+      var tasks = col.tasks || [];
+      h += '<div class="col" data-col="' + ci + '"><div class="col-head">' + esc(col.name) + ' <span class="n">' + esc(col.total != null ? col.total : tasks.length) + '</span>'
+        + (col.overWipLimit ? ' <span class="wip">over WIP ' + esc(col.wipLimit) + '</span>' : '') + '</div><div class="cards">';
+      if (col.error) h += '<div class="small bad">' + esc(col.error) + '</div>';
+      tasks.forEach(function (t) { h += cardHtml(t, col); });
+      if (col.more) h += '<div class="small faint">More in Timelogbook…</div>';
+      h += '</div></div>';
+    });
+    h += '</div></div>';
+    return h;
+  }
+
+  function cardHtml(t, col) {
+    var link = t.link || null;
+    var pri = t.priority && (t.priority.code || t.priority);
+    var high = /HIGH|URGENT|CRITICAL|HIGHEST/i.test(String(pri || ''));
+    var h = '<div class="card' + (link && link.live ? ' mine-live' : '') + '" draggable="' + (isPersonal() ? 'false' : 'true') + '" data-key="' + esc(t.key) + '">'
+      + '<div class="top"><span class="key">' + esc(t.key) + '</span>' + (t.type ? '<span class="pill">' + esc(t.type.label || t.type.code || t.type) + '</span>' : '') + '</div>'
+      + '<div class="title">' + esc(t.title) + '</div><div class="meta">';
+    if (pri) h += '<span class="pill' + (high ? ' high' : '') + '">' + esc(t.priority.label || String(pri).toLowerCase()) + '</span>';
+    if (t.assignee && t.assignee.name) h += '<span>' + esc(t.assignee.name) + '</span>';
+    if (t.subtasks) h += '<span>' + esc(t.subtasks.done) + '/' + esc(t.subtasks.total) + '</span>';
+    if (t.dueDate) h += '<span>due ' + esc(t.dueDate) + '</span>';
+    if (link) {
+      h += '<span class="pill' + (link.live ? ' live' : '') + '">' + (link.live ? 'session open' : 'session closed') + '</span>';
+      if (link.pr) h += '<span class="pill pr">PR ' + esc(link.pr.number != null ? '#' + link.pr.number : '') + ' ' + esc(String(link.pr.state || '').toLowerCase()) + '</span>';
+      if (link.minutes) h += '<span title="Effective time in its session">' + hm(link.minutes) + '</span>';
+    }
+    h += '</div>';
+    if (link && link.suggest) {
+      var why = link.suggest.stage === 'pr' ? 'Its pull request was opened.' : link.suggest.stage === 'merged' ? 'Its pull request was merged.' : 'Its pull request was closed without merging.';
+      h += '<div class="suggest"><span>' + esc(why) + ' Move it to <b>' + esc(link.suggest.label || link.suggest.to) + '</b>?</span><div class="acts">'
+        + '<button class="btn small primary" data-accept="' + esc(t.key) + '">Move</button><button class="btn small quiet" data-dismiss="' + esc(t.key) + '">Not now</button></div></div>';
+    }
+    h += '<div class="acts">';
+    if (link && link.live) h += '<button class="btn small" data-open="' + esc(link.sessionId) + '">Open session</button>';
+    else if (!t.closed) h += '<button class="btn small' + (link ? '' : ' primary') + '" data-start="' + esc(t.key) + '"' + (state.busy[t.key] ? ' disabled' : '') + '>' + (link ? 'Resume' : 'Start') + '</button>';
+    if (isPersonal()) h += '<button class="btn small quiet" data-done="' + esc(t.key) + '" data-to="' + (t.closed ? '0' : '1') + '">' + (t.closed ? 'Reopen' : 'Done') + '</button>';
+    if (link) h += '<span class="small faint" title="' + esc(link.branch) + '">' + esc(link.branch.length > 26 ? link.branch.slice(0, 25) + '…' : link.branch) + '</span>';
+    h += '</div></div>';
+    return h;
+  }
+
+  function settingsHtml() {
+    var s = (state.board && state.board.settings) || {};
+    var cols = (state.board && state.board.columns) || [];
+    var statuses = [];
+    cols.forEach(function (c) { (c.statuses || []).forEach(function (st) { statuses.push({ id: st.id, label: (st.label || c.name) + (c.statuses.length > 1 ? ' (' + c.name + ')' : '') }); }); });
+    function stageSelect(stage, label, hint) {
+      var v = (s.stages || {})[stage] || '';
+      var h = '<label class="field"><span>' + esc(label) + '</span><select data-stage="' + stage + '"><option value=""' + (!v ? ' selected' : '') + '>' + esc(hint) + '</option>'
+        + '<option value="none"' + (v === 'none' ? ' selected' : '') + '>Do not move it</option>';
+      statuses.forEach(function (st) { h += '<option value="' + esc(st.id) + '"' + (v === st.id ? ' selected' : '') + '>' + esc(st.label) + '</option>'; });
+      return h + '</select></label>';
+    }
+    var h = '<div class="side"><h2>This board</h2>'
+      + '<div class="field"><span>Repository its work happens in</span>'
+      + (s.repo ? '<div class="path">' + esc(s.repo) + '</div>' : '<div class="dim">None yet: Start asks for it the first time.</div>')
+      + '<div class="acts" style="display:flex;gap:6px"><button class="btn small" id="pickRepo">' + (s.repo ? 'Change…' : 'Choose…') + '</button>'
+      + (s.repo ? '<button class="btn small quiet" id="clearRepo">Clear</button>' : '') + '</div></div>'
+      + '<label class="field"><span>Branch a task starts from</span><input type="text" id="base" placeholder="the repository\'s default (origin/HEAD)" value="' + esc(s.base || '') + '"></label>';
+    if (!isPersonal()) {
+      h += '<label class="check"><input type="checkbox" id="autoMove"' + (s.autoMove ? ' checked' : '') + '> Move my tasks by themselves when their pull request changes</label>'
+        + '<p class="small dim" style="margin:0">On, a task you started here moves as its pull request is opened, merged or closed, and a comment on the task says why. Off, its card offers the move and you decide.</p>'
+        + '<h2>Where a task goes</h2>'
+        + stageSelect('start', 'On Start', 'Next column (from To do)')
+        + stageSelect('pr', 'Pull request opened', 'Next column')
+        + stageSelect('merged', 'Pull request merged', 'Next column')
+        + stageSelect('closed', 'Pull request closed without merging', 'Back to where Start puts it')
+        + '<p class="small dim" style="margin:0">The workflow still decides: a move it does not allow is not made, and you are told.</p>';
+    } else {
+      h += '<p class="small dim" style="margin:0">A to-do is marked done when its pull request is merged.</p>';
+    }
+    return h + '</div>';
+  }
+
+  function hoursHtml() {
+    var w = state.week;
+    var h = '<div class="page">';
+    if (!w) return h + '<p class="dim">Loading…</p></div>';
+    var days = w.days || [];
+    var byTask = {};
+    (w.rows || []).forEach(function (r) { (byTask[r.task] = byTask[r.task] || { title: r.title, days: {}, loaded: {} }); byTask[r.task].days[r.day] = r.human; byTask[r.task].loaded[r.day] = r.loaded; });
+    h += '<div style="display:flex;gap:8px;align-items:center"><button class="btn small" data-week="-7">‹</button><b>Week of ' + esc(days[0]) + '</b><button class="btn small" data-week="7">›</button>'
+      + '<span class="spacer"></span><button class="btn primary" id="loadWeek"' + ((w.rows || []).length && !state.busy.week ? '' : ' disabled') + '>Load into my Timelogbook draft</button></div>'
+      + '<p class="small dim" style="margin:0">Effective time: minutes you were at the computer with the task\'s session working or being typed into, shared when several task sessions worked at once. Loading puts it in your hours draft in Timelogbook, which nobody else sees; you review and send it there.</p>';
+    var keys = Object.keys(byTask);
+    if (!keys.length) h += '<p class="dim">No time on started tasks this week.</p>';
+    else {
+      h += '<table class="week"><tr><th>Task</th>';
+      days.forEach(function (d) { h += '<th>' + esc(new Date(d + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' })) + '</th>'; });
+      h += '<th>Total</th></tr>';
+      keys.forEach(function (k) {
+        var row = byTask[k]; var total = 0;
+        h += '<tr><td><span class="path">' + esc(k) + '</span> <span class="dim">' + esc(row.title) + '</span></td>';
+        days.forEach(function (d) { var m = row.days[d] || 0; total += m; h += '<td class="' + (m && row.loaded[d] === m ? 'loaded' : '') + '">' + (m ? hm(m) : '') + '</td>'; });
+        h += '<td><b>' + hm(total) + '</b></td></tr>';
+      });
+      h += '</table>';
+    }
+    (state.questions || []).forEach(function (q) {
+      h += '<div class="field"><span><b>' + esc(q.task) + '</b> — ' + esc(q.why) + '</span>';
+      if ((q.options || []).length) {
+        h += '<select data-pick="' + esc(q.task) + '"><option value="">Pick a timesheet…</option>';
+        q.options.forEach(function (o, i) { h += '<option value="' + i + '">' + esc((o.project ? o.project + ' · ' : '') + o.name) + '</option>'; });
+        h += '</select>';
+      }
+      h += '</div>';
+    });
+    (state.loadResults || []).forEach(function (r) {
+      h += '<div class="flash' + (r.status === 'refused' ? ' bad' : '') + '">' + esc(r.name || r.timesheetId) + ': ' + esc(r.status === 'loaded' ? 'loaded into your draft' : r.status === 'warnings' ? 'loaded, with warnings: ' + (r.warnings || []).concat(r.skipped || []).join('; ') : 'refused: ' + (r.error || '')) + '</div>';
+    });
+    return h + '</div>';
+  }
+
+  // --- acting -------------------------------------------------------------------------------------------
+
+  function startTask(key, btn) {
+    if (state.busy[key]) return;
+    state.busy[key] = true; state.note = ''; render();
+    host.call('tasks.start', { key: key }).then(function (r) {
+      if (r && r.ok === false) throw new Error(r.error || 'The task could not be started.');
+      if (r && r.needsRepo) {
+        // Asked once, remembered for the project.
+        return call('pickRepo', { projectId: r.projectId, name: r.project }).then(function (p) {
+          if (!p.picked) { state.note = 'Start needs the repository this project\'s work happens in. Pick it, or set it in Settings.'; return; }
+          delete state.busy[key];
+          return startTask(key);
+        });
+      }
+      if (r && r.notes && r.notes.length) state.note = r.notes.join(' ');
+      return loadBoard();
+    }).catch(function (e) { say(e.message, true); })
+      .then(function () { delete state.busy[key]; render(); });
+  }
+
+  function save(change) {
+    var projectId = state.where.projectId;
+    return call('configure', Object.assign({ projectId: projectId }, change)).then(function (r) {
+      if (state.board) state.board.settings = r.settings;
+    }).catch(function (e) { say(e.message, true); }).then(render);
+  }
+
+  document.addEventListener('click', function (e) {
+    var el = e.target.closest('button');
+    if (!el) return;
+    if (el.id === 'retry') { state.connected = null; render(); start(); }
+    else if (el.dataset.tab) {
+      state.tab = el.dataset.tab;
+      if (state.tab === 'hours') loadWeek(); else render();
+    }
+    else if (el.id === 'refresh') loadBoard();
+    else if (el.id === 'settings') { state.settingsOpen = !state.settingsOpen; render(); }
+    else if (el.dataset.start) startTask(el.dataset.start, el);
+    else if (el.dataset.open) host.call('tasks.openSession', { sessionId: el.dataset.open }).then(function (r) { if (r && r.ok === false) { say(r.error, true); loadBoard(); } });
+    else if (el.dataset.accept) call('accept', { key: el.dataset.accept }).then(function (r) { if (!r.moved) say(r.error || 'Timelogbook did not allow that move.', true); }).catch(function (err) { say(err.message, true); }).then(loadBoard);
+    else if (el.dataset.dismiss) call('dismiss', { key: el.dataset.dismiss }).then(loadBoard);
+    else if (el.dataset.done) call('setDone', { key: el.dataset.done, done: el.dataset.to === '1' }).catch(function (err) { say(err.message, true); }).then(loadBoard);
+    else if (el.id === 'pickRepo') {
+      var s = state.spaces && state.spaces.find(function (x) { return x.projectId === state.where.projectId; });
+      call('pickRepo', { projectId: state.where.projectId, name: s ? s.project : 'my to-dos' }).then(function (r) { if (r.picked && state.board) state.board.settings = r.settings; }).catch(function (err) { say(err.message, true); }).then(render);
+    }
+    else if (el.id === 'clearRepo') save({ repo: null });
+    else if (el.dataset.week) {
+      var base = new Date(((state.week && state.week.days[0]) || new Date().toISOString().slice(0, 10)) + 'T12:00:00');
+      base.setDate(base.getDate() + Number(el.dataset.week));
+      state.weekDate = base.toISOString().slice(0, 10); state.loadResults = null; state.questions = []; loadWeek();
+    }
+    else if (el.id === 'loadWeek') {
+      state.busy.week = true; render();
+      call('loadWeek', { date: state.weekDate || undefined, picked: state.picked }).then(function (r) {
+        state.loadResults = r.results || []; state.questions = r.questions || [];
+        if (!state.loadResults.length && !state.questions.length) say('Nothing to load.');
+        return loadWeek();
+      }).catch(function (err) { say(err.message, true); }).then(function () { delete state.busy.week; render(); });
+    }
+  });
+
+  document.addEventListener('change', function (e) {
+    var el = e.target;
+    if (el.id === 'where') {
+      if (el.value === 'personal') state.where = { projectId: PERSONAL };
+      else { var s = state.spaces[Number(el.value)]; state.where = { projectId: s.projectId, spaceId: s.spaceId || null }; }
+      state.board = null; keep(); loadBoard();
+    } else if (el.id === 'mine') { state.mine = el.checked; keep(); loadBoard(); }
+    else if (el.id === 'autoMove') save({ autoMove: el.checked });
+    else if (el.id === 'base') save({ base: el.value.trim() });
+    else if (el.dataset.stage) {
+      var stages = Object.assign({}, (state.board && state.board.settings && state.board.settings.stages) || {});
+      if (el.value) stages[el.dataset.stage] = el.value; else delete stages[el.dataset.stage];
+      save({ stages: stages });
+    } else if (el.dataset.pick) {
+      var q = (state.questions || []).find(function (x) { return x.task === el.dataset.pick; });
+      var o = q && q.options[Number(el.value)];
+      if (o) state.picked[q.task] = { projectId: o.projectId, timesheetId: o.timesheetId, name: (o.project ? o.project + ' · ' : '') + o.name };
+    }
+  });
+
+  var typing = null;
+  document.addEventListener('input', function (e) {
+    if (e.target.id !== 'q') return;
+    state.q = e.target.value;
+    clearTimeout(typing);
+    typing = setTimeout(function () { loadBoard().then(function () { var q = $('q'); if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); } }); }, 350);
+  });
+
+  // Dragging a card to another column moves it, through the workflow's own rules.
+  document.addEventListener('dragstart', function (e) {
+    var card = e.target.closest && e.target.closest('.card');
+    if (!card) return;
+    state.dragKey = card.dataset.key; card.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', card.dataset.key);
+  });
+  document.addEventListener('dragend', function () {
+    state.dragKey = null;
+    document.querySelectorAll('.dragging, .col.drop').forEach(function (n) { n.classList.remove('dragging'); n.classList.remove('drop'); });
+  });
+  document.addEventListener('dragover', function (e) {
+    var col = e.target.closest && e.target.closest('.col');
+    if (!col || !state.dragKey) return;
+    e.preventDefault();
+    document.querySelectorAll('.col.drop').forEach(function (n) { if (n !== col) n.classList.remove('drop'); });
+    col.classList.add('drop');
+  });
+  document.addEventListener('drop', function (e) {
+    var col = e.target.closest && e.target.closest('.col');
+    if (!col || !state.dragKey) return;
+    e.preventDefault();
+    var key = state.dragKey;
+    var target = state.board.columns[Number(col.dataset.col)];
+    var statusId = target && target.statuses && target.statuses[0] && target.statuses[0].id;
+    if (!statusId) return;
+    var from = state.board.columns.find(function (c) { return (c.tasks || []).some(function (t) { return t.key === key; }); });
+    if (from === target) return;
+    call('move', { key: key, statusId: statusId }).then(function () { say(key + ' → ' + target.name); })
+      .catch(function (err) { say(err.message, true); }).then(loadBoard);
+  });
+
+  // Read again while it is being looked at; hidden, nothing is asked of Timelogbook.
+  setInterval(function () {
+    if (!state.showing || document.hidden || state.tab !== 'board' || state.loading || state.dragKey) return;
+    if (state.connected) loadBoard();
+  }, 60000);
+
+  host.on('showing', function (payload) {
+    var was = state.showing;
+    state.showing = !payload || payload.showing !== false;
+    if (state.showing && !was && state.connected) loadBoard();
+  });
+  host.on('tasks', function (event) {
+    if (!event) return;
+    if (event.type === 'followed' && event.moved) say(event.key + ' moved to ' + (event.label || event.to) + ' (' + (event.stage === 'pr' ? 'pull request opened' : event.stage === 'merged' ? 'pull request merged' : 'pull request closed') + ')');
+    if (event.type === 'followed' && event.why === 'not-allowed') say(event.key + ': ' + (event.error || 'the workflow did not allow that move'), true);
+    if (state.connected && state.showing && state.tab === 'board') loadBoard();
+  });
+  host.on('timelogbook', function () { start(); });
+  host.on('context', function () { if (state.connected === null) start(); });
+  host.ready();
+</script>

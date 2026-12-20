@@ -1729,7 +1729,7 @@ function LauncherButton({ viewId, title, icon }: { viewId: string; title: string
       aria-pressed={showing}
       onClick={() => useStore.getState().launchExtensionView(viewId)}
     >
-      {icon === 'review' ? <ReviewIcon /> : icon === 'teams' ? <TeamsIcon /> : icon === 'send' ? <SendIcon /> : icon === 'jenkins' ? <JenkinsIcon /> : icon === 'remote' ? <RemoteIcon /> : icon === 'timelogbook' ? <TimelogbookIcon /> : icon === 'kubrik' ? <KubrikIcon /> : icon === 'database' ? <DatabaseIcon /> : icon === 'forward' ? <ForwardIcon /> : icon === 'org' ? <OrgIcon /> : icon === 'team' ? <TeamIcon /> : <ExtensionsIcon />}
+      {icon === 'review' ? <ReviewIcon /> : icon === 'teams' ? <TeamsIcon /> : icon === 'send' ? <SendIcon /> : icon === 'jenkins' ? <JenkinsIcon /> : icon === 'remote' ? <RemoteIcon /> : icon === 'timelogbook' ? <TimelogbookIcon /> : icon === 'tasks' ? <TasksIcon /> : icon === 'kubrik' ? <KubrikIcon /> : icon === 'database' ? <DatabaseIcon /> : icon === 'forward' ? <ForwardIcon /> : icon === 'org' ? <OrgIcon /> : icon === 'team' ? <TeamIcon /> : <ExtensionsIcon />}
       {remoteDot ? <span className={`activity-dot is-${remoteDot}`} aria-hidden="true" /> : null}
       {remote && remote.viewers.length > 0 && !remote.error ? <span className="remote-count" aria-hidden="true">{remote.viewers.length}</span> : null}
     </button>
@@ -1788,6 +1788,16 @@ function JenkinsIcon() {
 }
 
 /** A clock with a tick: time logged against work, in the stroke the rest use. */
+function TasksIcon() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.95" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="3.5" y="4" width="5" height="16" rx="1.2" />
+      <rect x="9.5" y="4" width="5" height="10" rx="1.2" />
+      <rect x="15.5" y="4" width="5" height="13" rx="1.2" />
+    </svg>
+  );
+}
+
 function TimelogbookIcon() {
   return (
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.95" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

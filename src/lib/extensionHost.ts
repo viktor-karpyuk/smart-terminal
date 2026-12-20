@@ -330,6 +330,20 @@ const TIMELOGBOOK_VERBS = new Map<string, Channel>([
   ...TIMELOGBOOK_APP.map((name) => [name, 'app'] as [string, Channel]),
 ]);
 
+/**
+ * Tasks: the boards, over the Timelogbook connection. What it reads and writes
+ * is Timelogbook's, as the person, so it asks for the Timelogbook permissions.
+ */
+const TASKS_READ = ['state', 'spaces', 'board', 'personal', 'task', 'week'] as const;
+const TASKS_WRITE = ['configure', 'pickRepo', 'move', 'setDone', 'link', 'forget', 'accept', 'dismiss', 'loadWeek', 'checkNow'] as const;
+/** A task begun: a worktree, and a Claude session opened in it with the task's brief. */
+const TASKS_APP = ['start', 'openSession'] as const;
+const TASKS_VERBS = new Map<string, Channel>([
+  ...TASKS_READ.map((name) => [name, 'tasks'] as [string, Channel]),
+  ...TASKS_WRITE.map((name) => [name, 'tasks'] as [string, Channel]),
+  ...TASKS_APP.map((name) => [name, 'app'] as [string, Channel]),
+]);
+
 /** Kubrik OS: the same door as Timelogbook, to the ERP's MCP gateway. */
 const KUBRIK_READ = ['overview', 'claudeAccess'] as const;
 const KUBRIK_WRITE = ['connect', 'disconnect', 'run', 'claudeAccessSave', 'openInBrowser', 'openLink'] as const;
@@ -460,7 +474,7 @@ const ORG_VERBS = new Map<string, Channel>(
   ['overview', 'providers', 'loginPassword', 'loginProvider', 'cancelSignIn', 'logout', 'pause', 'sendNow', 'stats', 'openWeb', 'addPrivateFolder', 'removePrivateFolder', 'allowWeb', 'disconnectWeb', 'acceptNotice', 'activity', 'team', 'chatHistory', 'chat', 'decideAgentMessage', 'trustPeer', 'reviewWeek', 'resolveWeek', 'loadWeek'].map((name) => [name, 'org'] as [string, Channel]),
 );
 
-export type Channel = 'git' | 'kube' | 'kube-stream' | 'app' | 'helm' | 'spring' | 'build' | 'review' | 'teams' | 'jenkins' | 'remote' | 'timelogbook' | 'kubrik' | 'db' | 'pf' | 'docker' | 'js' | 'org';
+export type Channel = 'git' | 'kube' | 'kube-stream' | 'app' | 'helm' | 'spring' | 'build' | 'review' | 'teams' | 'jenkins' | 'remote' | 'timelogbook' | 'tasks' | 'kubrik' | 'db' | 'pf' | 'docker' | 'js' | 'org';
 
 /**
  * Which door a call goes through, or none.
@@ -482,6 +496,7 @@ export function route(name: string): Channel | null {
   if (name.startsWith('jenkins.')) return JENKINS_VERBS.get(name.slice(8)) ?? null;
   if (name.startsWith('remote.')) return REMOTE_VERBS.get(name.slice(7)) ?? null;
   if (name.startsWith('timelogbook.')) return TIMELOGBOOK_VERBS.get(name.slice(12)) ?? null;
+  if (name.startsWith('tasks.')) return TASKS_VERBS.get(name.slice(6)) ?? null;
   if (name.startsWith('kubrik.')) return KUBRIK_VERBS.get(name.slice(7)) ?? null;
   if (name.startsWith('db.')) return DB_VERBS.get(name.slice(3)) ?? null;
   if (name.startsWith('pf.')) return PF_VERBS.get(name.slice(3)) ?? null;
@@ -543,6 +558,7 @@ export function permissionFor(name: string): string | null {
   if (channel === 'helm') return (HELM_READ as readonly string[]).includes(name.slice(5)) ? 'helm.read' : 'helm.write';
   if (channel === 'jenkins') return (JENKINS_READ as readonly string[]).includes(name.slice(8)) ? 'jenkins.read' : 'jenkins.write';
   if (channel === 'timelogbook') return (TIMELOGBOOK_READ as readonly string[]).includes(name.slice(12)) ? 'timelogbook.read' : 'timelogbook.write';
+  if (channel === 'tasks') return (TASKS_READ as readonly string[]).includes(name.slice(6)) ? 'timelogbook.read' : 'timelogbook.write';
   if (channel === 'kubrik') return (KUBRIK_READ as readonly string[]).includes(name.slice(7)) ? 'kubrik.read' : 'kubrik.write';
   // Opening a port on this computer is nothing an installed extension gets to ask for.
   if (channel === 'remote') return null;
@@ -595,6 +611,7 @@ export function permitted(view: { trusted?: boolean; permissions?: string[] }, n
 const ALSO_NEEDS: Record<string, string[]> = {
   'jenkins.ask': ['jenkins.read'],
   'timelogbook.ask': ['timelogbook.read'],
+  'tasks.start': ['timelogbook.write'],
   'db.ask': ['db.read'],
   'db.shell': ['db.write'],
   'pf.signIn': ['pf.write'],
