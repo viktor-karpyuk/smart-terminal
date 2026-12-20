@@ -2,6 +2,7 @@ import { EditorState, StateEffect, StateField, RangeSetBuilder, Prec, type Exten
 import { Decoration, EditorView, GutterMarker, ViewPlugin, gutter, hoverTooltip, keymap, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { RangeSet } from '@codemirror/state';
 import { bracketFoldAt, foldMarker } from '../bracketFold';
+import { docText } from '../docText';
 import { foldService, indentService, getIndentUnit, codeFolding, foldGutter, foldKeymap, indentUnit, foldAll, unfoldAll } from '@codemirror/language';
 import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap, snippetCompletion, type Completion, type CompletionContext, type CompletionResult } from '@codemirror/autocomplete';
 import { setDiagnostics, lintGutter, lintKeymap, type Diagnostic } from '@codemirror/lint';
@@ -164,7 +165,8 @@ const setFolds = StateEffect.define<Array<{ from: number; to: number }>>();
 const foldField = StateField.define<Array<{ from: number; to: number }>>({
   create: () => [],
   update(value, tr) {
-    for (const effect of tr.effects) if (effect.is(setFolds)) return effect.value;
+    // Kept in order of where they start, so a line finds its own by bisection (mapping keeps the order).
+    for (const effect of tr.effects) if (effect.is(setFolds)) return [...effect.value].sort((x, y) => x.from - y.from);
     if (!tr.docChanged) return value;
     return value
       .map((range) => ({ from: tr.changes.mapPos(range.from, 1), to: tr.changes.mapPos(range.to, -1) }))
@@ -172,26 +174,37 @@ const foldField = StateField.define<Array<{ from: number; to: number }>>({
   },
 });
 
-/** The document's text, made once per version rather than once per visible line the gutter asks about. */
-const texts = new WeakMap<object, string>();
-function textOf(doc: { toString(): string }) {
-  let text = texts.get(doc);
-  if (text === undefined) texts.set(doc, (text = doc.toString()));
-  return text;
-}
+
+/** Bracket pairs found so far in each document version, for the gutter's next line. */
+const bracketClosers = new WeakMap<object, Map<number, number>>();
 
 /** A fold that starts on this line: the provider's, or failing that, a bracket left open at its end. */
 const providerFolds = foldService.of((state, lineStart, lineEnd) => {
   const ranges = state.field(foldField, false) ?? [];
   let best: { from: number; to: number } | null = null;
-  for (const range of ranges) {
-    if (range.from < lineStart || range.from > lineEnd) continue;
-    if (state.doc.lineAt(range.to).number === state.doc.lineAt(range.from).number) continue;
+  /*
+   * The first range starting on this line, by bisection: the gutter asks for
+   * every visible line on every keystroke, and a large file has a fold for
+   * each of its thousands of members.
+   */
+  let low = 0;
+  let high = ranges.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (ranges[mid].from < lineStart) low = mid + 1;
+    else high = mid;
+  }
+  for (let index = low; index < ranges.length && ranges[index].from <= lineEnd; index += 1) {
+    const range = ranges[index];
+    // On this line, so it spans lines when it ends past it.
+    if (range.to <= lineEnd) continue;
     if (!best || range.to > best.to) best = range;
   }
   if (best) return best;
   // The language said nothing about this line: the block its brackets open, or the comment it starts.
-  return bracketFoldAt(textOf(state.doc), lineStart, lineEnd);
+  let closers = bracketClosers.get(state.doc);
+  if (!closers) bracketClosers.set(state.doc, (closers = new Map()));
+  return bracketFoldAt(docText(state.doc), lineStart, lineEnd, closers);
 });
 
 /* --- references under the caret ----------------------------------------- */
@@ -644,7 +657,7 @@ export function languageSupport(options: SupportOptions): Extension {
             shift += inserted.length - (toA - fromA);
           });
           this.version += 1;
-          client.change(uri, this.version, changes, update.state.doc.toString());
+          client.change(uri, this.version, changes, update.state.doc);
           this.schedule(250);
         }
         if (update.selectionSet || update.docChanged) {

@@ -27,3 +27,21 @@ test('a block comment folds, and a bracket closed on its own line does not', () 
   assert.equal(at(ts, 3), null);
   assert.equal(at(ts, 4), '\n  1,\n');
 });
+
+test('closers found from an outer block answer the lines inside it the same', () => {
+  const lines = ['class A {'];
+  for (let i = 0; i < 200; i += 1) lines.push(`  void m${i}() {`, `    go(${i}, "}");`, '  }');
+  lines.push('}', '');
+  const text = lines.join('\n');
+  const closers = new Map();
+  let start = 0;
+  for (const line of lines.slice(0, -1)) {
+    const end = start + line.length;
+    const fresh = bracketFoldAt(text, start, end);
+    const cached = bracketFoldAt(text, start, end, closers);
+    assert.deepEqual(cached, fresh, line);
+    start = end + 1;
+  }
+  // The outer scan recorded every method's braces.
+  assert.ok(closers.size > 200);
+});

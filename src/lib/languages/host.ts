@@ -88,7 +88,7 @@ const DEFAULT_DEADLINE = 5000;
 /** A provider with nothing open is stopped after this long. */
 const IDLE_MS = 60_000;
 
-type OpenDoc = { uri: string; path: string; text: string; version: number; language: string };
+type OpenDoc = { uri: string; path: string; text: string | { toString(): string }; version: number; language: string };
 
 export class LanguageClient {
   private worker: Worker | null = null;
@@ -139,7 +139,7 @@ export class LanguageClient {
     this.worker = worker;
     // A restarted worker gets every document that is still open, as it is now.
     for (const doc of this.docs.values()) {
-      worker.postMessage({ type: 'open', uri: doc.uri, path: doc.path, text: doc.text, version: doc.version, language: doc.language });
+      worker.postMessage({ type: 'open', uri: doc.uri, path: doc.path, text: String(doc.text), version: doc.version, language: doc.language });
     }
     for (const [path, file] of this.files) worker.postMessage({ type: 'file', path, text: file.text });
     this.emit();
@@ -180,7 +180,12 @@ export class LanguageClient {
     this.touch();
   }
 
-  change(uri: string, version: number, changes: Array<{ from: number; to: number; insert: string }>, text: string) {
+  /**
+   * `text` is the document as it now stands. It is kept as it was given — a
+   * CodeMirror document turns into a string only if the worker has to be
+   * started again, not on every keystroke.
+   */
+  change(uri: string, version: number, changes: Array<{ from: number; to: number; insert: string }>, text: string | { toString(): string }) {
     const doc = this.docs.get(uri);
     if (!doc) return;
     doc.text = text;

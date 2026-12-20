@@ -4,6 +4,7 @@ import { BuildMark } from './BuildMark';
 import { treeMetrics } from '../lib/looks';
 import { FileIcon } from '../lib/fileIcons';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Popover } from './Popover';
 import type { BuildAction, DirEntry, GitFile, IconSpec, WorkbenchContributions } from '../global';
 import { asFilePanel, useStore } from '../state/store';
@@ -266,18 +267,27 @@ function revealNow(path: string, from: number, to: number) {
 /** The structure of the open file, the way IntelliJ's Structure view shows it. */
 export function OutlineView({ panelId }: { panelId: string }) {
   const path = useStore((s) => asFilePanel(s.panels[panelId])?.active ?? null);
-  const analysis = useAnalysis((s) => (path ? s.files[path] : undefined));
+  /*
+   * The symbols, and which of them hold the caret, as two values: the caret
+   * moves on every keystroke and click, and the tree is drawn again only when
+   * the chain of symbols around it changes, not each time it moves.
+   */
+  const symbols = useAnalysis((s) => (path ? s.files[path]?.symbols : undefined));
+  const activeKeys = useAnalysis((s) => {
+    const file = path ? s.files[path] : undefined;
+    return file ? symbolPath(file.symbols, file.cursor).map((one) => one.selFrom).join(',') : '';
+  });
   const [filter, setFilter] = useState('');
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   if (!path || path === '__git__') return <p className="files-note" style={{ padding: 12 }}>Open a file to see its structure.</p>;
-  if (!analysis) {
+  if (!symbols) {
     return (
       <p className="files-note" style={{ padding: 12 }}>
         {languageFor(path) ? 'Reading the file…' : 'No installed language extension reads this kind of file.'}
       </p>
     );
   }
-  const active = new Set(symbolPath(analysis.symbols, analysis.cursor).map((s) => `${s.selFrom}`));
+  const active = new Set(activeKeys ? activeKeys.split(',') : []);
   const match = (symbol: OutlineSymbol): boolean =>
     !filter || symbol.name.toLowerCase().includes(filter.toLowerCase()) || symbol.children.some(match);
   const rows: React.ReactNode[] = [];
@@ -327,7 +337,7 @@ export function OutlineView({ panelId }: { panelId: string }) {
       if (has && !shut) walk(symbol.children, depth + 1);
     }
   };
-  walk(analysis.symbols, 0);
+  walk(symbols, 0);
   return (
     <div className="files-outline">
       <div className="files-find">
@@ -340,11 +350,16 @@ export function OutlineView({ panelId }: { panelId: string }) {
   );
 }
 
+const NO_SYMBOLS: OutlineSymbol[] = [];
+const NO_STATUS = null;
+
 /** The symbols the caret is inside, after the file's own breadcrumbs. */
 export function SymbolCrumbs({ path }: { path: string }) {
-  const analysis = useAnalysis((s) => s.files[path]);
-  if (!analysis) return null;
-  const chain = symbolPath(analysis.symbols, analysis.cursor);
+  // The chain itself, compared by its symbols: a caret moving inside the same method draws nothing again.
+  const chain = useAnalysis(useShallow((s) => {
+    const file = s.files[path];
+    return file ? symbolPath(file.symbols, file.cursor) : NO_SYMBOLS;
+  }));
   if (!chain.length) return null;
   return (
     <>
@@ -361,7 +376,13 @@ export function SymbolCrumbs({ path }: { path: string }) {
 
 /** The language, its problems, and Format, in the status bar under a file. */
 export function LanguageStatus({ path }: { path: string }) {
-  const analysis = useAnalysis((s) => s.files[path]);
+  // Only what it shows: the caret is in the same record and moves on every keystroke.
+  const analysis = useAnalysis(
+    useShallow((s) => {
+      const file = s.files[path];
+      return file ? { errors: file.errors, warnings: file.warnings, busy: file.busy, problem: file.problem } : NO_STATUS;
+    }),
+  );
   const rule = languageFor(path);
   if (!rule) return null;
   return (

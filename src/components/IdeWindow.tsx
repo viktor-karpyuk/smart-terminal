@@ -7,6 +7,7 @@ import { ProjectBranchWidget } from './ProjectBranches';
 import { UsageGauge } from './UsageGauge';
 import { repoColour } from '../lib/projectGit';
 import { openProjectStructure } from '../lib/projectStructure';
+import { dirtyTotal } from '../lib/dirtyIndex';
 
 /*
  * A project in a window of its own, the way IntelliJ opens one: its name and
@@ -165,7 +166,7 @@ function IdeStatusBar({ panelId, root }: { panelId: string | null; root: string 
     return panel?.kind === 'files' ? panel.active : null;
   });
   const buffer = useStore((s) => (active ? s.buffers[active] : undefined));
-  const unsaved = useStore((s) => Object.values(s.buffers).filter((b) => b.text !== b.savedText).length);
+  const unsaved = useStore((s) => dirtyTotal(s.buffers));
   const format = buffer && !buffer.loading ? formatOf(buffer.text) : null;
   const crumbs = root && active && active.startsWith(`${root}/`) ? [projectName(root), ...active.slice(root.length + 1).split('/')] : active ? [active.split('/').pop() ?? active] : root ? [projectName(root)] : [];
 

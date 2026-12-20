@@ -473,6 +473,124 @@ function reasonFrom(why, item = {}) {
 
 // --- the extras themselves -----------------------------------------------------------
 
+const DEFAULT_REDACT = redactor ? (text) => redactor.sanitize(text).text : null;
+const DEFAULT_REDACT_WHOLE = redactor ? (text) => redactor.redactBlocks(text) : null;
+
+/**
+ * What of a console goes into the index, worked out from its text alone, so
+ * that the index thread can do it: `{ text, full, cleaned }`, and `sig` when
+ * asked for (from the same redacted text a signature is always made from).
+ * Throws when the part kept could not be redacted.
+ */
+function prepareConsole(text, { redact = DEFAULT_REDACT, redactWhole = DEFAULT_REDACT_WHOLE, signature = false } = {}) {
+  const cleaned = redactWhole ? redactWhole(plain(text)) : plain(text);
+  const part = extract(cleaned);
+  let kept = part.text;
+  if (redact) {
+    try { kept = redact(part.text); } catch { throw new JenkinsError('That could not be redacted, so it is not shown'); }
+    if (typeof kept !== 'string') throw new JenkinsError('That could not be redacted, so it is not shown');
+  }
+  const out = { text: kept, full: part.full, cleaned };
+  if (signature) {
+    const window = tailOf(cleaned, SIGNATURE_WINDOW).text;
+    let masked = null;
+    try { masked = redact ? redact(window) : window; } catch { masked = null; }
+    out.sig = typeof masked === 'string' ? signatureOf(masked) : null;
+  }
+  return out;
+}
+
+/** Where the index thread's file is: beside this one, and in a packaged app in the unpacked folder (see asarUnpack). */
+function indexWorkerPath(dir, sep = require('node:path').sep) {
+  return require('node:path').join(dir, 'jenkins-index-worker.js').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
+}
+const INDEX_WORKER_MS = 30_000;
+const INDEX_WORKER_IDLE_MS = 60_000;
+
+/**
+ * The thread consoles are prepared in. A console of a few megabytes takes
+ * tens of milliseconds to redact and cut, and the thread that did it was the
+ * one every window waits on. Started when first asked, let go after a minute
+ * with nothing to do.
+ */
+class IndexThread {
+  constructor() {
+    this.worker = null;
+    this.asking = new Map();
+    this.nextId = 0;
+    this.restTimer = null;
+  }
+
+  prepare(text, signature) {
+    return new Promise((resolve, reject) => {
+      let worker = this.worker;
+      if (!worker) {
+        try {
+          const { Worker } = require('node:worker_threads');
+          worker = new Worker(indexWorkerPath(__dirname));
+        } catch (error) {
+          reject(Object.assign(new Error(String(error?.message ?? error)), { fatal: true }));
+          return;
+        }
+        worker.on('message', ({ id, value, error }) => {
+          const entry = this.asking.get(id);
+          if (!entry) return;
+          this.asking.delete(id);
+          clearTimeout(entry.timer);
+          if (error) entry.reject(new Error(error)); else entry.resolve(value);
+          this.#rest();
+        });
+        const lost = (error, fatal) => {
+          if (this.worker !== worker) return;
+          this.worker = null;
+          for (const [id, entry] of this.asking) {
+            clearTimeout(entry.timer);
+            entry.reject(Object.assign(new Error(String(error?.message ?? 'The index thread stopped')), { fatal }));
+            this.asking.delete(id);
+          }
+        };
+        worker.on('error', (error) => lost(error, true));
+        worker.on('exit', () => lost(new Error('The index thread stopped'), false));
+        this.worker = worker;
+      }
+      clearTimeout(this.restTimer);
+      this.nextId += 1;
+      const id = this.nextId;
+      const timer = setTimeout(() => {
+        this.asking.delete(id);
+        reject(new Error('The index thread took too long'));
+        this.close();
+      }, INDEX_WORKER_MS);
+      timer.unref?.();
+      this.asking.set(id, { resolve, reject, timer });
+      // Held open while it has work, so nothing waits on a thread the process has already left.
+      worker.ref();
+      worker.postMessage({ id, text, signature });
+    });
+  }
+
+  #rest() {
+    clearTimeout(this.restTimer);
+    if (this.asking.size) return;
+    // Idle, it must not keep anything from quitting. (After the listeners: adding one refs it again.)
+    this.worker?.unref();
+    this.restTimer = setTimeout(() => this.close(), INDEX_WORKER_IDLE_MS);
+    this.restTimer.unref?.();
+  }
+
+  close() {
+    clearTimeout(this.restTimer);
+    const worker = this.worker;
+    this.worker = null;
+    for (const [id, entry] of this.asking) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('The index thread was stopped'));
+      this.asking.delete(id);
+    }
+    if (worker) void worker.terminate().catch(() => {});
+  }
+}
+
 class Extras {
   /**
    * @param {{
@@ -487,8 +605,9 @@ class Extras {
     archive, on, now = Date.now, openExternal = null, isClosed = () => false, maintain = true,
     // `(text) => text`: applied to every console before it is indexed and to anything handed to a caller that asks for `redacted`.
     // `redactWhole`: the same, for a whole console before it is cut — a private key's BEGIN line may be far from the part that is kept.
-    redact = redactor ? (text) => redactor.sanitize(text).text : null,
-    redactWhole = redactor ? (text) => redactor.redactBlocks(text) : null,
+    redact = DEFAULT_REDACT,
+    redactWhole = DEFAULT_REDACT_WHOLE,
+    indexWorker = true,
   }) {
     this.archive = archive ?? null;
     this.db = archive?.db ?? null;
@@ -500,6 +619,12 @@ class Extras {
     this.error = null;
     this.redact = redact;
     this.redactWhole = redactWhole;
+    /*
+     * Consoles are cut and redacted in a thread of their own when the redactors
+     * are the standard ones, which that thread has too; a redactor handed in
+     * (tests) is a function, and only runs here.
+     */
+    this.indexer = indexWorker && redact === DEFAULT_REDACT && redactWhole === DEFAULT_REDACT_WHOLE ? new IndexThread() : null;
     this.steps = new Map();
     this.why = new Map();
     this.snapshots = new Map();
@@ -536,6 +661,7 @@ class Extras {
   stop() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.indexer?.close();
   }
 
   #migrate() {
@@ -626,12 +752,43 @@ class Extras {
    */
   indexConsole(server, path, number, text, { status = null, at = this.now(), logAt = undefined } = {}) {
     this.#need();
-    const cleaned = this.redactWhole ? this.redactWhole(plain(text)) : plain(text);
-    const part = extract(cleaned);
-    this.#docPut(server, path, number, 'log', this.#mask(part.text), { full: part.full ? 1 : 0, status, at });
+    const prepared = prepareConsole(text, { redact: this.#maskFn(), redactWhole: this.redactWhole });
+    this.#putPrepared(server, path, number, prepared, { status, at, logAt });
+    return prepared.cleaned;
+  }
+
+  /** `#mask` as a plain function, for `prepareConsole`. */
+  #maskFn() {
+    return this.redact ? (text) => this.#mask(text) : null;
+  }
+
+  /** A console made ready by `prepareConsole`, here or in the index thread, written to the index. */
+  #putPrepared(server, path, number, prepared, { status = null, at = this.now(), logAt = undefined } = {}) {
+    this.#docPut(server, path, number, 'log', prepared.text, { full: prepared.full ? 1 : 0, status, at });
     const row = logAt === undefined ? this.db.prepare('SELECT archived_at FROM jk_log WHERE server = ? AND path = ? AND number = ?').get(server, path, number) : { archived_at: logAt };
     this.db.prepare('INSERT OR REPLACE INTO jx_indexed (server, path, number, log_at) VALUES (?, ?, ?, ?)').run(server, path, number, row?.archived_at ?? null);
-    return cleaned;
+  }
+
+  /**
+   * Cut, redact and sign a console off this thread when it can be. Null when it
+   * could not be redacted, as indexConsole would have thrown.
+   */
+  async #prepare(text, signature) {
+    if (this.indexer) {
+      try {
+        return await this.indexer.prepare(text, signature);
+      } catch (error) {
+        if (!error?.fatal) return null;
+        this.indexer = null;
+      }
+    }
+    try {
+      const prepared = prepareConsole(text, { redact: this.#maskFn(), redactWhole: this.redactWhole });
+      if (signature) prepared.sig = this.#signature(prepared.cleaned);
+      return prepared;
+    } catch {
+      return null;
+    }
   }
 
   /** Hide documents at once. They are taken out of the index in the background (`purge`), because that is the slow part. */
@@ -709,21 +866,28 @@ class Extras {
           WHERE l.complete = 1 AND (i.number IS NULL OR i.log_at IS NOT l.archived_at)${filter}
           ORDER BY b.timestamp DESC LIMIT ?`,
       ).all(...(server ? [server] : []), max);
+      // The budget is this thread's time: waiting on the index thread is not time taken from anybody.
+      let waited = 0;
       for (const row of rows) {
-        if (Date.now() - began > budgetMs || this.isClosed()) break;
+        if (Date.now() - began - waited > budgetMs || this.isClosed()) break;
         let log = null;
         try { log = await this.archive.readLog(row.server, row.path, row.number); } catch { log = null; }
         // Read, or unreadable, or one that cannot be redacted: either way it is looked at once, not every time.
         if (log && log.text) {
           try {
             const at = row.timestamp ?? this.now();
-            const whole = this.indexConsole(row.server, row.path, row.number, log.text, { status: row.status, at, logAt: row.log_at });
-            if (row.status === 'failed' || row.status === 'unstable') {
-              const sig = this.#signature(whole);
-              if (sig) this.#sigPut(row.server, row.path, row.number, sig, at);
+            const failed = row.status === 'failed' || row.status === 'unstable';
+            // The text work — cutting, redacting, the signature — in the index thread; only the writes here.
+            const asked = Date.now();
+            const prepared = await this.#prepare(log.text, failed);
+            if (this.indexer) waited += Date.now() - asked;
+            if (prepared && !this.isClosed() && this.db) {
+              this.#putPrepared(row.server, row.path, row.number, prepared, { status: row.status, at, logAt: row.log_at });
+              if (failed && prepared.sig) this.#sigPut(row.server, row.path, row.number, prepared.sig, at);
             }
           } catch { /* not indexed; marked below */ }
         }
+        if (this.isClosed() || !this.db) break;
         this.db.prepare('INSERT OR REPLACE INTO jx_indexed (server, path, number, log_at) VALUES (?, ?, ?, ?)').run(row.server, row.path, row.number, row.log_at);
         n += 1;
         // Let go of the loop between consoles: each is a few milliseconds, and a person is typing.
@@ -1617,5 +1781,5 @@ function snippetOf(around, term) {
 }
 
 module.exports = {
-  Extras, reasonFrom, normalize, signatureOf, errorLines, errorWindow, extract, scriptsOf, decodeEntities, failingNodes, queuedFor, agentOf, soonestFree,
+  Extras, prepareConsole, indexWorkerPath, reasonFrom, normalize, signatureOf, errorLines, errorWindow, extract, scriptsOf, decodeEntities, failingNodes, queuedFor, agentOf, soonestFree,
 };

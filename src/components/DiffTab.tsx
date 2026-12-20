@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { Annotation, EditorState, RangeSet, RangeSetBuilder, StateEffect, StateField, Transaction, type Extension } from '@codemirror/state';
 import { Decoration, EditorView, GutterMarker, gutter, keymap, lineNumbers, type DecorationSet } from '@codemirror/view';
 import { syntaxHighlighting } from '@codemirror/language';
@@ -144,6 +144,24 @@ function revertButton() {
   return button;
 }
 
+const DIFF_SETTLE_MS = 200;
+
+/** `value`, once it has stopped changing for `ms`; at once whenever `key` changes. */
+function useSettled<T>(value: T, ms: number, key: unknown): T {
+  const last = useRef({ value, key });
+  const [, bump] = useReducer((n: number) => n + 1, 0);
+  if (last.current.key !== key) last.current = { value, key };
+  useEffect(() => {
+    if (Object.is(last.current.value, value)) return;
+    const timer = window.setTimeout(() => {
+      last.current = { value, key };
+      bump();
+    }, ms);
+    return () => window.clearTimeout(timer);
+  }, [value, key, ms]);
+  return last.current.value;
+}
+
 /* --- the tab ------------------------------------------------------------------ */
 
 export function DiffTab({ panelId, path }: { panelId: string; path: string }) {
@@ -168,7 +186,13 @@ export function DiffTab({ panelId, path }: { panelId: string; path: string }) {
   const loading = !buffer || buffer.loading;
   const right = buffer?.text ?? '';
   const left = head?.text ?? '';
-  const chunks = useMemo(() => (head && !loading ? chunksOf(left, right, ignore) : NO_CHUNKS), [head, loading, left, right, ignore]);
+  /*
+   * The diff follows typing once it pauses, not on every keystroke: in a large
+   * file each one diffed the whole file against HEAD. A new HEAD, file or
+   * option is diffed at once.
+   */
+  const diffed = useSettled(right, DIFF_SETTLE_MS, loading ? null : head);
+  const chunks = useMemo(() => (head && !loading ? chunksOf(left, diffed, ignore) : NO_CHUNKS), [head, loading, left, diffed, ignore]);
   const editor = () => merge.current?.b ?? single.current;
 
   // HEAD's copy, and the repository's other changed files for ← and →.
@@ -306,7 +330,7 @@ export function DiffTab({ panelId, path }: { panelId: string; path: string }) {
   useEffect(() => {
     const look = (side: 'a' | 'b'): Paint => ({ chunks, side, highlight });
     merge.current?.a.dispatch({ effects: setPaint.of(look('a')) });
-    editor()?.dispatch({ effects: [setPaint.of(look('b')), setTicks.of({ chunks, right, excluded })] });
+    editor()?.dispatch({ effects: [setPaint.of(look('b')), setTicks.of({ chunks, right: diffed, excluded })] });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chunks, highlight, excluded, viewer, head, loading]);
 
@@ -359,7 +383,7 @@ export function DiffTab({ panelId, path }: { panelId: string; path: string }) {
 
   const at = changed.indexOf(path);
   const count = chunks.length;
-  const included = count - chunks.filter((chunk) => excluded.includes(chunkKey(chunk, right))).length;
+  const included = count - chunks.filter((chunk) => excluded.includes(chunkKey(chunk, diffed))).length;
 
   return (
     <div ref={tab} className={`dt${viewer === 'unified' ? ' is-unified' : ''} hl-${highlight}`} style={{ '--dt-split': `${split}%` } as React.CSSProperties}>
