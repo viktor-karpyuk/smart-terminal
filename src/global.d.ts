@@ -1174,7 +1174,7 @@ interface Window {
       platform: string;
       windowId: string;
       /** The whole workbench, or one project in an IDE window of its own. */
-      windowKind: 'main' | 'ide';
+      windowKind: 'main' | 'ide' | 'panel';
       ideWindow: {
         open(payload: IdeOpenPayload): Promise<{ ok: boolean; focused?: boolean; windowId?: string; error?: string }>;
         giveBack(payload: { panels: Panel[]; buffers: EditorBuffer[]; sessions: IdeHandoffSession[] }): Promise<{ ok: boolean; error?: string }>;
@@ -1557,6 +1557,11 @@ interface Window {
         onNotice(handler: (notice: { title: string; body: string; place: JenkinsPlace | null; at: number }) => void): () => void;
         /** The system refused to show a notification. */
         onNoticeBlocked(handler: (info: { reason: string }) => void): () => void;
+      };
+      /** Tasks: the person's Timelogbook boards worked from here, through the Timelogbook connection. */
+      taskBoard: {
+        call(name: string, args?: unknown): Promise<{ ok?: boolean; error?: string; [key: string]: unknown }>;
+        onEvent(handler: (event: { type: string; [key: string]: unknown }) => void): () => void;
       };
       /** Timelogbook v4: every verb through one call; the API key never reaches the renderer. */
       timelogbook: {

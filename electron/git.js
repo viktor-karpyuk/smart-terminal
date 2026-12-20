@@ -666,6 +666,8 @@ async function stageContent(root, { file = null, text = '' } = {}) {
     const child = execFile('git', ['-c', 'color.ui=false', 'hash-object', '-w', '--stdin', '--path', relative], { cwd: root, windowsHide: true }, (error, stdout, stderr) =>
       resolve(error ? { ok: false, error: String(stderr || error.message).trim() } : { ok: true, sha: String(stdout).trim() }),
     );
+    // git gone before it read the text is an EPIPE; unheard, it takes the app down. Its exit says why.
+    child.stdin.on('error', () => {});
     child.stdin.end(String(text));
   });
   if (!sha.ok) return sha;
@@ -772,6 +774,7 @@ async function commit(root, message, { amend = false, expect = null } = {}) {
         resolve({ ok: false, error: (stderr || error.message).trim() });
       },
     );
+    child.stdin.on('error', () => {});
     child.stdin.end(message, 'utf8');
   });
 }

@@ -156,13 +156,16 @@ async function walk(rootValue, { extensions = [], names = [], read = [], maxFile
   let cut = false;
   let seen = 0;
   const queue = [''];
-  while (queue.length) {
+  // An index, not shift(): shifting a queue of thousands of folders copies it each time.
+  let next = 0;
+  while (next < queue.length) {
     // Time, and everything looked at — a tree of a million build artefacts is still a long walk.
     if (now() - started > maxMs || seen > Math.max(maxFiles * 4, 400000)) {
       cut = true;
       break;
     }
-    const rel = queue.shift();
+    const rel = queue[next];
+    next += 1;
     let entries;
     try {
       entries = await fsp.readdir(path.join(root, rel), { withFileTypes: true });
@@ -188,8 +191,9 @@ async function walk(rootValue, { extensions = [], names = [], read = [], maxFile
       if (readNames.has(name) || bySuffix) {
         try {
           const full = path.join(root, childRel);
-          const stat = fs.statSync(full);
-          if (stat.size <= BUILD_FILE_BYTES) buildFiles[childRel] = fs.readFileSync(full, 'utf8');
+          // Read without holding the main thread: hundreds of build files in a monorepo.
+          const stat = await fsp.stat(full);
+          if (stat.size <= BUILD_FILE_BYTES) buildFiles[childRel] = await fsp.readFile(full, 'utf8');
         } catch {
           // unreadable: listed, not read
         }

@@ -690,6 +690,10 @@ input:focus, textarea:focus { border-color: var(--accent); }
   collapses to nothing at all. The next panel added should not have to know that.
 */
 .pane-body { position: relative; flex: 1; min-height: 0; display: flex; }
+.panel-failed { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; color: var(--text-dim, #999); text-align: center; }
+.panel-failed-title { font-weight: 600; color: var(--text, #ddd); }
+.panel-failed-detail { font-family: var(--font-mono, monospace); font-size: 12px; max-width: 560px; white-space: pre-wrap; word-break: break-word; }
+.panel-failed-retry { margin-top: 4px; padding: 4px 12px; border-radius: 4px; border: 1px solid var(--border, #555); background: transparent; color: inherit; cursor: pointer; }
 .pane-body > .files-panel,
 .pane-body > .monitor,
 .pane-body > .extensions,
@@ -6132,3 +6136,30 @@ html.is-window-blurred .tool-window-badge.is-build-running { animation: none; }
 .stg-table small { color: var(--text-dim); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .stg-tables .db-table { margin: 4px 12px 8px 34px; }
 .stg-empty-toggle { align-self: flex-start; padding: 7px 12px; font-size: var(--fs-sm); }
+
+/* One extension view in a window of its own. */
+.panel-window { display: flex; flex-direction: column; height: 100vh; background: var(--bg); }
+.panel-window-bar { display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 10px 0 14px; border-bottom: 1px solid var(--border); background: var(--bg-panel); -webkit-app-region: drag; flex: none; }
+.panel-window-bar.is-mac { padding-left: 82px; }
+.panel-window-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.panel-window-spacer { flex: 1; }
+.panel-window-problem { font-size: 11.5px; color: var(--danger); }
+.panel-window-back { -webkit-app-region: no-drag; display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 12px; color: var(--text); background: var(--bg-elevated); border: 1px solid var(--border); border-radius: 6px; height: 26px; padding: 0 10px; cursor: pointer; }
+.panel-window-back:hover { border-color: var(--accent); }
+.panel-window-body { flex: 1; min-height: 0; }
+.panel-failed { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--text-dim); }
+
+/* A session started from a task: its tab is the task. */
+.tab-task { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.tab-task-key { font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: var(--text); white-space: nowrap; }
+.tab-task-title { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.tab-task-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--text-faint); }
+.tab-task-dot.is-working { background: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent); }
+.tab-task-dot.is-waiting { background: var(--warn); }
+.tab-task-dot.is-review { background: var(--violet); }
+.tab-task-dot.is-merged { background: var(--ok); }
+.tab-task-prio { flex: none; }
+.tab-task-prio.is-highest, .tab-task-prio.is-high, .tab-task-prio.is-urgent, .tab-task-prio.is-critical { color: #e5534b; }
+.tab-task-prio.is-medium { color: #d4a72c; }
+.tab-task-prio.is-low, .tab-task-prio.is-lowest { color: #4b8bf5; }
+.tab-task-pr { font-size: 9.5px; font-weight: 700; letter-spacing: .04em; color: var(--violet); border: 1px solid color-mix(in srgb, var(--violet) 50%, transparent); border-radius: 4px; padding: 0 4px; line-height: 14px; }

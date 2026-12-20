@@ -1,3 +1,4 @@
+import { PanelBoundary } from './PanelBoundary';
 import { useEffect, useRef, useState } from 'react';
 import { useProjectBuild } from '../lib/buildStatus';
 import { buildWords, useMarked } from './BuildMark';
@@ -593,7 +594,10 @@ export function ToolDock({ panelId }: { panelId: string }) {
       )}
       <div className="tool-dock-body">
         {/* An extension's frame stays mounted while docked, told when it is not being looked at — as in a pane. */}
-        {live.filter((id) => kindOf(id) === 'extension').map((id) => <ExtensionView key={id} panelId={id} showing={id === shown} />)}
+        {live.filter((id) => kindOf(id) === 'extension').map((id) => (
+          <PanelBoundary key={id} name="This view"><ExtensionView panelId={id} showing={id === shown} /></PanelBoundary>
+        ))}
+        <PanelBoundary key={shown ?? 'none'} name="This tool window">
         {kindOf(shown) === 'usages' && <UsagesPanel key={shown} panelId={shown} actions={alone ? controls : undefined} />}
         {kindOf(shown) === 'debug' && <DebugPanel key={shown} panelId={shown} actions={alone ? controls : undefined} />}
         {shown === DOCK_BUILD && buildOpen && <BuildWindow panelId={panelId} actions={alone ? controls : undefined} />}
@@ -614,6 +618,7 @@ export function ToolDock({ panelId }: { panelId: string }) {
             <TerminalSlot key={terminalId} sessionId={terminalId} />
           </div>
         )}
+        </PanelBoundary>
       </div>
     </div>
   );

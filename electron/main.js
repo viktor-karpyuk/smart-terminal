@@ -112,6 +112,7 @@ const { RdbService } = require('./rdb-service');
 const { PfService } = require('./pf-service');
 const { JenkinsMcp } = require('./jenkins-mcp');
 const { TimelogbookService } = require('./timelogbook-service');
+const { TasksService, fileStore: tasksStore } = require('./tasks-service');
 const { KubrikService } = require('./kubrik-service');
 const { ForgeMcp } = require('./forge-mcp');
 const { SessionSecrets } = require('./session-secrets');
@@ -215,6 +216,8 @@ if (!isPrimaryInstance) {
     if (win.isMinimized()) win.restore();
     win.focus();
   });
+  // From here on, an error nobody caught is written down rather than lost.
+  require('./crash-log').installCrashLog(app.getPath('userData'));
 }
 
 /** Every open window, by the id its workspace is stored under. */
@@ -410,6 +413,8 @@ let jenkinsMcp = null;
 let forgeMcp = null;
 /** Timelogbook v4: the address and the API key, and the verbs its panel and Claude sessions may call. */
 let timelogbookService = null;
+/** Tasks: the person's Timelogbook boards, worked from here, over the Timelogbook connection. */
+let tasksService = null;
 /** Kubrik OS (kubrik.io): the same kind of door, to the ERP's MCP gateway. */
 let kubrikService = null;
 /** The native yes-or-no every tool that acts outward goes through; set once messaging starts. */
@@ -1675,7 +1680,7 @@ function holdHandoff(windowId, handoff) {
 /** The workbench window last in front: where a project moved back from an IDE window goes. */
 let lastWorkbenchId = null;
 function lastWorkbenchWindow() {
-  const alive = (id) => id && windows.has(id) && !windows.get(id).isDestroyed() && windowKinds.get(id) !== 'ide';
+  const alive = (id) => id && windows.has(id) && !windows.get(id).isDestroyed() && windowKinds.get(id) === 'main';
   if (alive(lastWorkbenchId)) return lastWorkbenchId;
   return [...windows.keys()].find(alive) ?? null;
 }
@@ -1689,11 +1694,13 @@ function windowIdOf(event) {
 }
 
 function createWindow(windowId = randomUUID(), bounds = null, kind = 'main') {
-  const ide = kind === 'ide';
+  // A workbench, a project's IDE, or one panel — an extension's — taken out on its own.
+  const shown = kind === 'ide' || kind === 'panel' ? kind : 'main';
+  const ide = shown !== 'main';
   const win = new BrowserWindow({
     ...(bounds ?? {}),
-    width: bounds?.width ?? 1500,
-    height: bounds?.height ?? 950,
+    width: bounds?.width ?? (shown === 'panel' ? 1280 : 1500),
+    height: bounds?.height ?? (shown === 'panel' ? 860 : 950),
     minWidth: 820,
     minHeight: 520,
     show: false,
@@ -1709,7 +1716,7 @@ function createWindow(windowId = randomUUID(), bounds = null, kind = 'main') {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       // The renderer needs to know which workspace it is showing.
-      additionalArguments: [`--smart-terminal-window=${windowId}`, `--smart-terminal-window-kind=${ide ? 'ide' : 'main'}`],
+      additionalArguments: [`--smart-terminal-window=${windowId}`, `--smart-terminal-window-kind=${shown}`],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -1721,7 +1728,7 @@ function createWindow(windowId = randomUUID(), bounds = null, kind = 'main') {
   });
 
   windows.set(windowId, win);
-  windowKinds.set(windowId, ide ? 'ide' : 'main');
+  windowKinds.set(windowId, shown);
 
   /*
    * Put the window back where it was, and mean it.
@@ -1817,7 +1824,9 @@ function createWindow(windowId = randomUUID(), bounds = null, kind = 'main') {
   });
 
   win.webContents.on('will-prevent-unload', (event) => {
-    if (discardAll || discardingWindows.has(windowId)) { event.preventDefault(); return; }
+    // A quit under way has already asked about unsaved files, and ended the sessions:
+    // staying now would leave a window over an app that has stopped.
+    if (discardAll || isQuitting || discardingWindows.has(windowId)) { event.preventDefault(); return; }
     const choice = dialog.showMessageBoxSync(win, {
       type: 'warning',
       buttons: ['Leave without saving', 'Stay'],
@@ -2169,33 +2178,46 @@ function registerIpc() {
 
     const claudeSessionId = options.resumeSessionId || options.claudeSessionId;
     windowByPty.set(result.id, windowIdOf(_e));
-    if (options.sessionId) {
-      liveSessions.add(options.sessionId);
-      sessionByPty.set(result.id, options.sessionId);
-      announceRoster();
-      db.openSession({
-        id: options.sessionId,
-        profileId: profile.id,
-        profileName: profile.name,
-        claudeSessionId: claudeSessionId ?? null,
-        kind,
-        title: options.title ?? null,
-        startCwd: result.cwd,
-        resumedFrom: options.resumedFrom ?? null,
-        windowId: windowIdOf(_e),
-      });
-    }
-    if (kind === 'claude' && claudeSessionId && options.sessionId) {
-      context.track(options.sessionId, {
-        claudeSessionId,
-        cwd: result.cwd,
-        configDir: profile.configDir ?? null,
-        profileId: profile.id,
-        record: Boolean(options.record),
-        withCommands: options.recordCommands !== false,
-        ptyId: result.id,
-      });
-      if (options.record) db.updateSession(options.sessionId, { storeTranscript: true });
+    try {
+      if (options.sessionId) {
+        liveSessions.add(options.sessionId);
+        sessionByPty.set(result.id, options.sessionId);
+        announceRoster();
+        db.openSession({
+          id: options.sessionId,
+          profileId: profile.id,
+          profileName: profile.name,
+          claudeSessionId: claudeSessionId ?? null,
+          kind,
+          title: options.title ?? null,
+          startCwd: result.cwd,
+          resumedFrom: options.resumedFrom ?? null,
+          windowId: windowIdOf(_e),
+        });
+      }
+      if (kind === 'claude' && claudeSessionId && options.sessionId) {
+        context.track(options.sessionId, {
+          claudeSessionId,
+          cwd: result.cwd,
+          configDir: profile.configDir ?? null,
+          profileId: profile.id,
+          record: Boolean(options.record),
+          withCommands: options.recordCommands !== false,
+          ptyId: result.id,
+        });
+        if (options.record) db.updateSession(options.sessionId, { storeTranscript: true });
+      }
+    } catch (error) {
+      // The window never hears of this process, so nothing would ever close it: a
+      // shell and a `claude` running unseen until quit, still in the roster.
+      try { ptys.kill(result.id); } catch { /* already gone */ }
+      forgetPty(result.id);
+      if (options.sessionId && ![...sessionByPty.values()].includes(options.sessionId)) {
+        liveSessions.delete(options.sessionId);
+        context.untrack(options.sessionId);
+        announceRoster();
+      }
+      throw error;
     }
     return result;
   });
@@ -3686,6 +3708,10 @@ function registerIpc() {
   });
 
   /** Timelogbook: the same single door. The key never crosses it. */
+  ipcMain.handle('tasks:call', async (_e, { name, args } = {}) => {
+    if (!tasksService) return { ok: false, error: 'Tasks is not running: Timelogbook could not start.' };
+    return tasksService.call(String(name ?? ''), args ?? {});
+  });
   ipcMain.handle('timelogbook:call', async (_e, { name, args } = {}) => {
     if (!timelogbookService) return { ok: false, error: 'Timelogbook is not running.' };
     return timelogbookService.call(String(name ?? ''), args ?? {});
@@ -4145,8 +4171,11 @@ function registerIpc() {
 
   ipcMain.handle('window:open-ide', (event, payload = {}) => {
     const from = windowIdOf(event);
-    if (!from || !payload.root || !Array.isArray(payload.panels) || !payload.panels.length) return { ok: false, error: 'Nothing to take out.' };
+    // One panel on its own — an extension's — or a project's IDE.
+    const kind = payload.kind === 'panel' ? 'panel' : 'ide';
+    if (!from || (kind === 'ide' && !payload.root) || !Array.isArray(payload.panels) || !payload.panels.length) return { ok: false, error: 'Nothing to take out.' };
     for (const [id, kind] of windowKinds) {
+      if (payload.kind === 'panel') break;
       if (kind !== 'ide' || id === from) continue;
       const stored = db.loadWorkspace(id);
       if ((stored?.panels ?? []).some((panel) => panel?.kind === 'files' && panel.root === payload.root)) {
@@ -4169,9 +4198,9 @@ function registerIpc() {
       panels: payload.panels,
       sections: [],
     });
-    db.setWindowKind(id, 'ide');
+    db.setWindowKind(id, kind);
     holdHandoff(id, { from, buffers: payload.buffers ?? [], sessions: payload.sessions ?? [] });
-    createWindow(id, payload.bounds ?? null, 'ide');
+    createWindow(id, payload.bounds ?? null, kind);
     return { ok: true, windowId: id };
   });
 
@@ -4459,6 +4488,43 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   jenkinsService = createJenkinsService();
   jenkinsService?.start();
   timelogbookService = createTimelogbookService();
+  if (timelogbookService) {
+    tasksService = new TasksService({
+      timelogbook: timelogbookService,
+      store: tasksStore(path.join(app.getPath('userData'), 'tasks.json')),
+      // The same answers the worktree inventory keeps: gh, or the Code Reviewer's forge for the repository.
+      pulls: async (root, branch) => (housekeeping?.pulls ? housekeeping.pulls.lookup(root, branch) : null),
+      // Where the person works: the folders of their sessions, newest first, and the Code Reviewer's checkouts.
+      knownFolders: () => {
+        if (!db?.db) return [];
+        const folders = db.db.prepare('SELECT start_cwd AS a, last_cwd AS b FROM sessions ORDER BY started_at DESC LIMIT 400').all().flatMap((row) => [row.b, row.a]);
+        try {
+          folders.push(...db.db.prepare('SELECT local_path AS p FROM cr_repo').all().map((row) => row.p));
+        } catch {
+          /* no Code Reviewer */
+        }
+        return folders.filter(Boolean);
+      },
+      // Every pull request the Code Reviewer follows, open or closed, for the cards that name a task.
+      knownPulls: () => {
+        if (!reviewService || !db?.db) return [];
+        return db.db
+          .prepare(`SELECT p.pr_id AS number, p.title, p.source, p.target, p.url, p.state, p.updated_on AS updatedAt, p.is_draft AS draft, r.name AS repo
+                    FROM cr_pr p LEFT JOIN cr_repo r ON r.id = p.repo_id ORDER BY p.updated_on DESC LIMIT 5000`)
+          .all();
+      },
+      sessions: () => [...liveSessions].map((id) => ({ id, lastOutputAt: lastOutputBySession.get(id) ?? null, lastTypedAt: db?.getSession(id)?.lastWorkedAt ?? null })),
+      idleSeconds: () => powerMonitor.getSystemIdleTime(),
+      locked: () => screenLocked,
+      emit: (event) => send('tasks:event', event),
+      chooseFolder: async ({ title }) => {
+        const picked = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow() ?? undefined, { title, properties: ['openDirectory'] });
+        return picked.canceled ? null : picked.filePaths[0] ?? null;
+      },
+      log: (line) => console.log(line),
+    });
+    tasksService.start();
+  }
   kubrikService = createKubrikService();
   // Connections that nobody is using are let go on a clock of its own.
   rdbService = createRdbService();
@@ -4700,7 +4766,7 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   drawMenu();
   // The Groups menu is the window in front's.
   app.on('browser-window-focus', (_event, win) => {
-    for (const [id, candidate] of windows) if (candidate === win && windowKinds.get(id) !== 'ide') lastWorkbenchId = id;
+    for (const [id, candidate] of windows) if (candidate === win && windowKinds.get(id) === 'main') lastWorkbenchId = id;
     drawMenuSoon();
   });
 
@@ -5495,6 +5561,7 @@ app.on('will-quit', () => {
   // Nothing is left in the background class by an app that is gone.
   resourceGovernor?.stop();
   jenkinsService?.stop();
+  tasksService?.stop();
   // Open connections are closed rather than left for each server to time out.
   rdbService?.stop();
   orgService?.stop();
@@ -5508,6 +5575,8 @@ app.on('will-quit', () => {
   if (!springStopped) springRuns.stopAll({ grace: 0 });
   jsRuns.stopAll();
   buildTasks.stopAll();
+  // Closed last, once everything that writes to it has been told to stop.
+  db?.close();
   /*
    * The database file given back its space, once: after old conversations
    * went and before incremental vacuum was on. The windows are gone and the
@@ -5532,6 +5601,15 @@ app.on('will-quit', () => {
  * anybody using the app.
  */
 
+/**
+ * A step of the quit failed after the quit was held back for it: nothing would
+ * ever start it again, and an install waiting on it would wait forever.
+ */
+function quitFailed(error) {
+  console.warn(`[quit] a step failed: ${error?.stack ?? error}`);
+  updates?.quitCancelled();
+}
+
 app.on('before-quit', (event) => {
   // Before anything is ended: once the sessions are closed and the database with them, a window that then refuses to go is a window over nothing.
   const unsaved = discardAll ? 0 : [...unsavedByWindow.values()].reduce((sum, count) => sum + count, 0);
@@ -5541,7 +5619,7 @@ app.on('before-quit', (event) => {
       if (!confirmed) { updates?.quitCancelled(); return; }
       discardAll = true;
       setImmediate(() => app.quit());
-    });
+    }).catch(quitFailed);
     return;
   }
   if (!quitConfirmed) {
@@ -5564,7 +5642,7 @@ app.on('before-quit', (event) => {
         // Quitting again from inside a cancelled quit is ignored; letting the
         // current sequence unwind first makes the second one take.
         setImmediate(() => app.quit());
-      });
+      }).catch(quitFailed);
       return;
     }
   }
@@ -5580,7 +5658,7 @@ app.on('before-quit', (event) => {
     springRuns.stopAll().then(() => {
       springStopped = true;
       setImmediate(() => app.quit());
-    });
+    }).catch(quitFailed);
     return;
   }
   // The company server hears that this device is closing, so it shows as away now; a second and a half at most.
@@ -5614,7 +5692,6 @@ app.on('before-quit', (event) => {
   context?.snapshotAll();
   context?.stop();
   for (const sessionId of liveSessions) db?.endSession(sessionId, null);
-  db?.close();
   clearInterval(adoptionSweep);
   cwdWatcher?.stop();
   ptys?.killAll();

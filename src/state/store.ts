@@ -5689,11 +5689,42 @@ export async function openInIdeWindow(panelId: string): Promise<{ ok: boolean; f
   return answer;
 }
 
+/**
+ * An extension's panel, out into a window of its own — a board or a cluster on
+ * a second screen — and back. What the panel shows is read again there: its
+ * frame starts over, the way it does after it hibernated.
+ */
+function extensionBundle(panelId: string) {
+  const panel = useStore.getState().panels[panelId];
+  if (!panel || panel.kind !== 'extension') return null;
+  return { panel: panel as unknown as FilePanel, panels: [panel], buffers: [] as Buffer[], sessions: [] as IdeHandoffSession[] };
+}
+
+export async function openInPanelWindow(panelId: string): Promise<{ ok: boolean; error?: string }> {
+  const bundle = extensionBundle(panelId);
+  if (!bundle) return { ok: false, error: 'Only an extension\'s view can go into a window of its own.' };
+  const leaf = makeLeaf([panelId]);
+  const answer = await window.api.ideWindow.open({
+    kind: 'panel',
+    root: '',
+    layout: leaf,
+    activeLeaf: leaf.id,
+    settings: useStore.getState().settings,
+    panels: bundle.panels,
+    buffers: [],
+    sessions: [],
+    bounds: null,
+  });
+  if (answer.ok) letGo(bundle);
+  return answer;
+}
+
 /** The IDE window's project, back into the workbench as a tab; this window then closes. */
 export async function moveBackToWorkbench(): Promise<{ ok: boolean; error?: string }> {
   const state = useStore.getState();
   const panelId = allTabs(state.layout).find((id) => state.panels[id]?.kind === 'files');
-  const bundle = panelId ? bundleOf(panelId) : null;
+  const extensionId = panelId ? null : allTabs(state.layout).find((id) => state.panels[id]?.kind === 'extension');
+  const bundle = panelId ? bundleOf(panelId) : extensionId ? extensionBundle(extensionId) : null;
   if (!bundle) return { ok: false, error: 'There is no project here to move back.' };
   const answer = await window.api.ideWindow.giveBack({ panels: bundle.panels, buffers: bundle.buffers, sessions: bundle.sessions });
   if (answer.ok) letGo(bundle);
@@ -5726,7 +5757,7 @@ function applyHandoff(handoff: IdeHandoff) {
     }
     let layout = prev.layout;
     let activeLeafId = prev.activeLeafId;
-    const tab = arriving.find((panel) => panel.kind === 'files');
+    const tab = arriving.find((panel) => panel.kind === 'files') ?? arriving.find((panel) => panel.kind === 'extension');
     if (tab) {
       const leafId = findLeaf(layout, activeLeafId) ? activeLeafId : (allLeaves(layout)[0]?.id ?? '');
       layout = insertTab(layout, leafId, tab.id);

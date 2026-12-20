@@ -1,3 +1,4 @@
+import { PanelWindow } from './components/PanelWindow';
 import { useShallow } from 'zustand/react/shallow';
 import { useEffect } from 'react';
 import { QuickOpen } from './components/QuickOpen';
@@ -204,6 +205,19 @@ export function App() {
   }, [languagesOff]);
 
   const zoomedLeaf = zoomedLeafId ? findLeaf(layout, zoomedLeafId) : null;
+
+  // An extension's view on its own, on another screen.
+  if (window.api.windowKind === 'panel') {
+    return (
+      <div className="app is-panel-window">
+        <PanelWindow />
+        <CiToasts />
+        <TerminalNotice />
+        {appearanceOpen && <AppearancePanel />}
+        <CloseConfirm />
+      </div>
+    );
+  }
 
   // A project in a window of its own: the IDE, and none of the workbench around it.
   if (window.api.windowKind === 'ide') {
@@ -441,7 +455,7 @@ export function handleMenuAction(id: string) {
       store.toggleZoom();
       break;
     case 'open-ide': {
-      if (window.api.windowKind === 'ide') {
+      if (window.api.windowKind !== 'main') {
         void moveBackToWorkbench();
         break;
       }

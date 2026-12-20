@@ -1,0 +1,22 @@
+{
+  "id": "tasks",
+  "name": "Tasks",
+  "version": "0.1.0",
+  "author": "Smart Terminal",
+  "summary": "Your Timelogbook boards beside your sessions: start a task and a Claude session opens on its own branch, and the task follows its pull request.",
+  "description": "Every board you have in Timelogbook — each project you are on, and your own to-dos — with its columns in the order of its workflow. Drag a card to move it. Start puts the task on you and in its first working column, makes a branch and a worktree for it in the project's repository (set it once per project, or pick it the first time), and opens a Claude session there that has been handed the task: description, subtasks, comments. The card then shows that session live. When the branch's pull request is opened, merged or closed, the task moves on by the board's own order — or to the column you chose for each event — and a comment on the task says why; for a project where you did not switch that on, the card offers the move instead. The time you work in a task's session is counted as effective time — only minutes you were at the computer, shared when several task sessions work at once — and Hours loads the week into your Timelogbook hours draft, which you send from Timelogbook. It works through the Timelogbook extension's connection: connect Timelogbook there first.",
+  "contributes": {
+    "panels": [
+      {
+        "id": "tasks",
+        "title": "Tasks",
+        "summary": "Your Timelogbook boards: start a task in a session of its own.",
+        "needs": null,
+        "launcher": true,
+        "icon": "tasks",
+        "listens": ["tasks", "timelogbook"],
+        "render": "panel.html"
+      }
+    ]
+  }
+}

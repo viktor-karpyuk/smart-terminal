@@ -154,7 +154,7 @@ const offThread = {
           const { Worker } = require('node:worker_threads');
           worker = new Worker(kubeWorkerPath(__dirname));
         } catch (error) {
-          reject(Object.assign(new Error(String(error?.message ?? error)), { fatal: true }));
+          reject(Object.assign(new Error(String(error?.message ?? error)), { fatal: true, unavailable: true }));
           return;
         }
         worker.on('message', ({ id, value, error }) => {
@@ -226,17 +226,28 @@ const offThread = {
  */
 async function offload(name, args = {}) {
   if (!OFFLOADED.has(name)) throw new Error(`${String(name)} is not a read that runs off the main thread`);
-  if (!offThread.off) {
+  if (offThread.off) return module.exports[name](args);
+  /*
+   * A thread that died on a read — out of memory on a huge cluster's JSON — is
+   * tried once more with a fresh one, and then the read fails. Doing it here
+   * instead would be that same read on the thread every terminal draws from,
+   * exactly when it is too big. Only a thread that cannot be started at all —
+   * a build without the worker file — means doing the reads here from then on.
+   */
+  for (let attempt = 0; ; attempt += 1) {
     try {
       const env = await environment();
       return await offThread.ask(name, args, { PATH: env.PATH });
     } catch (error) {
-      if (!error?.fatal) return { ok: false, error: String(error?.message ?? error) };
-      // A stop asked for (forgetEnvironment) is not a thread that cannot run: the next read starts another.
-      if (!/was stopped/.test(String(error?.message))) offThread.off = true;
+      const message = String(error?.message ?? error);
+      if (!error?.fatal) return { ok: false, error: message };
+      if (error.unavailable) {
+        offThread.off = true;
+        return module.exports[name](args);
+      }
+      if (attempt >= 1) return { ok: false, error: `The Kubernetes thread stopped while reading: ${message}` };
     }
   }
-  return module.exports[name](args);
 }
 
 async function run(args, { timeout = TIMEOUT, stdin = null } = {}) {
@@ -259,6 +270,10 @@ async function run(args, { timeout = TIMEOUT, stdin = null } = {}) {
       },
     );
     if (stdin != null) {
+      // kubectl gone before it read its input — missing, or refused at once — is an
+      // EPIPE on this pipe; unheard, that error takes the whole app down. Its own
+      // exit says what went wrong.
+      child.stdin.on('error', () => {});
       child.stdin.end(stdin);
     }
   });
@@ -1860,7 +1875,8 @@ async function topology({ context, namespace } = {}) {
  * that left out the database in another namespace would be a plan to break it.
  */
 async function plan({ context, ...request } = {}) {
-  const graph = await topology({ context });
+  // The whole cluster, so on the Kubernetes thread like the map itself.
+  const graph = await offload('topology', { context });
   if (!graph.ok) return graph;
   return planFrom(graph, request, context ?? '');
 }
