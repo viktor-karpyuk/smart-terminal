@@ -64,6 +64,8 @@ if (signing) {
  * packaged `package.json` is what `app.getName()` reads, and without it the
  * copy would wear a different name and still open the same database.
  */
+const path = require('node:path');
+
 const isDevCopy = process.env.SMART_TERMINAL_VARIANT === 'dev';
 const productName = isDevCopy ? 'Smart Terminal Dev' : 'Smart Terminal';
 
@@ -124,7 +126,13 @@ module.exports = {
       { target: 'deb', arch: ['x64'] },
     ],
     category: 'Development',
-    icon: 'resources/icon.png',
+    /*
+     * One PNG per size the hicolor theme knows, 16 to 512. A single 2048 px icon
+     * was installed under hicolor/2048x2048, a size the theme does not list, so
+     * no launcher or software centre could find it and every one of them showed
+     * a blank.
+     */
+    icon: 'resources/icons',
     // A desktop environment links a window to its launcher entry by matching the
     // window's class against the .desktop file's name. Left to default, the
     // entry is named after the product — "Smart Terminal", with a space — and
@@ -144,14 +152,18 @@ module.exports = {
       },
     },
   },
+  deb: {
+    // What a software centre reads to show the app: name, icon, description.
+    fpm: [`${path.join(__dirname, 'resources/linux/com.kubrik.smart_terminal.metainfo.xml')}=/usr/share/metainfo/com.kubrik.smart_terminal.metainfo.xml`],
+  },
   win: {
     // One portable executable, unsigned: a certificate is a purchase, so SmartScreen will say
     // "unknown publisher" once. An installer (nsis) is not offered from here because it is
     // finished by running it under wine, and wine does not run in the emulated container a Mac
     // builds in; it can come back from a Windows machine or runner.
-    // `icon.png` is 2048 px; electron-builder makes the .ico from it.
+    // Every size Windows draws, 16 to 256, made from icon.png rather than left to a resize at build time.
     target: [{ target: 'portable', arch: ['x64'] }],
-    icon: 'resources/icon.png',
+    icon: 'resources/icon.ico',
   },
   portable: {
     artifactName: 'Smart Terminal-${version}-portable.${ext}',

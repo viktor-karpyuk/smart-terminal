@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  What a software centre shows for Smart Terminal: its name, icon and description.
+  Installed by the .deb into /usr/share/metainfo (see `deb.fpm` in electron-builder.config.js).
+  The launchable names the .desktop file the package installs, and the icon is the
+  one installed into the hicolor theme under the same name.
+-->
+<component type="desktop-application">
+  <id>com.kubrik.smart_terminal</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Smart Terminal</name>
+  <summary>Many Claude Code sessions at once, in one window</summary>
+  <developer id="com.kubriksoftware">
+    <name>Kubrik Software</name>
+  </developer>
+  <description>
+    <p>
+      A workbench for running many Claude Code sessions at once, each on its own Claude account,
+      with an editor, git, and panels for Jenkins, Kubernetes, databases and code review beside them.
+    </p>
+  </description>
+  <launchable type="desktop-id">smart-terminal.desktop</launchable>
+  <icon type="stock">smart-terminal</icon>
+  <categories>
+    <category>Development</category>
+  </categories>
+  <url type="homepage">https://github.com/viktor-karpyuk/smart-terminal</url>
+  <provides>
+    <binary>smart-terminal</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+</component>
