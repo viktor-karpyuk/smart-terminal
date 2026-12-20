@@ -1156,6 +1156,11 @@
     .say-box textarea { width: 100%; resize: vertical; }
     .say-box .check.faint { opacity: .55; }
     .say-box .help.warn { margin-top: 6px; }
+  .run-strip.resolution { border-style: dashed; }
+  .run-strip.resolution.is-ready { border-color: var(--ok); border-style: solid; }
+  .run-strip.resolution.is-bad { border-color: var(--danger); }
+  .run-strip.resolution .run-step { flex: 1; }
+  .run-strip .dot.ok { background: var(--ok); }
 </style>
 
 <div id="app">
@@ -2499,11 +2504,12 @@
      * happening.
      */
     var live = runningList().filter(function (run) { return run.repoId === row.repoId && run.prId === row.pr.id; });
-    var runs = (live.length ? live : (row.runs || [])).filter(function (run) { return run.kind === 'review' || run.kind === 'fix'; });
-    if (!runs.length) return '';
+    var runs = (live.length ? live : (row.runs || [])).filter(function (run) { return run.kind === 'review' || run.kind === 'fix' || run.kind === 'conflicts'; });
+    if (!runs.length) return resolutionStrip(row);
     tickWhileRunning();
     return runs.map(function (run) {
-      var what = run.cancelled ? 'Stopping' : run.kind === 'fix' ? 'Fixing' : 'Reviewing';
+      // A conflicts run says which step: analysing, resolving, checking or pushing.
+      var what = run.cancelled ? 'Stopping' : run.kind === 'fix' ? 'Fixing' : run.kind === 'conflicts' ? conflictWord(run.title) : 'Reviewing';
       var step = run.step || (run.lines && run.lines.length ? run.lines[run.lines.length - 1] : null);
       return '<div class="run-strip' + (run.cancelled ? ' is-stopping' : '') + '">' +
         '<span class="dot busy"></span>' +
@@ -2513,6 +2519,60 @@
         (run.cancelled ? '' : '<button class="btn small" data-act="cancel-run" data-key="' + esc(run.key) + '" title="Stop this run">Stop</button>') +
         '</div>';
     }).join('');
+  }
+
+  function conflictWord(title) {
+    var t = String(title || '');
+    if (/^Pushing/i.test(t)) return 'Pushing the resolution';
+    if (/^Analy/i.test(t)) return 'Reading the conflicts';
+    if (/check/i.test(t)) return 'Checking the resolution';
+    if (/renumber/i.test(t)) return 'Renumbering migrations';
+    return 'Resolving conflicts';
+  }
+
+  /**
+   * A resolution waiting on the person, in the row: the board is where the
+   * person looks, and opening each pull request to find the Push button was
+   * the slow part of a morning with six of them.
+   */
+  function resolutionStrip(row) {
+    var r = row.resolution;
+    if (!r || r.busy || !row.pr || row.pr.state !== 'OPEN') return '';
+    var at = ' data-repo="' + esc(row.repoId) + '" data-pr="' + row.pr.id + '"';
+    var key = prKeyOf(row.repoId, row.pr.id);
+    var busyRow = state.busy && (state.busy['row-push:' + key] || state.busy['row-resolve:' + key]);
+    var files = r.files ? r.files + ' file' + (r.files === 1 ? '' : 's') : 'the conflicts';
+    var open = '<button class="btn small" data-act="open-pr"' + at + '>See it</button>';
+    var line = null;
+    var tone = '';
+    var buttons = '';
+    if (r.moved && (r.state === 'PROPOSED' || r.state === 'RESOLVED')) {
+      line = 'New commits since its conflicts were worked on: read them again';
+      buttons = '<button class="btn small"' + (busyRow ? ' disabled' : '') + ' data-act="row-fix"' + at + '>Fix conflicts again</button>' + open;
+    } else if (r.state === 'RESOLVED' && (r.check === 'FAILED' || r.check === 'TIMEOUT')) {
+      tone = ' is-bad';
+      line = 'Resolved ' + files + ', but the check ' + (r.check === 'FAILED' ? 'failed' : 'timed out');
+      buttons = '<button class="btn small"' + (busyRow ? ' disabled' : '') + ' data-act="row-resolve"' + at + '>Resolve again</button>' + open;
+    } else if (r.state === 'RESOLVED') {
+      tone = ' is-ready';
+      line = 'Resolved ' + files + (r.check === 'PASSED' ? ', check passed' : '') + ' — waiting for you to accept it';
+      buttons = '<button class="btn small go solid"' + (busyRow ? ' disabled' : '') + ' data-act="row-push"' + at + ' data-sha="' + esc(r.sha || '') + '">Accept and push</button>' + open;
+    } else if (r.state === 'PROPOSED') {
+      line = 'A plan for ' + files + ' is ready';
+      buttons = '<button class="btn small"' + (busyRow ? ' disabled' : '') + ' data-act="row-resolve"' + at + '>Resolve</button>' + open;
+    } else if (r.state === 'FAILED') {
+      tone = ' is-bad';
+      line = 'Resolving the conflicts failed' + (r.error ? ': ' + r.error : '');
+      buttons = open;
+    } else if (r.state === 'PUSHED' && !r.moved) {
+      // Accepted and pushed: what is left, from the row too.
+      tone = ' is-ready';
+      line = 'Resolution pushed' + (row.approvedByUs ? ', approved by you' : '') + ' — merge it once its build passes';
+      buttons = (row.approvedByUs ? '' : '<button class="btn small"' + (busyRow ? ' disabled' : '') + ' data-act="row-approve"' + at + '>Approve</button>') +
+        '<button class="btn small go solid"' + (busyRow ? ' disabled' : '') + ' data-act="row-merge"' + at + '>Merge</button>' + open;
+    }
+    if (!line) return '';
+    return '<div class="run-strip resolution' + tone + '"><span class="dot' + (tone === ' is-ready' ? ' ok' : '') + '"></span><span class="run-step" title="' + esc(line) + '">' + esc(line) + '</span>' + buttons + '</div>';
   }
 
   /**
@@ -3049,6 +3109,11 @@
    * the pull requests it waits for, so the main process skips it if one of
    * those did not merge in the same pass.
    */
+  /** How many of the chosen have a resolution waiting to be accepted. */
+  function waitingResolutions(picked) {
+    return picked.filter(function (one) { var r = one.row && one.row.resolution; return r && r.state === 'RESOLVED' && !r.moved && r.check !== 'FAILED' && r.check !== 'TIMEOUT'; }).length;
+  }
+
   function mergePlan(picked) {
     var known = knownRows();
     var chosen = {};
@@ -3160,8 +3225,25 @@
           btn('batch-op', 'approve', 'Approve', '', ' data-op="approve" title="Approve each one on the forge"') +
           btn('batch-op', 'update', 'Update from target', '', ' data-op="update" data-style="merge" title="Merge each one\'s target branch into it"') +
           btn('batch-op', 'rebase', 'Rebase', '', ' data-op="update" data-style="rebase" title="Rebase each one on its target branch"') +
+          btn('batch-fix', 'fix', 'Fix conflicts…', '', ' title="Resolve the conflicts of each one, in the merge order, and push — and merge each as it is fixed, if you say so"') +
+          (waitingResolutions(picked) ? btn('batch-push', 'push', 'Accept ' + waitingResolutions(picked) + ' resolution' + (waitingResolutions(picked) === 1 ? '' : 's'), 'go', ' title="Push each resolution that is waiting for you and whose check did not fail"') : '') +
           btn('batch-merge', 'merge', 'Merge ' + n + '…', 'go') +
         '</div>';
+      if (state.batchConfirm === 'fix') {
+        var order = mergePlan(picked);
+        var mergeToo = state.fixMerge !== false;
+        html += '<div class="batch-confirm"><div class="batch-confirm-title">Fix them one at a time, in this order. For each, the conflicts are read again — the one merged before may have moved its target — resolved by Claude in a copy, checked with the repository\'s check (and resolved once more if it fails), and pushed. A resolution whose check still fails is not pushed: it waits on the pull request for you, and the rest go on.</div><ol class="batch-plan">' +
+          order.map(function (one) {
+            var title = one.row ? one.row.pr.title : '';
+            var repo = one.row ? one.row.repoName : one.repoId;
+            var conflicts = one.row && one.row.conflicts && one.row.conflicts.length ? ' <span class="chip bad">' + one.row.conflicts.length + ' conflicting</span>' : ' <span class="chip">no conflicts</span>';
+            return '<li><span class="mono">#' + one.prId + '</span> <span class="batch-plan-title">' + esc(title) + '</span> <span class="chip">' + esc(repo) + '</span>' + conflicts +
+              (one.after.length ? ' <span class="faint">after #' + one.after.join(', #') + '</span>' : '') + '</li>';
+          }).join('') + '</ol>' +
+          '<label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" data-act="batch-fix-merge"' + (mergeToo ? ' checked' : '') + '> Merge each one as soon as it is fixed and its build passes (waits up to 30 minutes for the build; one whose build fails is not merged, and the ones after it are left)</label>' +
+          '<div class="row"><span class="spacer"></span><button class="btn small" data-act="batch-fix-cancel">Cancel</button> ' +
+          '<button class="btn small go solid" data-act="batch-fix-go"' + (order.length ? '' : ' disabled') + '>' + (mergeToo ? 'Fix and merge ' : 'Fix ') + order.length + (order.length === 1 ? ' pull request' : ' pull requests') + '</button></div></div>';
+      }
       if (state.batchConfirm === 'merge') {
         var plan = mergePlan(picked);
         var going = plan.filter(function (one) { return !one.why; });
@@ -7126,6 +7208,21 @@
     },
     'batch-merge': function () { state.batchConfirm = state.batchConfirm === 'merge' ? null : 'merge'; draw(); },
     'batch-merge-cancel': function () { state.batchConfirm = null; draw(); },
+    'batch-push': function () {
+      var picked = chosenRows().filter(function (one) { return one.row && one.row.resolution && one.row.resolution.state === 'RESOLVED'; });
+      if (!picked.length) return;
+      runBatch('push', picked.map(function (one) { return { repoId: one.repoId, prId: one.prId }; }), {}, ['Pushing', 'pushed']);
+    },
+    'batch-fix': function () { state.batchConfirm = state.batchConfirm === 'fix' ? null : 'fix'; draw(); },
+    'batch-fix-cancel': function () { state.batchConfirm = null; draw(); },
+    'batch-fix-merge': function (el) { state.fixMerge = Boolean(el.checked); draw(); },
+    'batch-fix-go': function () {
+      var order = mergePlan(chosenRows());
+      var mergeToo = state.fixMerge !== false;
+      state.batchConfirm = null;
+      if (!order.length) return;
+      runBatch('fix', order.map(function (one) { return { repoId: one.repoId, prId: one.prId, after: one.after }; }), { merge: mergeToo }, mergeToo ? ['Fixing and merging', 'fixed'] : ['Fixing', 'fixed']);
+    },
     'batch-merge-go': function () {
       var plan = mergePlan(chosenRows()).filter(function (one) { return !one.why; });
       state.batchConfirm = null;
@@ -7420,6 +7517,29 @@
     'open-prs': function (el) { go('prs', { repoId: el.getAttribute('data-repo'), prStates: ['OPEN'] }); },
     'open-url': function (el) { call('openUrl', { url: el.getAttribute('data-url') }).catch(fail); },
     'cancel-run': function (el) { call('cancelRun', { key: el.getAttribute('data-key') }).catch(fail); },
+    // A resolution accepted, resolved or fixed from its row, without opening the pull request.
+    'row-push': function (el) {
+      var repoId = el.getAttribute('data-repo'); var prId = Number(el.getAttribute('data-pr')); var sha = el.getAttribute('data-sha');
+      act('row-push:' + prKeyOf(repoId, prId), function () { return call('conflictsPush', Object.assign({ repoId: repoId, prId: prId }, sha ? { sha: sha } : {})); }, function (r) { say('#' + prId + ': pushed ' + String(r.sha || '').slice(0, 7)); load(); }, function () { load(); });
+    },
+    'row-resolve': function (el) {
+      var repoId = el.getAttribute('data-repo'); var prId = Number(el.getAttribute('data-pr'));
+      act('row-resolve:' + prKeyOf(repoId, prId), function () { return call('conflictsResolve', { repoId: repoId, prId: prId, note: '' }); }, function () { say('#' + prId + ': resolved — accept it when you have looked'); load(); }, function () { load(); });
+    },
+    'row-approve': function (el) {
+      var repoId = el.getAttribute('data-repo'); var prId = Number(el.getAttribute('data-pr'));
+      act('row-push:' + prKeyOf(repoId, prId), function () { return call('approve', { repoId: repoId, prId: prId }); }, function () { say('#' + prId + ' approved'); load(); });
+    },
+    // The same merge as the board's batch, for one: checked again for conflicts, migrations and the build right before.
+    'row-merge': function (el) {
+      var repoId = el.getAttribute('data-repo'); var prId = Number(el.getAttribute('data-pr'));
+      var row = knownRows()[prKeyOf(repoId, prId)];
+      runBatch('merge', [{ repoId: repoId, prId: prId, after: (row && row.after) || [] }], {}, ['Merging', 'merged']);
+    },
+    'row-fix': function (el) {
+      var repoId = el.getAttribute('data-repo'); var prId = Number(el.getAttribute('data-pr'));
+      runBatch('fix', [{ repoId: repoId, prId: prId }], { merge: false }, ['Fixing', 'fixed']);
+    },
     'dash-flag': function (el) {
       var flag = el.getAttribute('data-flag');
       var flags = state.dashFilter.flags;

@@ -623,9 +623,12 @@ class ReviewService {
            * the run is what it is doing; the rest of the log belongs to the
            * pull request's own screen, not to a table.
            */
+          // Where a resolution of its conflicts stands — proposed, resolving, resolved and waiting for you — for the row's own button.
+          resolution: open ? this.resolutionOf(pr, runs) : null,
           runs: runs.map((run) => ({
             key: run.key,
             kind: run.kind,
+            title: run.title ?? null,
             startedAt: run.startedAt,
             cancelled: Boolean(run.cancelled),
             step: run.lines.length ? run.lines[run.lines.length - 1] : null,
@@ -1295,6 +1298,115 @@ class ReviewService {
    * cleanly (Bitbucket). Conflicts come back as a refusal `conflicts`: the
    * conflict flow takes over from there.
    */
+  /**
+   * One pull request's conflicts, resolved and pushed with nobody pressing each
+   * step — and, when asked, merged once its build passes — for a batch run in
+   * the board's merge order.
+   *
+   * The same steps a person takes one by one: the conflicts read afresh (the
+   * target may have moved with the one merged before), resolved by Claude in a
+   * copy, the repository's check run, resolved once more with the check's
+   * output when it fails, and pushed. A resolution whose check still fails is
+   * not pushed: it is left on the pull request for the person to look at, and
+   * the batch goes on. Merged only through the same gates as a merge from the
+   * board — migrations, conflicts, the build — waiting for a build that is
+   * still running, never merging one that failed.
+   */
+  /**
+   * A resolution's state, as small as a row needs it: no diff, no files, no git.
+   *
+   * The saved job holds the whole diff of the merge — up to 200 KB — and the
+   * board is built for every pull request each time it is drawn, so it is read
+   * from the preferences already in memory and parsed only when it changed.
+   */
+  resolutionOf(pr, runs = []) {
+    const key = `conflicts:${pr.repoId}#${Number(pr.id)}`;
+    const raw = this.store.prefs()[key];
+    if (!raw) return null;
+    this.resolutions ??= new Map();
+    const kept = this.resolutions.get(key);
+    let slim = kept && kept.raw === raw ? kept.slim : null;
+    if (!slim) {
+      let job = null;
+      try {
+        job = JSON.parse(raw);
+      } catch {
+        return null;
+      }
+      slim = {
+        state: job.state ?? null,
+        sha: job.sha ?? null,
+        head: job.head ?? null,
+        check: job.check?.state ?? null,
+        files: Array.isArray(job.paths) ? job.paths.length : Array.isArray(job.files) ? job.files.length : null,
+        error: job.error ? String(job.error).slice(0, 300) : null,
+      };
+      if (this.resolutions.size > 500) this.resolutions.clear();
+      this.resolutions.set(key, { raw, slim });
+    }
+    const busy = runs.some((run) => run.kind === 'conflicts');
+    // A proposal or a resolution about other commits than the branch has now: stale, worked on again.
+    const same = (a, b) => Boolean(a && b) && (String(a).startsWith(String(b)) || String(b).startsWith(String(a)));
+    // Pushed: the branch should be at the pushed commit. Otherwise at the one that was worked on.
+    const moved = slim.state === 'PUSHED' ? Boolean(pr.headSha && slim.sha && !same(pr.headSha, slim.sha)) : Boolean(slim.head && pr.headSha && !same(pr.headSha, slim.head));
+    return { ...slim, busy, moved };
+  }
+
+  async fixAndMaybeMerge(repoId, prId, { merge = false, strategy = 'MERGE_COMMIT', waitMs = 30 * 60 * 1000, everyMs = 30 * 1000 } = {}) {
+    const e = this.engine;
+    const c = this.conflicts;
+    const done = [];
+    const paths = await e.checkConflicts(repoId, prId, { fetch: true }).catch(() => null);
+    if (paths === null) throw new Error('could not check its conflicts (the fetch or the check failed): try again');
+    if (paths.length) {
+      const pr = e.prOrThrow(repoId, prId);
+      let job = c.state(repoId, prId);
+      // A proposal is about two commits; one about others, or none, is made again.
+      const current = job && ['PROPOSED', 'RESOLVED'].includes(job.state) && job.head === pr.headSha;
+      if (!current) job = await c.analyze(repoId, prId);
+      if (job?.state !== 'CLEAN') {
+        if (job?.state !== 'RESOLVED') job = await c.resolve(repoId, prId);
+        const failing = (one) => one?.check && ['FAILED', 'TIMEOUT'].includes(one.check.state);
+        // Told what the check said, once: resolve carries the failure into its note.
+        if (failing(job)) job = await c.resolve(repoId, prId);
+        if (failing(job)) throw new Error(`its conflicts were resolved, but the repository's check still fails (${job.check.state}): the resolution is waiting on the pull request for you, not pushed`);
+        await c.push(repoId, prId, { sha: job.sha });
+        done.push(`${paths.length} conflicting file${paths.length === 1 ? '' : 's'} resolved and pushed`);
+      } else done.push('it merged cleanly already');
+    } else done.push('no conflicts');
+    if (!merge) return done.join('; ');
+
+    // The branch as the forge has it now — the push moved it — before asking to merge.
+    await e.loadPr(repoId, prId).catch(() => null);
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const pr = e.prOrThrow(repoId, prId);
+      try {
+        const out = await e.merge(repoId, prId, {
+          message: `Merged in ${pr.sourceBranch} (pull request #${pr.id})\n\n${pr.title}`,
+          strategy,
+          closeSourceBranch: true,
+          headSha: pr.headSha ?? null,
+        });
+        done.push(out?.alreadyMerged ? 'it was already merged' : 'merged');
+        return done.join('; ');
+      } catch (error) {
+        const reason = error?.refusal?.reason;
+        // The build of the pushed resolution still running: waited for, a while, and asked again.
+        if (reason === 'checks-pending' && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, everyMs));
+          continue;
+        }
+        // Somebody pushed meanwhile: what came in has not been looked at, so it is not merged.
+        if (reason === 'head-moved') {
+          await e.loadPr(repoId, prId).catch(() => null);
+          throw new Error(`${done.join('; ')}; then new commits arrived on the branch, so it was not merged: look at them`);
+        }
+        throw new Error(`${done.join('; ')}; not merged: ${String(error?.message ?? error)}`);
+      }
+    }
+  }
+
   async updateBranch(repoId, prId, { style = 'merge' } = {}) {
     let done;
     try {
@@ -2474,7 +2586,7 @@ class ReviewService {
        * out of order. Each is reported on its own; one refusal stops nothing.
        */
       batchPrs: async (args) => {
-        const op = ['publish', 'approve', 'update', 'merge'].includes(args.op) ? args.op : null;
+        const op = ['publish', 'approve', 'update', 'merge', 'fix', 'push'].includes(args.op) ? args.op : null;
         if (!op) throw new Error('Not an operation that can run on several pull requests.');
         const wanted = Array.isArray(args.prs) ? args.prs : [];
         if (!wanted.length) throw new Error('Nothing was chosen.');
@@ -2494,6 +2606,11 @@ class ReviewService {
           const prId = num(one?.prId);
           const ids = (list) => (Array.isArray(list) ? list : []).map(Number).filter(Number.isInteger);
           const waits = ids(one?.after).filter((id) => failedHere.has(`${repoId}#${id}`));
+          // Fixed to be merged after one that did not go in: its conflicts would be against a target that is not coming.
+          if (op === 'fix' && args.merge && waits.length) {
+            skip(repoId, prId, `#${waits.join(', #')} was not fixed and merged, and this one goes after it`);
+            continue;
+          }
           if (op === 'merge' && waits.length) {
             skip(repoId, prId, `#${waits.join(', #')} did not merge, and this one goes after it`);
             continue;
@@ -2544,6 +2661,17 @@ class ReviewService {
             } else if (op === 'update') {
               const out = await this.updateBranch(repoId, prId, { style });
               message = out?.message ?? null;
+            } else if (op === 'push') {
+              // A resolution accepted: pushed as it was resolved, and only one whose check did not fail.
+              const job = this.conflicts.state(repoId, prId);
+              if (!job || job.state !== 'RESOLVED') throw new Error('there is no resolution waiting to be pushed');
+              if (job.moved) throw new Error('the branch got new commits since it was resolved: resolve it again');
+              if (job.check && ['FAILED', 'TIMEOUT'].includes(job.check.state)) throw new Error(`its check ${job.check.state === 'FAILED' ? 'failed' : 'timed out'}: open it and resolve again, or push it from there`);
+              const out = await this.conflicts.push(repoId, prId, { sha: job.sha });
+              message = `pushed ${String(out?.sha ?? job.sha).slice(0, 7)}`;
+            } else if (op === 'fix') {
+              message = await this.fixAndMaybeMerge(repoId, prId, { merge: Boolean(args.merge), strategy });
+              if (args.merge) mergedHere.add(`${repoId}#${prId}`);
             } else {
               const pr = e.prOrThrow(repoId, prId);
               const out = await e.merge(repoId, prId, {
