@@ -6144,3 +6144,18 @@ html.is-window-blurred .tool-window-badge.is-build-running { animation: none; }
 .panel-window-back:hover { border-color: var(--accent); }
 .panel-window-body { flex: 1; min-height: 0; }
 .panel-failed { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--text-dim); }
+
+/* A session started from a task: its tab is the task. */
+.tab-task { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.tab-task-key { font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: var(--text); white-space: nowrap; }
+.tab-task-title { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.tab-task-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--text-faint); }
+.tab-task-dot.is-working { background: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent); }
+.tab-task-dot.is-waiting { background: var(--warn); }
+.tab-task-dot.is-review { background: var(--violet); }
+.tab-task-dot.is-merged { background: var(--ok); }
+.tab-task-prio { flex: none; }
+.tab-task-prio.is-highest, .tab-task-prio.is-high, .tab-task-prio.is-urgent, .tab-task-prio.is-critical { color: #e5534b; }
+.tab-task-prio.is-medium { color: #d4a72c; }
+.tab-task-prio.is-low, .tab-task-prio.is-lowest { color: #4b8bf5; }
+.tab-task-pr { font-size: 9.5px; font-weight: 700; letter-spacing: .04em; color: var(--violet); border: 1px solid color-mix(in srgb, var(--violet) 50%, transparent); border-radius: 4px; padding: 0 4px; line-height: 14px; }

@@ -5,6 +5,28 @@ import { formatBytes, sessionLabel, cutName } from '../lib/labels';
 import { SESSION_MIME } from '../lib/drag';
 import { SessionMark, CloseGlyph, MinusGlyph } from './icons';
 import { useNameMax } from '../lib/useNameMax';
+import { followTaskTabs, useTaskTabs, type TaskTab } from '../lib/taskTabs';
+
+followTaskTabs();
+
+/** Where a task's work stands, in one word: what the tab's dot and its hover say. */
+function workState(task: TaskTab, busy: boolean): { word: string; tone: string } {
+  if (task.stage === 'merged') return { word: 'Merged', tone: 'merged' };
+  if (task.pr?.state === 'OPEN') return { word: 'In review', tone: 'review' };
+  if (busy) return { word: 'Working', tone: 'working' };
+  return { word: 'Waiting for you', tone: 'waiting' };
+}
+
+function PriorityGlyph({ code }: { code?: string }) {
+  const c = String(code ?? '').toLowerCase();
+  if (!c) return null;
+  const d = c === 'highest' || c === 'critical' || c === 'urgent' ? 'M3 9l5-4 5 4M3 13l5-4 5 4' : c === 'high' ? 'M3 11l5-5 5 5' : c === 'medium' ? 'M3 6h10M3 10h10' : c === 'low' ? 'M3 5l5 5 5-5' : 'M3 3l5 4 5-4M3 7l5 4 5-4';
+  return (
+    <svg className={`tab-task-prio is-${c}`} width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={d} />
+    </svg>
+  );
+}
 
 interface Props {
   sessionId: string;
@@ -60,6 +82,8 @@ function SessionTabView({ sessionId, selected, tight, grouped }: Props) {
   const minimizeSession = useStore((s) => s.minimizeSession);
   // A folder's terminal moved out of it: the arrow puts it back in the folder's strip.
   const home = useStore((s) => terminalHome(sessionId, s));
+  // Started from a task on the board: the tab is that task.
+  const task = useTaskTabs((s) => s.bySession[sessionId]);
 
   if (!session) return null;
   const color = profile?.color ?? '#5c6370';
@@ -79,6 +103,16 @@ function SessionTabView({ sessionId, selected, tight, grouped }: Props) {
       }}
       draggable={!renaming}
       title={[
+        ...(task
+          ? [
+              `${task.key} — ${task.title}`,
+              `${task.status?.label ?? ''}${task.priority?.label ? ` · ${task.priority.label} priority` : ''}`,
+              `${workState(task, Boolean(session.busy)).word}${task.pr?.number ? ` · PR #${task.pr.number} ${String(task.pr.state ?? '').toLowerCase()}` : ' · no pull request yet'}`,
+              `branch ${task.branch}${task.minutes ? ` · ${Math.floor(task.minutes / 60)}:${String(task.minutes % 60).padStart(2, '0')} effective` : ''}`,
+              ...(task.suggest ? [`offered: move it to ${task.suggest.label ?? ''}`] : []),
+              '',
+            ]
+          : []),
         // The whole name first: the tab may be showing only the start of it.
         sessionLabel(session, homedir),
         `${profile?.name ?? 'account'}${profile?.configDir ? '' : ' (default config)'}`,
@@ -157,7 +191,17 @@ function SessionTabView({ sessionId, selected, tight, grouped }: Props) {
           }}
         />
       ) : (
-        <span className="tab-title">{cutName(sessionLabel(session, homedir), nameMax)}</span>
+        task ? (
+          <span className="tab-task">
+            <span className={`tab-task-dot is-${workState(task, Boolean(session.busy)).tone}`} />
+            <span className="tab-task-key">{task.key}</span>
+            <PriorityGlyph code={task.priority?.code} />
+            {!tight && <span className="tab-task-title">{cutName(task.title, Math.max(12, nameMax - task.key.length - 4))}</span>}
+            {task.pr?.state === 'OPEN' && <span className="tab-task-pr">PR</span>}
+          </span>
+        ) : (
+          <span className="tab-title">{cutName(sessionLabel(session, homedir), nameMax)}</span>
+        )
       )}
       {/* Running by itself, or stopped because it needs you — the second is the one
           worth spotting from across the screen. */}

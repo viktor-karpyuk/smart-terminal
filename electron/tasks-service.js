@@ -331,6 +331,10 @@ class TasksService {
     }
     if (learned) this.store.save();
     for (const column of filled) column.category = (column.statuses ?? []).map((st) => kinds[st.id]).find(Boolean) ?? null;
+    if (this.factsChanged) {
+      this.factsChanged = false;
+      this.emit({ type: 'links' });
+    }
     return { ...board, columns: filled, settings: this.settingsOf(projectId) };
   }
 
@@ -360,6 +364,7 @@ class TasksService {
     const prs = this.prsOf(task.key);
     const link = this.link(task.key);
     if (!link) return prs.length ? { ...task, prs } : task;
+    this.noteFacts(link, task);
     const live = this.sessions().some((s) => s.id === link.sessionId);
     if (link.pr?.url && !prs.some((pr) => pr.url === link.pr.url)) prs.unshift({ ...link.pr, repo: path.basename(link.repo ?? '') });
     return { ...task, prs, link: { sessionId: link.sessionId, live, branch: link.branch, worktree: link.worktree, stage: link.stage, pr: link.pr ?? null, minutes: Math.round(Object.values(link.minutes ?? {}).reduce((a, b) => a + b, 0)), suggest: link.suggest ?? null } };
@@ -484,6 +489,41 @@ class TasksService {
   async watch({ key, on = true } = {}) {
     await this.ask('tasks_watch_task', { key, watch: Boolean(on) }, { write: true });
     return { watching: Boolean(on) };
+  }
+
+  /** What a started task's session tab shows, kept fresh from whatever read of the task came last. */
+  noteFacts(link, task) {
+    const facts = {
+      title: task.title ?? link.title,
+      priority: task.priority ?? null,
+      status: task.status ? { label: task.status.label, category: task.status.category } : null,
+      type: task.type ?? null,
+    };
+    if (JSON.stringify(link.facts ?? null) === JSON.stringify(facts)) return;
+    link.facts = facts;
+    this.store.save();
+    this.factsChanged = true;
+  }
+
+  /** Every session working on a task, with what its tab says about that task. */
+  tabs() {
+    const live = new Set(this.sessions().map((s) => s.id));
+    const tabs = Object.values(this.store.get().links)
+      .filter((link) => link.sessionId && live.has(link.sessionId))
+      .map((link) => ({
+        sessionId: link.sessionId,
+        key: link.key,
+        title: link.facts?.title ?? link.title ?? '',
+        priority: link.facts?.priority ?? null,
+        status: link.facts?.status ?? null,
+        type: link.facts?.type ?? null,
+        stage: link.stage,
+        pr: link.pr ?? null,
+        branch: link.branch,
+        minutes: Math.round(Object.values(link.minutes ?? {}).reduce((a, b) => a + b, 0)),
+        suggest: link.suggest ? { label: link.suggest.label, stage: link.suggest.stage } : null,
+      }));
+    return { tabs };
   }
 
   link(key) {
@@ -711,6 +751,7 @@ class TasksService {
       stage: known?.stage === 'pr' ? 'pr' : 'started',
       startedAt: known?.startedAt ?? this.now(),
       minutes: known?.minutes ?? {},
+      facts: { title: task.title ?? '', priority: task.priority ?? null, status: task.status ? { label: task.status.label, category: task.status.category } : null, type: task.type ?? null },
     };
     this.store.save();
     this.emit({ type: 'links' });
@@ -940,6 +981,7 @@ class TasksService {
       configure: () => this.configure(args),
       pickRepo: () => this.pickRepo(args),
       repos: () => this.repos(args),
+      tabs: () => this.tabs(),
       move: () => this.move(args),
       setDone: () => this.setDone(args),
       begin: () => this.begin(args),

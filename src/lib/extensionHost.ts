@@ -334,7 +334,7 @@ const TIMELOGBOOK_VERBS = new Map<string, Channel>([
  * Tasks: the boards, over the Timelogbook connection. What it reads and writes
  * is Timelogbook's, as the person, so it asks for the Timelogbook permissions.
  */
-const TASKS_READ = ['state', 'spaces', 'board', 'personal', 'task', 'detail', 'assignable', 'week', 'repos'] as const;
+const TASKS_READ = ['state', 'spaces', 'board', 'personal', 'task', 'detail', 'assignable', 'week', 'repos', 'tabs'] as const;
 const TASKS_WRITE = ['configure', 'pickRepo', 'move', 'setDone', 'link', 'forget', 'accept', 'dismiss', 'loadWeek', 'checkNow', 'comment', 'update', 'assign', 'create', 'watch', 'instructions'] as const;
 /** A task begun: a worktree, and a Claude session opened in it with the task's brief. */
 const TASKS_APP = ['start', 'openSession', 'tell'] as const;
