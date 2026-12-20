@@ -1,3 +1,4 @@
+import { PanelBoundary } from './components/PanelBoundary';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App, handleMenuAction } from './App';
@@ -59,6 +60,8 @@ followWindowState();
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <PanelBoundary name="This window">
+      <App />
+    </PanelBoundary>
   </StrictMode>,
 );

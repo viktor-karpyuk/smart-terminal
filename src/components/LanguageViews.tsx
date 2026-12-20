@@ -458,12 +458,15 @@ export function ContributedView({ panelId, viewId }: { panelId: string; viewId: 
   const [reload, setReload] = useState(0);
   const epoch = useProjectEpoch((s) => s.epoch);
   const scroller = useRef<HTMLDivElement>(null);
+  /** The files this view reads the text of (pom.xml, angular.json, `*.routes.ts`): a save of one of them changes the view. */
+  const readList = useRef<string[]>([]);
 
   useEffect(() => {
     if (!view || !root) return;
     let alive = true;
     const rule = languageById(view.language);
     const files = workbench?.projectFiles.find((pf) => pf.language === view.language);
+    readList.current = (files?.read ?? []).map(String);
     if (!rule || !hasCapability(rule, 'project') || !files) {
       setProblem('The extension that adds this view is not on.');
       return;
@@ -529,8 +532,21 @@ export function ContributedView({ panelId, viewId }: { panelId: string; viewId: 
   // Something was created, renamed or removed under the folder: read it again, a moment later.
   useEffect(() => {
     let timer: number | null = null;
-    const stop = window.api.git.onChanged(({ root: changed, kind }) => {
+    const stop = window.api.git.onChanged(({ root: changed, kind, dirs, structural }) => {
       if (kind !== 'tree' || !(root.startsWith(changed) || changed.startsWith(root))) return;
+      /*
+       * Only what this view shows can change it: a file created, renamed or removed,
+       * or a save of a file it reads. A save of any other file — what a session does
+       * all day — re-walked the whole project for nothing.
+       */
+      if (!structural && Array.isArray(dirs)) {
+        const read = readList.current;
+        const touchesRead = dirs.some((dir) => {
+          const name = dir.slice(dir.lastIndexOf('/') + 1);
+          return read.some((want) => (want.startsWith('*') ? name.endsWith(want.slice(1)) : name === want));
+        });
+        if (!touchesRead) return;
+      }
       if (timer !== null) window.clearTimeout(timer);
       // Claude creates files in bursts, and each read walks the whole project in the main process.
       timer = window.setTimeout(() => setReload((n) => n + 1), 2000);

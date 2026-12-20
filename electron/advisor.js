@@ -205,6 +205,8 @@ async function runOnce(profile, prompt) {
         });
       },
     );
+    // Gone before it read the prompt is an EPIPE, which no try catches; unheard, it takes the app down.
+    child.stdin.on('error', () => {});
     try {
       child.stdin.end(prompt);
     } catch {

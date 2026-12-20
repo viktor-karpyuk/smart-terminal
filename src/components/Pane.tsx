@@ -23,6 +23,7 @@ import { ExtensionView } from './ExtensionView';
 import { PlusIcon, ChevronDownIcon, MinimizeIcon, MaximizeIcon, CloseGlyph } from './icons';
 import { PanelTab } from './PanelTab';
 import { GitWindow } from './GitPanel';
+import { PanelBoundary } from './PanelBoundary';
 import { legible } from '../lib/looks';
 import { Popover } from './Popover';
 import { sessionLabel } from '../lib/labels';
@@ -458,8 +459,11 @@ function PaneView({ leaf }: { leaf: LeafNode }) {
           anything until it is.
         */}
         {extensionTabs.map((id) => (
-          <ExtensionView key={id} panelId={id} showing={id === leaf.active} />
+          <PanelBoundary key={id} name="This view">
+            <ExtensionView panelId={id} showing={id === leaf.active} />
+          </PanelBoundary>
         ))}
+        <PanelBoundary key={leaf.active ?? 'empty'} name={leaf.active && panelIds.includes(leaf.active) ? 'This panel' : 'This tab'}>
         {leaf.active && panelIds.includes(leaf.active) && activePanelKind !== 'extension' ? (
           activePanelKind === 'monitor' ? (
             <MonitorPanel key={leaf.active} panelId={leaf.active} />
@@ -489,6 +493,7 @@ function PaneView({ leaf }: { leaf: LeafNode }) {
         ) : (
           <EmptyPane leafId={leaf.id} />
         )}
+        </PanelBoundary>
 
         {(draggingId || draggingGroup || draggingPane) && (
           <div

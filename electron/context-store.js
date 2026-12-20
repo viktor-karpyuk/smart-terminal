@@ -8,6 +8,8 @@ const { linesSince } = require('./jsonl-tail');
 const SNAPSHOT_INTERVAL = 8000;
 /** How long one sweep may hold the main thread before leaving the rest for the next. */
 const SWEEP_BUDGET_MS = 40;
+/** How long a session whose transcript could not be found waits before the account is searched again. */
+const LOCATE_RETRY_MS = 60_000;
 /** The most of one transcript read in one go: a first follow of a long one comes in pieces. */
 const INGEST_CHUNK_BYTES = 4 * 1024 * 1024;
 
@@ -331,8 +333,16 @@ class ContextStore {
     if (coords) {
       const live = transcriptPath(coords);
       if (statTime(live)) return live;
-      const found = locateTranscript(coords.configDir ?? null, coords.claudeSessionId, [coords.cwd]);
-      if (found) return found;
+      if (coords.located && statTime(coords.located)) return coords.located;
+      // Searching is one existence check per project folder of the account — hundreds —
+      // and a session that has not said anything yet has no transcript to find. So a
+      // miss is remembered for a while instead of searched again on every call.
+      const now = Date.now();
+      if (!coords.searchedAt || now - coords.searchedAt >= LOCATE_RETRY_MS) {
+        coords.searchedAt = now;
+        coords.located = locateTranscript(coords.configDir ?? null, coords.claudeSessionId, [coords.cwd])?.file ?? null;
+        if (coords.located) return coords.located;
+      }
     }
     try {
       const meta = JSON.parse(fs.readFileSync(path.join(snapshotPath(sessionId), 'meta.json'), 'utf8'));

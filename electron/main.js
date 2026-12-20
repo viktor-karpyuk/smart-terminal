@@ -215,6 +215,8 @@ if (!isPrimaryInstance) {
     if (win.isMinimized()) win.restore();
     win.focus();
   });
+  // From here on, an error nobody caught is written down rather than lost.
+  require('./crash-log').installCrashLog(app.getPath('userData'));
 }
 
 /** Every open window, by the id its workspace is stored under. */
@@ -1817,7 +1819,9 @@ function createWindow(windowId = randomUUID(), bounds = null, kind = 'main') {
   });
 
   win.webContents.on('will-prevent-unload', (event) => {
-    if (discardAll || discardingWindows.has(windowId)) { event.preventDefault(); return; }
+    // A quit under way has already asked about unsaved files, and ended the sessions:
+    // staying now would leave a window over an app that has stopped.
+    if (discardAll || isQuitting || discardingWindows.has(windowId)) { event.preventDefault(); return; }
     const choice = dialog.showMessageBoxSync(win, {
       type: 'warning',
       buttons: ['Leave without saving', 'Stay'],
@@ -2169,33 +2173,46 @@ function registerIpc() {
 
     const claudeSessionId = options.resumeSessionId || options.claudeSessionId;
     windowByPty.set(result.id, windowIdOf(_e));
-    if (options.sessionId) {
-      liveSessions.add(options.sessionId);
-      sessionByPty.set(result.id, options.sessionId);
-      announceRoster();
-      db.openSession({
-        id: options.sessionId,
-        profileId: profile.id,
-        profileName: profile.name,
-        claudeSessionId: claudeSessionId ?? null,
-        kind,
-        title: options.title ?? null,
-        startCwd: result.cwd,
-        resumedFrom: options.resumedFrom ?? null,
-        windowId: windowIdOf(_e),
-      });
-    }
-    if (kind === 'claude' && claudeSessionId && options.sessionId) {
-      context.track(options.sessionId, {
-        claudeSessionId,
-        cwd: result.cwd,
-        configDir: profile.configDir ?? null,
-        profileId: profile.id,
-        record: Boolean(options.record),
-        withCommands: options.recordCommands !== false,
-        ptyId: result.id,
-      });
-      if (options.record) db.updateSession(options.sessionId, { storeTranscript: true });
+    try {
+      if (options.sessionId) {
+        liveSessions.add(options.sessionId);
+        sessionByPty.set(result.id, options.sessionId);
+        announceRoster();
+        db.openSession({
+          id: options.sessionId,
+          profileId: profile.id,
+          profileName: profile.name,
+          claudeSessionId: claudeSessionId ?? null,
+          kind,
+          title: options.title ?? null,
+          startCwd: result.cwd,
+          resumedFrom: options.resumedFrom ?? null,
+          windowId: windowIdOf(_e),
+        });
+      }
+      if (kind === 'claude' && claudeSessionId && options.sessionId) {
+        context.track(options.sessionId, {
+          claudeSessionId,
+          cwd: result.cwd,
+          configDir: profile.configDir ?? null,
+          profileId: profile.id,
+          record: Boolean(options.record),
+          withCommands: options.recordCommands !== false,
+          ptyId: result.id,
+        });
+        if (options.record) db.updateSession(options.sessionId, { storeTranscript: true });
+      }
+    } catch (error) {
+      // The window never hears of this process, so nothing would ever close it: a
+      // shell and a `claude` running unseen until quit, still in the roster.
+      try { ptys.kill(result.id); } catch { /* already gone */ }
+      forgetPty(result.id);
+      if (options.sessionId && ![...sessionByPty.values()].includes(options.sessionId)) {
+        liveSessions.delete(options.sessionId);
+        context.untrack(options.sessionId);
+        announceRoster();
+      }
+      throw error;
     }
     return result;
   });
@@ -5508,6 +5525,8 @@ app.on('will-quit', () => {
   if (!springStopped) springRuns.stopAll({ grace: 0 });
   jsRuns.stopAll();
   buildTasks.stopAll();
+  // Closed last, once everything that writes to it has been told to stop.
+  db?.close();
   /*
    * The database file given back its space, once: after old conversations
    * went and before incremental vacuum was on. The windows are gone and the
@@ -5532,6 +5551,15 @@ app.on('will-quit', () => {
  * anybody using the app.
  */
 
+/**
+ * A step of the quit failed after the quit was held back for it: nothing would
+ * ever start it again, and an install waiting on it would wait forever.
+ */
+function quitFailed(error) {
+  console.warn(`[quit] a step failed: ${error?.stack ?? error}`);
+  updates?.quitCancelled();
+}
+
 app.on('before-quit', (event) => {
   // Before anything is ended: once the sessions are closed and the database with them, a window that then refuses to go is a window over nothing.
   const unsaved = discardAll ? 0 : [...unsavedByWindow.values()].reduce((sum, count) => sum + count, 0);
@@ -5541,7 +5569,7 @@ app.on('before-quit', (event) => {
       if (!confirmed) { updates?.quitCancelled(); return; }
       discardAll = true;
       setImmediate(() => app.quit());
-    });
+    }).catch(quitFailed);
     return;
   }
   if (!quitConfirmed) {
@@ -5564,7 +5592,7 @@ app.on('before-quit', (event) => {
         // Quitting again from inside a cancelled quit is ignored; letting the
         // current sequence unwind first makes the second one take.
         setImmediate(() => app.quit());
-      });
+      }).catch(quitFailed);
       return;
     }
   }
@@ -5580,7 +5608,7 @@ app.on('before-quit', (event) => {
     springRuns.stopAll().then(() => {
       springStopped = true;
       setImmediate(() => app.quit());
-    });
+    }).catch(quitFailed);
     return;
   }
   // The company server hears that this device is closing, so it shows as away now; a second and a half at most.
@@ -5614,7 +5642,6 @@ app.on('before-quit', (event) => {
   context?.snapshotAll();
   context?.stop();
   for (const sessionId of liveSessions) db?.endSession(sessionId, null);
-  db?.close();
   clearInterval(adoptionSweep);
   cwdWatcher?.stop();
   ptys?.killAll();
