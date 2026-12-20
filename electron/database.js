@@ -36,6 +36,14 @@ function parseFindings(raw) {
   }
 }
 
+/** What a statement does once the database is closed: nothing, and nothing found. */
+const CLOSED_STATEMENT = Object.freeze({
+  run: () => ({ changes: 0, lastInsertRowid: 0 }),
+  get: () => undefined,
+  all: () => [],
+  iterate: () => [][Symbol.iterator](),
+});
+
 class Database {
   constructor(file = path.join(app.getPath('userData'), 'smart-terminal.db')) {
     this.file = file;
@@ -57,8 +65,13 @@ class Database {
   #cacheStatements() {
     const raw = this.db;
     const compile = raw.prepare.bind(raw);
+    const run = raw.exec.bind(raw);
     const kept = new Map();
+    // After the quit closed the file, a late write — a window saying goodbye, a
+    // service still stopping — is dropped rather than thrown from an IPC listener.
+    raw.exec = (sql) => (this.closed ? undefined : run(sql));
     raw.prepare = (sql) => {
+      if (this.closed) return CLOSED_STATEMENT;
       let statement = kept.get(sql);
       if (statement) {
         kept.delete(sql);
@@ -2211,6 +2224,7 @@ class Database {
   }
 
   close() {
+    if (this.closed) return;
     try {
       // Lets SQLite refresh its query plans from the statistics it gathered.
       this.db.exec('PRAGMA optimize');
@@ -2218,6 +2232,7 @@ class Database {
     } catch {
       /* already closed */
     }
+    this.closed = true;
   }
 }
 

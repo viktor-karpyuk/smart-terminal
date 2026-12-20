@@ -39,6 +39,8 @@ class Session {
     const jdb = jdkHome && fs.existsSync(path.join(jdkHome, 'bin', exe)) ? path.join(jdkHome, 'bin', exe) : 'jdb';
     this.syncing = Promise.resolve();
     this.child = spawn(jdb, ['-attach', `localhost:${port}`], { stdio: ['pipe', 'pipe', 'pipe'] });
+    // A command written to a jdb that has just died is an EPIPE; its exit is handled below.
+    this.child.stdin.on('error', () => {});
     this.child.stdout.on('data', (chunk) => this.read(String(chunk)));
     this.child.stderr.on('data', (chunk) => this.onEvent({ type: 'output', runId, text: String(chunk) }));
     /*

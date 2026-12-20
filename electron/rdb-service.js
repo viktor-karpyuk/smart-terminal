@@ -170,7 +170,14 @@ function runTool(file, args, { env, input } = {}) {
         reject(new Error((said.length ? said : lines.slice(-6)).join('\n').slice(0, 1500) || `${path.basename(file)} ended with code ${code}`));
       }
     });
-    if (input) input.pipe(child.stdin);
+    if (input) {
+      // A tool that exits before reading it all — a wrong password — is an EPIPE here,
+      // and an unreadable file an error on the other end; unheard, either takes the
+      // app down. The tool's exit, or the file's error, is what is reported.
+      child.stdin.on('error', () => {});
+      input.on('error', (error) => { clearTimeout(timer); child.kill(); reject(error); });
+      input.pipe(child.stdin);
+    }
   });
 }
 
