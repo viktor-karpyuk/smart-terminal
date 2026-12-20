@@ -610,6 +610,9 @@ function Frame({
         if (channel === 'kubrik') {
           return reply(true, await window.api.kubrik.call(name.slice(7), args), undefined);
         }
+        if (channel === 'tasks') {
+          return reply(true, await window.api.taskBoard.call(name.slice(6), args), undefined);
+        }
         if (channel === 'timelogbook') {
           // The address and the key are the main process's: the panel only names verbs and tools.
           return reply(true, await window.api.timelogbook.call(name.slice(12), args), undefined);
@@ -973,6 +976,41 @@ function Frame({
       }
 
       // A Timelogbook task: the app reads it from Timelogbook and hands it over.
+      /*
+       * A task begun from the board. The main process puts the task on the person
+       * and in its working column, and makes its branch and worktree; the session
+       * opens there, is handed the task, and is linked to it so the board can show
+       * it and the task's time is counted. A task already being worked on brings
+       * its session to the front instead.
+       */
+      if (name === 'tasks.start') {
+        const begun = await window.api.taskBoard.call('begin', { key: args.key });
+        if (begun.ok === false || begun.needsRepo) return begun;
+        if (begun.already && typeof begun.sessionId === 'string' && store.sessions[begun.sessionId]) {
+          store.focusSession(begun.sessionId);
+          return { ok: true, sessionId: begun.sessionId, already: true };
+        }
+        const sessionId = await claudeFor(panelId, { cwd: String(begun.cwd ?? ''), title: String(begun.title ?? args.key ?? 'task'), fresh: true });
+        if (!sessionId) return { ok: false, error: 'the app could not open a session' };
+        await window.api.taskBoard.call('link', { key: args.key, sessionId });
+        store.focusSession(sessionId);
+        const handed = await window.api.analysis.handOver(sessionId, String(begun.brief ?? ''));
+        return { ok: true, sessionId, delivered: handed.delivered ?? false, notes: begun.notes ?? [] };
+      }
+      // More for a task's session, from the task: delivered as the person's own words at its prompt.
+      if (name === 'tasks.tell') {
+        const id = String(args.sessionId ?? '');
+        if (!store.sessions[id]) return { ok: false, error: 'That session is closed.' };
+        const handed = await window.api.analysis.handOver(id, String(args.text ?? ''));
+        return { ok: true, delivered: handed.delivered ?? false };
+      }
+      if (name === 'tasks.openSession') {
+        const id = String(args.sessionId ?? '');
+        if (!store.sessions[id]) return { ok: false, error: 'That session is closed.' };
+        store.focusSession(id);
+        return { ok: true };
+      }
+
       if (name === 'timelogbook.ask') {
         const found = await window.api.timelogbook.call('brief', { key: args.key, title: args.title });
         if (found.ok === false) return found;
@@ -1259,6 +1297,12 @@ function Frame({
   useEffect(() => {
     if (!view.listens?.includes('timelogbook')) return;
     return window.api.timelogbook.onEvent((payload) => tell('timelogbook', payload));
+  }, [view.listens]);
+
+  // Tasks: a task started, linked, or moved after its pull request.
+  useEffect(() => {
+    if (!view.listens?.includes('tasks')) return;
+    return window.api.taskBoard.onEvent((payload) => tell('tasks', payload));
   }, [view.listens]);
 
   // Kubrik OS, the same.

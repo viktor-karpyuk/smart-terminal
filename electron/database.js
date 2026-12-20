@@ -1657,7 +1657,7 @@ class Database {
 
   /** Say what a window is. Written once, when an IDE window is made; a row with none is the workbench. */
   setWindowKind(windowId, kind) {
-    this.db.prepare('UPDATE windows SET kind = ? WHERE id = ?').run(kind === 'ide' ? 'ide' : null, windowId);
+    this.db.prepare('UPDATE windows SET kind = ? WHERE id = ?').run(kind === 'ide' || kind === 'panel' ? kind : null, windowId);
   }
 
   /** Windows that were open last time, so a launch brings them all back. */

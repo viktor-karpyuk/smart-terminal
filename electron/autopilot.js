@@ -31,8 +31,18 @@ function looksLikeADecision(screen) {
   if (!screen) return false;
   // Raw output, so strip the escape sequences the terminal would have eaten.
   const text = screen
+    /*
+     * Claude lays its words out with cursor moves, not spaces — `enter\e[8Gto\e[11Gconfirm`
+     * — so a move is a space here, or "enter to confirm" reads "entertoconfirm" and
+     * no dialog is ever recognised: a message typed into one answers it.
+     */
     // eslint-disable-next-line no-control-regex
-    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
+    .replace(/\u001b\[\d*[CG]/g, ' ')
+    // Links and other operating-system commands, whole.
+    // eslint-disable-next-line no-control-regex
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/\u001b\[[0-9;?>=<]*[A-Za-z]/g, '')
     // eslint-disable-next-line no-control-regex
     .replace(/\u001b[()][A-Z0-9]/g, '');
 
