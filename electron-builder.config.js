@@ -14,9 +14,14 @@
  * different command or a different file to be edited:
  *
  *   APPLE_TEAM_ID=XXXXXXXXXX \
- *   APPLE_ID=you@example.com \
- *   APPLE_APP_SPECIFIC_PASSWORD=abcd-efgh-ijkl-mnop \
+ *   APPLE_KEYCHAIN_PROFILE=smart-terminal \
  *   npm run dist
+ *
+ * The profile is made once per machine, by the person who holds the password, with
+ * `xcrun notarytool store-credentials smart-terminal --apple-id … --team-id …`: the
+ * password goes into the login keychain and never into a shell or a file. An App
+ * Store Connect key (APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER) or
+ * APPLE_ID with APPLE_APP_SPECIFIC_PASSWORD work too.
  *
  * With none of those set the result is exactly the unsigned DMG as before.
  *
@@ -33,18 +38,24 @@
  */
 
 const teamId = process.env.APPLE_TEAM_ID;
-const appleId = process.env.APPLE_ID;
-const applePassword = process.env.APPLE_APP_SPECIFIC_PASSWORD;
+const env = process.env;
 
 // Signing needs the certificate; notarising needs an Apple ID on top of it, so
 // the two are decided separately. Signing without notarising is still useful —
 // it is what a self-distributed build inside one team looks like.
 const signing = Boolean(teamId);
-const notarising = signing && Boolean(appleId && applePassword);
+// electron-builder reads these itself; this only decides whether to ask it to.
+const notarising =
+  signing &&
+  Boolean(
+    env.APPLE_KEYCHAIN_PROFILE ||
+      (env.APPLE_ID && env.APPLE_APP_SPECIFIC_PASSWORD) ||
+      (env.APPLE_API_KEY && env.APPLE_API_KEY_ID && env.APPLE_API_ISSUER),
+  );
 
 if (signing) {
   console.log(
-    `[build] signing for team ${teamId}${notarising ? ' and notarising' : ' (not notarising: APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD unset)'}`,
+    `[build] signing for team ${teamId}${notarising ? ' and notarising' : ' (not notarising: no APPLE_KEYCHAIN_PROFILE, Apple ID or API key)'}`,
   );
 } else {
   console.log('[build] unsigned build — first launch will need right-click → Open');
@@ -115,7 +126,9 @@ module.exports = {
           entitlementsInherit: 'resources/entitlements.mac.plist',
         }
       : {}),
-    ...(notarising ? { notarize: { teamId } } : {}),
+    // A boolean since electron-builder 25: the credentials come from the
+    // environment. An object here fails the configuration check.
+    notarize: notarising,
   },
   linux: {
     // AppImage runs on anything without being installed, which is the closest
