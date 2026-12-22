@@ -237,3 +237,29 @@ test('effective minutes: at the computer, with the task session working or typed
   assert.strictEqual(row.day, '2026-12-21');
   assert.strictEqual(row.human, 2);
 });
+
+test('the board asks for pages Timelogbook accepts, and still shows more than one page of tasks', async () => {
+  const timelogbook = fakeTimelogbook();
+  for (let n = 100; n < 220; n += 1) {
+    timelogbook.tasks[`KBK-${n}`] = { key: `KBK-${n}`, title: `Task ${n}`, projectId: 'p1', version: 1, status: { id: 'todo', category: 'OPEN' }, assignee: null };
+  }
+  const run = timelogbook.run.bind(timelogbook);
+  timelogbook.run = async (name, args, who, options) => {
+    if (name !== 'tasks_search_tasks' || args.mine) return run(name, args, who, options);
+    timelogbook.calls.push({ name, args });
+    if (!Number.isInteger(args.size) || args.size < 1 || args.size > 50) {
+      return { isError: true, data: { code: 'INVALID_ARGUMENT', message: 'Invalid argument «size»: expected an integer from 1 to 50' } };
+    }
+    const all = Object.values(timelogbook.tasks).filter((t) => args.statusId.includes(t.status.id));
+    const items = all.slice(args.page * args.size, (args.page + 1) * args.size);
+    const data = { items, page: { hasMore: (args.page + 1) * args.size < all.length } };
+    return { isError: false, data, text: JSON.stringify(data) };
+  };
+  const { tasks } = service({ timelogbook });
+  const board = await tasks.board({ projectId: 'p1' });
+  const todo = board.columns.find((column) => column.id === 'c1');
+  assert.equal(todo.tasks.length, 121);
+  const searches = timelogbook.calls.filter((call) => call.name === 'tasks_search_tasks');
+  assert.ok(searches.every((call) => call.args.size <= 50));
+  assert.equal(searches.length, 3);
+});

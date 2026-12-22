@@ -29,6 +29,10 @@ const { execFile } = require('node:child_process');
 const { weekOf, weekMinutes, planLoads, resolveTargets, loadDrafts } = require('./hours-sync');
 const { taskKey } = require('./review-rules');
 
+/** The largest page Timelogbook's task search accepts, and how many of them a board reads. */
+const SEARCH_PAGE = 50;
+const SEARCH_PAGES = 6;
+
 const MINUTE = 60_000;
 /** Longer than this without touching the computer is away, and not counted. */
 const AWAY_AFTER_SECONDS = 5 * 60;
@@ -319,8 +323,9 @@ class TasksService {
     let more = false;
     let failed = null;
     if (statusIds.length) {
-      const args = { ...where, statusId: statusIds, size: 100, ...(sprintId && !kanban ? { sprintId } : {}), ...(mine ? { mine: true } : {}), ...(q ? { q } : {}) };
-      for (let page = 0; page < 3; page += 1) {
+      // Timelogbook takes at most 50 a page; six pages keep the 300 a board has always shown.
+      const args = { ...where, statusId: statusIds, size: SEARCH_PAGE, ...(sprintId && !kanban ? { sprintId } : {}), ...(mine ? { mine: true } : {}), ...(q ? { q } : {}) };
+      for (let page = 0; page < SEARCH_PAGES; page += 1) {
         try {
           const answer = await this.ask('tasks_search_tasks', { ...args, page });
           found.push(...(answer.items ?? []));
