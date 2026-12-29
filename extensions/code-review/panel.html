@@ -1464,13 +1464,25 @@
   .mig-card.is-clash { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
   .mig-card-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; }
   .mig-number { font-family: ui-monospace, Menlo, monospace; font-size: 1.25rem; font-weight: 650; font-variant-numeric: tabular-nums; }
-  .mig-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 0.9fr) auto; align-items: center; gap: 12px; padding: 9px 14px; border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+  .mig-row { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) auto; align-items: start; gap: 8px 16px; padding: 11px 14px; border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+  .mig-what { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  .mig-name-line { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .mig-name { font-weight: 600; }
+  .mig-chips { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+  .mig-stmt { font-family: ui-monospace, Menlo, monospace; font-size: 0.833rem; padding: 1px 7px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); color: var(--text-dim); }
+  .mig-stmt b { font-weight: 600; color: var(--accent); }
+  .mig-who { min-width: 0; }
+  .mig-who .mig-title { white-space: normal; }
+  .mig-tools { display: flex; align-items: center; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+  .mig-turn { font-family: ui-monospace, Menlo, monospace; font-size: 0.875rem; padding: 1px 9px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border)); color: var(--warn); white-space: nowrap; }
+  .mig-turn.is-same { border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); color: var(--ok); }
+  .mig-sql { grid-column: 1 / -1; margin: 4px 0 0; padding: 10px 12px; max-height: 360px; overflow: auto; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-size: 0.875rem; line-height: 1.5; white-space: pre; }
   .mig-row.is-target { background: color-mix(in srgb, var(--text-faint) 5%, transparent); }
   .mig-where { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; }
   .mig-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 200px; }
   .mig-sub { flex-basis: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mig-sub .is-accent { color: var(--accent); }
-  .mig-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); font-size: 0.917rem; }
+  .mig-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-faint); font-size: 0.833rem; }
   .mig-pos { white-space: nowrap; }
   @media (max-width: 800px) { .mig-row { grid-template-columns: minmax(0, 1fr); } }
 </style>
@@ -4747,7 +4759,45 @@
   // ---- every migration in flight --------------------------------------------
 
   function loadMigrations(refresh) {
-    return call('migrationInventory', { refresh: Boolean(refresh) }).then(function (r) { state.migrations = { repos: r.repos, at: Date.now() }; });
+    return call('migrationInventory', { refresh: Boolean(refresh) }).then(function (r) {
+      state.migrations = { repos: r.repos, at: Date.now() };
+      loadMigrationDetails(r.repos || []);
+    });
+  }
+
+  /*
+   * What each migration does, and where the plan takes it: read after the list
+   * is drawn, from the clone (each file's statements) and from the plan (its
+   * number at its pull request's turn), then drawn again. The list never waits
+   * for them.
+   */
+  function migKey(repoId, prId, path) { return repoId + '|' + (prId || '') + '|' + path; }
+  function loadMigrationDetails(repos) {
+    state.migInfo = state.migInfo || {};
+    var asked = repos.map(function (repo) {
+      var files = [];
+      (repo.prs || []).forEach(function (pr) {
+        (pr.files || []).forEach(function (f) { if (!state.migInfo[migKey(repo.repoId, pr.prId, f.path)]) files.push({ prId: pr.prId, path: f.path }); });
+        (pr.files || []).forEach(function (f) { (f.with || []).forEach(function (o) { if (o.prId == null && !state.migInfo[migKey(repo.repoId, '', o.path)]) files.push({ branch: o.branch, path: o.path }); }); });
+      });
+      if (!files.length) return null;
+      return call('migrationFiles', { repoId: repo.repoId, files: files }).then(function (r) {
+        (r.files || []).forEach(function (one) { state.migInfo[migKey(repo.repoId, one.prId, one.path)] = one; });
+      }, function () {});
+    }).filter(Boolean);
+    var plan = call('planMigrations').then(function (r) {
+      state.migAtTurn = {};
+      (r.repos || []).forEach(function (repo) {
+        repo.turns.forEach(function (turn) { turn.files.forEach(function (f) { state.migAtTurn[repo.repoId + '|' + turn.prId + '|' + f.file] = f.atTurn; }); });
+      });
+    }, function () {});
+    Promise.all(asked.concat([plan])).then(function () { if (state.view === 'migrations') drawQuietly(); });
+  }
+
+  /** A migration's file name as words: V0996__core_sku_presentation.sql → "Core sku presentation". */
+  function migTitle(name) {
+    var words = String(name || '').replace(/\.sql$/i, '').replace(/^[Vv]?\d+(?:[._]\d+)*__?/, '').replace(/[_-]+/g, ' ').trim();
+    return words ? words.charAt(0).toUpperCase() + words.slice(1) : String(name || '');
   }
 
   /*
@@ -4833,16 +4883,28 @@
             '<div class="mig-card-head"><span class="mig-number">V' + esc(g.number) + '</span><span class="pl-state ' + tone + '">' + said + '</span><span class="spacer"></span>' +
               (dup && lead ? '<button class="btn small primary" data-act="mig-fix" data-repo="' + esc(repo.repoId) + '" data-key="' + esc(key) + '">Renumber…</button>' : '') + '</div>' +
             g.rows.map(function (row) {
-              if (!row.pr) {
-                return '<div class="mig-row is-target"><span class="mig-where"><span class="mono">' + esc(row.f.branch) + '</span><span class="pl-faint">already merged</span></span>' +
-                  '<span class="mig-file mono" title="' + esc(row.f.path) + '">' + esc(row.f.name) + '</span><span class="pl-state">keeps it</span></div>';
-              }
-              return '<div class="mig-row"><span class="mig-where"><button class="link pl-num" data-act="open-pr" data-repo="' + esc(repo.repoId) + '" data-pr="' + row.pr.prId + '">#' + row.pr.prId + '</button>' +
-                  '<span class="mig-title">' + esc(row.pr.title) + '</span>' +
-                  '<span class="pl-faint mig-sub">' + esc(row.pr.author) + ' · <span class="mono">' + esc(row.pr.sourceBranch) + '</span>' +
-                    (row.carriers.length ? ' · <span class="is-accent" title="Branches cut from #' + row.pr.prId + ' carry this same file">also carried by #' + row.carriers.join(', #') + '</span>' : '') + '</span></span>' +
-                '<span class="mig-file mono" title="' + esc(row.f.path) + '">' + esc(row.f.name) + '</span>' +
-                '<span class="pl-faint mig-pos" title="Where it sits among its pull request\'s own migrations">' + row.f.position + ' of ' + row.f.of + '</span></div>';
+              var mk = migKey(repo.repoId, row.pr ? row.pr.prId : '', row.f.path);
+              var info = state.migInfo && state.migInfo[mk];
+              var open = Boolean(state.migOpen && state.migOpen[mk]);
+              var stmts = info && info.statements ? info.statements : [];
+              var atTurn = row.pr && state.migAtTurn ? state.migAtTurn[repo.repoId + '|' + row.pr.prId + '|' + row.f.name] : null;
+              var what = '<div class="mig-what">' +
+                  '<div class="mig-name-line"><span class="mig-name">' + esc(migTitle(row.f.name)) + '</span><span class="mig-file mono" title="' + esc(row.f.path) + '">' + esc(row.f.name) + '</span></div>' +
+                  '<div class="mig-chips">' + (info ? (info.missing ? '<span class="pl-faint">not in the clone yet — fetch to read it</span>' :
+                    stmts.slice(0, 4).map(function (one) { var parts = one.split(' '); var obj = parts.pop(); return '<span class="mig-stmt"><b>' + esc(parts.join(' ')) + '</b> ' + esc(obj) + '</span>'; }).join('') +
+                    (stmts.length > 4 ? '<span class="pl-faint">+' + (stmts.length - 4) + ' more</span>' : '') +
+                    '<span class="pl-faint">' + info.lines + ' line' + (info.lines === 1 ? '' : 's') + '</span>') : '<span class="pl-faint">reading…</span>') + '</div></div>';
+              var tools = '<div class="mig-tools">' +
+                  (atTurn != null ? '<span class="mig-turn' + (String(atTurn) === String(row.f.number) ? ' is-same' : '') + '" title="The number the plan gives it at its pull request\'s turn">' + (String(atTurn) === String(row.f.number) ? 'stays at its turn' : '→ V' + atTurn + ' at its turn') + '</span>' : '') +
+                  (row.pr ? '<span class="pl-faint mig-pos" title="Where it sits among its pull request\'s own migrations">' + row.f.position + ' of ' + row.f.of + '</span>' : '<span class="pl-state">keeps it</span>') +
+                  (info && !info.missing ? '<button class="btn small' + (open ? ' on' : '') + '" data-act="mig-sql" data-key="' + esc(mk) + '" data-repo="' + esc(repo.repoId) + '" data-pr="' + (row.pr ? row.pr.prId : '') + '" data-branch="' + esc(row.pr ? '' : row.f.branch) + '" data-path="' + esc(row.f.path) + '">SQL</button>' : '') + '</div>';
+              var who = !row.pr
+                ? '<div class="mig-who"><span class="mono">' + esc(row.f.branch) + '</span> <span class="pl-faint">already merged</span></div>'
+                : '<div class="mig-who"><button class="link pl-num" data-act="open-pr" data-repo="' + esc(repo.repoId) + '" data-pr="' + row.pr.prId + '">#' + row.pr.prId + '</button> <span class="mig-title">' + esc(row.pr.title) + '</span>' +
+                  '<div class="pl-faint mig-sub">' + esc(row.pr.author) + ' · <span class="mono">' + esc(row.pr.sourceBranch) + '</span>' +
+                    (row.carriers.length ? ' · <span class="is-accent" title="Branches cut from #' + row.pr.prId + ' carry this same file">also carried by #' + row.carriers.join(', #') + '</span>' : '') + '</div></div>';
+              var sql = open ? '<pre class="mig-sql mono">' + (state.migText && state.migText[mk] != null ? esc(state.migText[mk]) : 'Reading…') + '</pre>' : '';
+              return '<div class="mig-row' + (row.pr ? '' : ' is-target') + '">' + what + who + tools + sql + '</div>';
             }).join('') + '</article>';
         }).join('') + '</div></div>';
       });
@@ -8106,6 +8168,21 @@
     },
     'plan-tab': function (el) { state.planTab = el.getAttribute('data-tab'); state.planPick = {}; if (state.planTab === 'outside') findForPlan(); if (state.planTab === 'migrations') loadPlanMigrations(); draw(); },
     'plan-migrations-refresh': function () { loadPlanMigrations(); },
+    'mig-sql': function (el) {
+      var key = el.getAttribute('data-key');
+      state.migOpen = state.migOpen || {};
+      state.migOpen[key] = !state.migOpen[key];
+      state.migText = state.migText || {};
+      if (state.migOpen[key] && state.migText[key] == null) {
+        var file = { path: el.getAttribute('data-path') };
+        if (el.getAttribute('data-pr')) file.prId = Number(el.getAttribute('data-pr')); else file.branch = el.getAttribute('data-branch');
+        call('migrationFiles', { repoId: el.getAttribute('data-repo'), files: [file], text: true }).then(function (r) {
+          state.migText[key] = (r.files && r.files[0] && r.files[0].text) || '';
+          drawQuietly();
+        }, fail);
+      }
+      draw();
+    },
     'plan-console': function (el) {
       var key = el.getAttribute('data-key');
       var item = (state.plan && state.plan.items || []).filter(function (one) { return one.key === key; })[0];
