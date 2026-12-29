@@ -1170,7 +1170,8 @@
   .plan-unlimited { display: inline-block; width: 120px; padding: 4px 0; color: var(--text); }
   .plan-scope { margin: 8px 0 12px; }
   .plan-scope summary { cursor: pointer; color: var(--text-dim); }
-  .plan-steps { display: inline-flex; gap: 2px; flex-wrap: wrap; }
+  .plan-steps { display: inline-flex; gap: 2px; flex-wrap: nowrap; white-space: nowrap; }
+  .plan-items td:nth-child(2) { min-width: 470px; }
   .plan-step { font-size: 0.75rem; padding: 0 5px; border-radius: 4px; color: var(--text-faint); border: 1px solid transparent; }
   .plan-step.done { color: var(--text-dim); background: var(--bg-elevated); }
   .plan-step.now { color: var(--accent); border-color: var(--accent); }
