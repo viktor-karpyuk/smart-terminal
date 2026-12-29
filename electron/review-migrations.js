@@ -312,6 +312,20 @@ function renumberPlan({ clashes = [], prs = [], targets = new Map(), reserved = 
     return out;
   };
 
+  /*
+   * A file several pull requests add under the same path is one migration
+   * carried by stacked branches — a branch cut from another brings that one's
+   * files along. It belongs to the pull request opened first among them, and
+   * is renumbered there only: the others receive the new name when it merges
+   * and they are brought up to date. Renumbering it in each of them made the
+   * same migration three times under three numbers.
+   */
+  const ownerOf = new Map();
+  for (const pr of prs.slice().sort((a, b) => String(a.opened ?? '9999').localeCompare(String(b.opened ?? '9999')) || a.prId - b.prId)) {
+    for (const file of pr.added ?? []) if (!ownerOf.has(file)) ownerOf.set(file, pr.prId);
+  }
+  const carried = (prId, file) => ownerOf.has(file) && ownerOf.get(file) !== prId;
+
   const decisions = [];
   const problems = [];
   // The lowest number each losing pull request has to give up: it is renumbered from there.
@@ -335,6 +349,8 @@ function renumberPlan({ clashes = [], prs = [], targets = new Map(), reserved = 
       if (member.prId === keeper.prId) continue;
       // The same file the keeper has is not a second migration (a stacked pull request carries its parent's).
       if (member.path === keeper.path) continue;
+      // Nor is a file this one carries from the branch it was cut from: that one renumbers it.
+      if (carried(member.prId, member.path)) continue;
       const at = plain(clash.number);
       if (at === null) {
         problems.push(`${path.posix.basename(member.path)} in #${member.prId} has the dotted version ${clash.number}, which cannot be renumbered automatically.`);
@@ -361,7 +377,7 @@ function renumberPlan({ clashes = [], prs = [], targets = new Map(), reserved = 
     const from = losesFrom.get(prId);
     const files = (pr.added ?? [])
       .map((file) => ({ file, number: plain(migrationNumber(file)) }))
-      .filter((one) => one.number !== null && one.number >= from)
+      .filter((one) => one.number !== null && one.number >= from && !carried(prId, one.file))
       .sort((a, b) => a.number - b.number || a.file.localeCompare(b.file));
     const renames = [];
     for (const one of files) {
