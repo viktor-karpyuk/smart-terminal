@@ -1,3 +1,4 @@
+import { watchPlanResolvers } from './lib/planResolve';
 import { PanelWindow } from './components/PanelWindow';
 import { useShallow } from 'zustand/react/shallow';
 import { useEffect } from 'react';
@@ -138,6 +139,8 @@ export function App() {
   useEffect(() => window.api.jenkins.onOpen((place) => useStore.getState().openJenkinsAt(place)), []);
   // A Code Reviewer notification was clicked (a pull request that started conflicting): its pull request, opened.
   useEffect(() => window.api.review.onOpen((place) => useStore.getState().openReviewerAt(place)), []);
+  // The review plan's sessions that take a stuck pull request to the end: opened and closed for it.
+  useEffect(() => watchPlanResolvers(), []);
 
   // The platform on the root, for the few rules that differ — the title bar
   // only leaves room for traffic lights where there are traffic lights.

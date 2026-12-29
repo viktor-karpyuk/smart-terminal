@@ -98,6 +98,30 @@ const TOOLS = [
       'not written yet — and two migrations with the same number are only discovered at the merge.',
     inputSchema: { type: 'object', properties: { count: { type: 'string', description: 'How many numbers you need. 1 by default, at most 10.' } }, additionalProperties: false },
   },
+  {
+    name: 'other_repos',
+    description: 'List the other repositories the Code Reviewer knows (the back end, other services, the front end), which you can read but never change. Use it when your change depends on another repository: its contract, a DTO, an endpoint, an error code.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'search_other_repo',
+    description: 'Search another repository for a regular expression (case ignored), at a branch of its remote — the default branch unless you name one. Read only; the person\'s clone is not touched.',
+    inputSchema: { type: 'object', properties: {
+      repo: { type: 'string', description: 'The repository\'s name, as other_repos lists it.' },
+      pattern: { type: 'string', description: 'What to look for: a regular expression.' },
+      path: { type: 'string', description: 'Only under this folder or file, from the repository root. Optional.' },
+      branch: { type: 'string', description: 'The branch to read. Its default branch when left out.' },
+    }, required: ['repo', 'pattern'], additionalProperties: false },
+  },
+  {
+    name: 'read_other_repo',
+    description: 'Read a file of another repository (or list a folder), at a branch of its remote — the default branch unless you name one. Read only.',
+    inputSchema: { type: 'object', properties: {
+      repo: { type: 'string', description: 'The repository\'s name, as other_repos lists it.' },
+      path: { type: 'string', description: 'The file or folder, from the repository root.' },
+      branch: { type: 'string', description: 'The branch to read. Its default branch when left out.' },
+    }, required: ['repo', 'path'], additionalProperties: false },
+  },
 ];
 
 function ask(tool, args) {

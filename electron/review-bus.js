@@ -42,7 +42,7 @@ const IGNORED_DIRS = new Set(['.git', 'target', 'build', 'node_modules', 'out', 
 const SCAN_LIMIT = 200000;
 
 /** What each tool is, for the MCP server's `tools/list`. The server has its own copy; a test keeps the two in step. */
-const TOOL_NAMES = ['peers', 'inbox', 'notify', 'claim', 'who_touched', 'release', 'migration_number'];
+const TOOL_NAMES = ['peers', 'inbox', 'notify', 'claim', 'who_touched', 'release', 'migration_number', 'other_repos', 'search_other_repo', 'read_other_repo'];
 
 const now = () => new Date().toISOString();
 
@@ -517,7 +517,63 @@ class ReviewBus {
       return `Use exactly ${numbers.join(', ')}. They are reserved for you: no other session or fix will be given them.`;
     }
 
+    if (name === 'other_repos' || name === 'read_other_repo' || name === 'search_other_repo') return this.otherRepo(name, member, args);
+
     return `There is no tool called \`${name}\`.`;
+  }
+
+  /*
+   * The other repositories the Code Reviewer knows, read and never written:
+   * a fix in the front end that depends on the back end's contract reads it
+   * here instead of giving up with "I could not read the backend". Read from
+   * git (`git show` / `git grep` at a branch of the clone's remote), so the
+   * person's clone is not touched, whatever branch it has checked out.
+   */
+  async otherRepo(name, member, args) {
+    const repos = this.store.repos().filter((repo) => repo.localPath && repo.id !== member.repoId);
+    const remoteOf = async (repo) => (typeof this.git.remotes === 'function' ? (await liveForgeRemote(this.git, repo).catch(() => null))?.name : null) ?? 'origin';
+    const defaultOf = async (repo, remote) => {
+      const head = await this.git.run(repo.localPath, ['symbolic-ref', '--short', `refs/remotes/${remote}/HEAD`]).catch(() => null);
+      if (head?.ok && head.stdout.trim()) return head.stdout.trim().replace(`${remote}/`, '');
+      for (const guess of ['develop', 'main', 'master']) {
+        const has = await this.git.run(repo.localPath, ['rev-parse', '--verify', '--quiet', `${remote}/${guess}`]).catch(() => null);
+        if (has?.ok) return guess;
+      }
+      return null;
+    };
+    if (name === 'other_repos') {
+      if (!repos.length) return 'The Code Reviewer knows no other repository with a clone on this machine.';
+      const lines = ['Other repositories you can read (never write) with `read_other_repo` and `search_other_repo`:'];
+      for (const repo of repos.slice(0, 80)) {
+        const remote = await remoteOf(repo);
+        lines.push(`- ${repo.name}  (default branch: ${(await defaultOf(repo, remote)) ?? 'unknown'})`);
+      }
+      return lines.join('\n');
+    }
+    const wanted = String(args.repo ?? '').trim().toLowerCase();
+    const repo = repos.find((one) => one.name.toLowerCase() === wanted) ?? repos.find((one) => one.name.toLowerCase().includes(wanted));
+    if (!wanted || !repo) return `No repository called "${args.repo ?? ''}". Ask \`other_repos\` for their names.`;
+    const remote = await remoteOf(repo);
+    const branch = String(args.branch ?? '').trim() || (await defaultOf(repo, remote));
+    if (!branch || /[\s~^:?*\[\\]|\.\./.test(branch)) return 'Say which branch to read (`branch`).';
+    const ref = `${remote}/${branch}`;
+    const where = String(args.path ?? '').trim().replace(/^\/+/, '');
+    if (where.includes('..')) return 'A path inside the repository, please.';
+    if (name === 'read_other_repo') {
+      if (!where) return 'Missing `path`: the file (or folder) to read, from the repository root.';
+      const tree = await this.git.run(repo.localPath, ['ls-tree', '--name-only', `${ref}:${where}`]).catch(() => null);
+      if (tree?.ok) return [`${repo.name} @ ${branch}: ${where}/ holds`, ...tree.stdout.split('\n').filter(Boolean).slice(0, 300)].join('\n');
+      const shown = await this.git.run(repo.localPath, ['show', `${ref}:${where}`]).catch(() => null);
+      if (!shown?.ok) return `${where} is not in ${repo.name} at ${branch}.`;
+      const text = shown.stdout.length > 60000 ? `${shown.stdout.slice(0, 60000)}\n… (cut at 60 000 characters)` : shown.stdout;
+      return `${repo.name} @ ${branch}: ${where}\n\n${text}`;
+    }
+    const pattern = String(args.pattern ?? '').trim();
+    if (!pattern) return 'Missing `pattern`: what to look for (a regular expression, case ignored).';
+    const found = await this.git.run(repo.localPath, ['grep', '-n', '-I', '-i', '-E', '--max-count=20', '-e', pattern, ref, '--', ...(where ? [where] : [])]).catch(() => null);
+    if (!found?.ok || !found.stdout.trim()) return `Nothing matches /${pattern}/ in ${repo.name} at ${branch}${where ? ` under ${where}` : ''}.`;
+    const lines = found.stdout.split('\n').filter(Boolean).map((line) => line.replace(`${ref}:`, ''));
+    return [`${repo.name} @ ${branch}, /${pattern}/:`, ...lines.slice(0, 200), ...(lines.length > 200 ? [`… and ${lines.length - 200} more: narrow it with \`path\`.`] : [])].join('\n');
   }
 
   /**
@@ -575,6 +631,9 @@ function busSection(pending) {
     '5. Si tenés que crear una migración, pedí el número con `migration_number`. El que parece',
     '   libre mirando el repositorio puede estar tomado en la rama de otro PR o reservado por otra',
     '   sesión, y dos migraciones con el mismo número se descubren recién al mergear.',
+    '6. Si el arreglo depende de otro repositorio (el contrato del backend, un DTO, un endpoint),',
+    '   leelo con `other_repos`, `search_other_repo` y `read_other_repo`: son de sólo lectura y leen',
+    '   la rama que digas del remoto. No digas que no pudiste verificarlo sin haberlos usado.',
   );
   return lines.join('\n');
 }

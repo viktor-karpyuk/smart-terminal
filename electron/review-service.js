@@ -1,5 +1,7 @@
 'use strict';
 
+const { trustFolder } = require('./claude-trust');
+
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -2521,6 +2523,7 @@ class ReviewService {
       planRemove: (args) => s.plan.remove({ key: str(args.key, 'A pull request') }),
       planExclude: (args) => s.plan.exclude({ keys: Array.isArray(args.keys) ? args.keys.map(String).slice(0, 500) : [], repoId: args.repoId ? String(args.repoId) : null }),
       planRetry: (args) => s.plan.retry({ key: str(args.key, 'A pull request') }),
+      planResolveClaim: (args) => s.plan.claimResolve({ key: str(args.key, 'A pull request'), sessionId: args.sessionId ? String(args.sessionId) : null }),
       planSkip: (args) => s.plan.skip({ key: str(args.key, 'A pull request') }),
       planPause: () => s.plan.pause(),
       planResume: () => s.plan.resume(),
@@ -3232,6 +3235,11 @@ class ReviewService {
    * The app writes this, from what is stored; the panel only names the thing.
    * What other people wrote is fenced as data, not instructions.
    */
+  /** A workshop of the Code Reviewer's, marked trusted in every account's Claude, so a session opened there starts without asking. */
+  trustWorkshop(dir) {
+    return trustFolder(dir, { root: this.fixer.root, profiles: this.profiles.list() });
+  }
+
   brief(args) {
     const repo = this.engine.requireRepo(String(args.repoId ?? ''));
     if (args.about === 'migrations') return this.migrationBrief(repo, args);
