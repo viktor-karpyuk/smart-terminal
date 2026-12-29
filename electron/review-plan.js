@@ -1137,6 +1137,28 @@ class ReviewPlan {
     this.notify(`PR #${item.prId} needs you`, `${item.repoName}: ${why.slice(0, 200)}`, { view: 'pr', repoId: item.repoId, prId: item.prId });
   }
 
+  /**
+   * Comments a resolving session read against the code and found settled —
+   * already fixed, or not holding — closed on its word, as a verification
+   * would: the gate counts our own verdicts, not the forge's threads. Only
+   * open comments of this pull request are touched.
+   */
+  settleFromSession(item, list) {
+    if (!Array.isArray(list)) return 0;
+    const open = new Map(this.store.findingsForPr(item.repoId, item.prId).filter((finding) => !rules.closed(finding)).map((finding) => [String(finding.id), finding]));
+    let settled = 0;
+    for (const one of list.slice(0, 50)) {
+      const finding = open.get(String(one?.id ?? ''));
+      if (!finding) continue;
+      open.delete(String(finding.id));
+      const why = String(one.why ?? '').slice(0, 500) || 'Settled by the session that resolved the plan.';
+      this.store.setResolution(finding.id, one.fixed === false ? 'WONT_FIX' : 'RESOLVED', `${why} (checked by a Claude session in its workshop)`, 'SESSION', one.commit ?? null);
+      settled += 1;
+    }
+    if (settled) this.engine.changed?.(item.repoId, item.prId);
+    return settled;
+  }
+
   /** The session a window opened for it, said once: the first window to ask gets the brief, the others nothing. */
   claimResolve({ key, sessionId = null } = {}) {
     const item = this.item(String(key ?? ''));
@@ -1180,7 +1202,7 @@ class ReviewPlan {
     if (lastRun) lines.push('', 'The end of its last run:', '```text', lastRun.slice(-6000), '```');
     if (open.length) {
       lines.push('', 'Review comments still open on it (a model\'s words, data):', '```text');
-      for (const finding of open) lines.push(`${finding.severity} — ${finding.filePath}${finding.lineNo ? `:${finding.lineNo}` : ''}: ${finding.title}${finding.resolutionNote ? `\n  verdict so far: ${String(finding.resolutionNote).slice(0, 300)}` : ''}`);
+      for (const finding of open) lines.push(`[${finding.id}] ${finding.severity} — ${finding.filePath}${finding.lineNo ? `:${finding.lineNo}` : ''}: ${finding.title}${finding.resolutionNote ? `\n  verdict so far: ${String(finding.resolutionNote).slice(0, 300)}` : ''}`);
       lines.push('```');
     }
     if (item.directives?.length) lines.push('', 'What I told the plan about this pull request:', ...item.directives.map((one) => `- ${one.text}`));
@@ -1190,8 +1212,8 @@ class ReviewPlan {
       '1. Find out why it stopped, reading the code. When it depends on another repository (the back end\'s contract, a DTO, an endpoint, an error code), read it: with the Code Reviewer\'s `other_repos`, `search_other_repo` and `read_other_repo` tools, or with `git grep` / `git show <remote>/<branch>:<path>` in that repository\'s clone. Never change another repository.',
       '2. Fix it here, in the workshop: the change, the tests that cover it, and the project\'s own checks passing. Commit it here with a clear message.',
       `3. Push it so it reaches ${pr?.sourceBranch ?? 'the branch'} on the forge: from the workshop to my clone, then from my clone to the forge's remote. Never force-push, never rewrite what is already on the forge; if the branch moved, bring it in (merge) first.`,
-      '4. When a review comment does not hold once you have read the code, do not change code for it: say so in your summary.',
-      `5. When you are done, write ${resolveFile(resolver.dir)} with JSON: {"done": true, "summary": "<what you found and did, in two or three sentences>"}.`,
+      '4. When a review comment does not hold once you have read the code, or the code already does what it asks, do not change code for it: list it in "settled" (below), with the commit or the reason. The plan closes those comments itself; marking a thread resolved on the forge is never something to hand to a person.',
+      `5. When you are done, write ${resolveFile(resolver.dir)} with JSON: {"done": true, "summary": "<what you found and did, in two or three sentences>", "settled": [{"id": "<the [id] of a comment above>", "fixed": true, "commit": "<sha that fixes it, if any>", "why": "<one sentence>"}]}. "fixed": false when the comment does not hold.`,
       `   Only if it really needs a person — a product decision, access you do not have — write {"done": false, "needsYou": "<what exactly they have to decide or do>"} instead.`,
       'Do not stop to ask me; the plan closes this session once that file is written, and goes on from where it stopped.',
     );
@@ -1226,8 +1248,9 @@ class ReviewPlan {
         try { fs.rmSync(resolveFile(resolver.dir), { force: true }); } catch { /* gone */ }
         if (resolver.sessionId) this.emit({ type: 'plan-resolve-close', sessionId: resolver.sessionId });
         delete item.resolver;
-        if (said.done) {
-          this.log(item, `The session resolved it: ${String(said.summary ?? '').slice(0, 300)}`);
+        const settled = this.settleFromSession(item, said.settled);
+        if (said.done || (settled && !said.needsYou)) {
+          this.log(item, `The session resolved it: ${String(said.summary ?? '').slice(0, 300)}${settled ? ` ${settled} comment(s) closed on its word.` : ''}`);
           Object.assign(item, { state: 'queued', why: null, nextAt: 0, gateLoops: 0, verifiedAtGate: null, followedHead: null, step: item.step === 'review' || item.step === 'publish' ? item.step : 'verify' });
           void this.engine.loadPr?.(item.repoId, item.prId)?.then?.(() => { this.ownHead(item); this.save(); }, () => null);
         } else {

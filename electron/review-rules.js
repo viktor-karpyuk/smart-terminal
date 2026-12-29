@@ -841,7 +841,8 @@ function mergeGate(counts) {
   // New commits are required only when we asked for a change. A review that
   // published nothing asked for nothing, and demanding a commit would leave that
   // PR unmergeable forever.
-  if (counts.published > 0 && counts.reviewHeadSha && counts.reviewHeadSha === counts.prHeadSha) {
+  // Every one of them already verified as settled at this head (fixed before the review, or not holding): nothing is left to commit.
+  if (counts.published > 0 && (counts.stillOpen ?? counts.published) > 0 && counts.reviewHeadSha && counts.reviewHeadSha === counts.prHeadSha) {
     return review('No new commits since the review.');
   }
   // Published is not resolved: merging unverified is trusting that someone fixed it because they said so.
@@ -1368,6 +1369,8 @@ function mergeCounts({ pr, review, findings, notes, replies }) {
     published: live.length,
     notVerified: live.filter((finding) => !finding.resolution).length,
     notResolved: live.filter((finding) => finding.resolution && !resolutionClosed(finding.resolution)).length,
+    // Still asking for something: not verified fixed, nor settled as not holding.
+    stillOpen: live.filter((finding) => !resolutionClosed(finding.resolution)).length,
   };
 }
 

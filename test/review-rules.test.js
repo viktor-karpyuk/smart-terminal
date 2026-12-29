@@ -168,6 +168,9 @@ test('the merge gate, in order', () => {
   assert.match(R.mergeBlocker({ ...base, pendingNotes: 1 }), /note/);
   assert.match(R.mergeBlocker({ ...base, pendingReplies: 1 }), /repl/);
   assert.match(R.mergeBlocker({ ...base, published: 1, reviewHeadSha: 'new' }), /No new commits/);
+  // Every comment already verified settled at this head: no commit is owed either.
+  assert.equal(R.mergeBlocker({ ...base, published: 1, stillOpen: 0, reviewHeadSha: 'new' }), null);
+  assert.match(R.mergeBlocker({ ...base, published: 2, stillOpen: 1, reviewHeadSha: 'new' }), /No new commits/);
   // A review that published nothing asked for nothing: no commit is owed.
   assert.equal(R.mergeBlocker({ ...base, published: 0, reviewHeadSha: 'new' }), null);
   assert.match(R.mergeBlocker({ ...base, published: 1, notResolved: 1 }), /not resolved/);
