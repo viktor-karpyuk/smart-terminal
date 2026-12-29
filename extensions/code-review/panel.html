@@ -1458,6 +1458,21 @@
   .dash .fold > .fold-head { padding: 6px 2px; border: 0 !important; background: none !important; }
   .dash .fold > .fold-head strong { font-size: 1.083rem; }
   .dash .fold > .fold-body { padding: 0; }
+  /* --- The Migrations page, in cards like the pull requests ---------------- */
+  .mig-cards { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .mig-card { border: 1px solid var(--border); border-radius: 12px; background: var(--bg-elevated); overflow: hidden; }
+  .mig-card.is-clash { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
+  .mig-card-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; }
+  .mig-number { font-family: ui-monospace, Menlo, monospace; font-size: 1.25rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .mig-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 0.9fr) auto; align-items: center; gap: 12px; padding: 9px 14px; border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+  .mig-row.is-target { background: color-mix(in srgb, var(--text-faint) 5%, transparent); }
+  .mig-where { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; }
+  .mig-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 200px; }
+  .mig-sub { flex-basis: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mig-sub .is-accent { color: var(--accent); }
+  .mig-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); font-size: 0.917rem; }
+  .mig-pos { white-space: nowrap; }
+  @media (max-width: 800px) { .mig-row { grid-template-columns: minmax(0, 1fr); } }
 </style>
 
 <div id="app">
@@ -4788,25 +4803,48 @@
         total += rows.filter(function (one) { return one.pr; }).length;
         html += '<div class="mig-folder"><div class="faint mono">' + esc(folder) + ' · ' + rows.filter(function (one) { return one.pr; }).length + ' in flight</div>';
         if (!shown.length) { html += '<div class="faint" style="padding:6px 0">' + (rows.length ? 'Nothing matches.' : 'No open pull request adds a migration here.') + '</div></div>'; return; }
-        var last = null;
-        var offered = {};
-        html += '<table class="list mig-table"><tr><th>Number</th><th>File</th><th>Pull request</th><th title="Where it sits among its pull request\'s own migrations">In its PR</th><th>Status</th><th></th></tr>';
+        /*
+         * One card per number, like the board's pull requests: the number, what
+         * stands in its way, and each file that takes it — once, however many
+         * stacked branches carry the same file (a branch cut from another
+         * brings that one's migrations with it: one migration, not a clash).
+         */
+        var groups = [];
+        var byNumber = {};
         shown.forEach(function (one) {
-          var dup = count[one.f.number] > 1;
-          if (dup && one.pr) clashing += 1;
-          var first = one.f.number !== last;
-          last = one.f.number;
-          var key = one.f.clashKey || (repo.folders.length > 1 ? folder + '|' + one.f.number : String(one.f.number));
-          var pr = one.pr
-            ? '<button class="link" data-act="open-pr" data-repo="' + esc(repo.repoId) + '" data-pr="' + one.pr.prId + '">#' + one.pr.prId + '</button> <span class="dim">' + esc(one.pr.title) + '</span><div class="faint">' + esc(one.pr.author) + ' · <span class="mono">' + esc(one.pr.sourceBranch) + ' → ' + esc(one.pr.targetBranch) + '</span></div>'
-            : '<span class="mono">' + esc(one.f.branch) + '</span> <span class="faint">already merged</span>';
-          var status = !dup ? '<span class="chip okc">free</span>' : one.pr ? (one.f.onTarget ? '<span class="chip badc">already on ' + esc(one.pr.targetBranch) + '</span>' : '<span class="chip badc">taken twice</span>') : '<span class="chip">keeps it</span>';
-          html += '<tr class="' + (dup ? 'clash' : '') + (first ? ' group-start' : '') + '"><td class="mono"><b>' + (first ? esc(one.f.number) : '') + '</b></td>' +
-            '<td class="mono" title="' + esc(one.f.path) + '">' + esc(one.f.name) + '</td><td>' + pr + '</td>' +
-            '<td class="faint">' + (one.pr ? one.f.position + ' of ' + one.f.of : '') + '</td><td>' + status + '</td>' +
-            '<td>' + (dup && one.pr && !offered[one.f.number] && (offered[one.f.number] = true) ? '<button class="btn small primary" data-act="mig-fix" data-repo="' + esc(repo.repoId) + '" data-key="' + esc(key) + '">Renumber…</button>' : '') + '</td></tr>';
+          var n = String(one.f.number);
+          if (!byNumber[n]) { byNumber[n] = { number: n, rows: [] }; groups.push(byNumber[n]); }
+          var g = byNumber[n];
+          var same = one.pr && g.rows.filter(function (row) { return row.pr && row.f.path === one.f.path; })[0];
+          if (same) { same.carriers.push(one.pr.prId); return; }
+          g.rows.push({ pr: one.pr, f: one.f, carriers: [] });
         });
-        html += '</table></div>';
+        html += '<div class="mig-cards">' + groups.map(function (g) {
+          var files = {};
+          g.rows.forEach(function (row) { files[row.f.path] = true; });
+          var dup = Object.keys(files).length > 1;
+          var lead = g.rows.filter(function (row) { return row.pr; })[0];
+          if (dup) clashing += g.rows.filter(function (row) { return row.pr; }).length;
+          var key = (lead && lead.f.clashKey) || (repo.folders.length > 1 ? folder + '|' + g.number : g.number);
+          var onTarget = g.rows.some(function (row) { return !row.pr; });
+          var tone = !dup ? 'okc' : 'badc';
+          var said = !dup ? 'free' : onTarget ? 'already on ' + esc((lead && lead.pr.targetBranch) || 'the target') : 'taken twice';
+          return '<article class="mig-card' + (dup ? ' is-clash' : '') + '">' +
+            '<div class="mig-card-head"><span class="mig-number">V' + esc(g.number) + '</span><span class="pl-state ' + tone + '">' + said + '</span><span class="spacer"></span>' +
+              (dup && lead ? '<button class="btn small primary" data-act="mig-fix" data-repo="' + esc(repo.repoId) + '" data-key="' + esc(key) + '">Renumber…</button>' : '') + '</div>' +
+            g.rows.map(function (row) {
+              if (!row.pr) {
+                return '<div class="mig-row is-target"><span class="mig-where"><span class="mono">' + esc(row.f.branch) + '</span><span class="pl-faint">already merged</span></span>' +
+                  '<span class="mig-file mono" title="' + esc(row.f.path) + '">' + esc(row.f.name) + '</span><span class="pl-state">keeps it</span></div>';
+              }
+              return '<div class="mig-row"><span class="mig-where"><button class="link pl-num" data-act="open-pr" data-repo="' + esc(repo.repoId) + '" data-pr="' + row.pr.prId + '">#' + row.pr.prId + '</button>' +
+                  '<span class="mig-title">' + esc(row.pr.title) + '</span>' +
+                  '<span class="pl-faint mig-sub">' + esc(row.pr.author) + ' · <span class="mono">' + esc(row.pr.sourceBranch) + '</span>' +
+                    (row.carriers.length ? ' · <span class="is-accent" title="Branches cut from #' + row.pr.prId + ' carry this same file">also carried by #' + row.carriers.join(', #') + '</span>' : '') + '</span></span>' +
+                '<span class="mig-file mono" title="' + esc(row.f.path) + '">' + esc(row.f.name) + '</span>' +
+                '<span class="pl-faint mig-pos" title="Where it sits among its pull request\'s own migrations">' + row.f.position + ' of ' + row.f.of + '</span></div>';
+            }).join('') + '</article>';
+        }).join('') + '</div></div>';
       });
       html += '</section>';
     });
