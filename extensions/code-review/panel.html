@@ -1182,7 +1182,12 @@
   .plan-log summary { cursor: pointer; }
   .plan-log div { padding: 1px 0; }
   .plan-chip { font-size: 0.833rem; }
-  .plan-find { margin: 8px 0 12px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elevated); }
+  .plan-tabs { display: flex; align-items: center; gap: 2px; margin: 14px 0 8px; border-bottom: 1px solid var(--border); }
+  .plan-tab { font: inherit; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--text-dim); padding: 6px 12px; cursor: pointer; }
+  .plan-tab.on { color: var(--text); border-bottom-color: var(--accent); }
+  .plan-tab:hover { color: var(--text); }
+  .plan-find { margin: 0 0 10px; }
+  .plan-outside tr.on td { background: var(--bg-elevated); }
   .plan-find-input { flex: 1; min-width: 0; }
   .plan-find-list { margin-top: 8px; max-height: 320px; overflow: auto; }
   .plan-find-row { display: flex; align-items: center; gap: 6px; padding: 4px 4px; border-radius: 5px; }
@@ -6701,8 +6706,6 @@
       '</div>';
     html += '<p class="dim" style="margin-top:6px">Each pull request in the plan is reviewed, its findings published and fixed, the fixes pushed and verified, the fixes\' delta reviewed again while reviews are left, then brought up to date with its target, its build waited for, and merged — in merge order, one merge at a time per repository, through the same gate as the board. It stops and asks when that gate stands and it cannot pass it by itself; the others go on.</p>';
 
-    html += drawPlanFind();
-
     Object.keys(p.holds || {}).forEach(function (repoId) {
       html += '<div class="banner bad">' + esc(p.holds[repoId]) + ' <button class="btn small" data-act="plan-release" data-repo="' + esc(repoId) + '">It is green again: go on</button></div>';
     });
@@ -6736,12 +6739,36 @@
       }).join('') + (shownRepos.length ? '</table>' : '') +
       (shownRepos.length ? '<div class="row"><span class="spacer"></span><button class="btn small" data-act="plan-all"' + busyAttr('plan-add') + '>Add every repository</button></div>' : '') + '</details>';
 
-    if (!p.items.length) {
-      return html + '<div class="empty">Nothing in the plan yet. Tick pull requests on the board or in a repository and press “Add to plan”, or add whole repositories above.</div></div>';
+    // Below: what is in the plan, what is not (to add), and what is done — one search over whichever is showing.
+    var DONE = { merged: true, closed: true, skipped: true };
+    var active = p.items.filter(function (item) { return !DONE[item.state]; });
+    var finishedItems = p.items.filter(function (item) { return DONE[item.state]; });
+    var tab = state.planTab || (active.length || !p.items.length ? 'active' : 'done');
+    if (tab === 'outside' && !state.planFound) findForPlan();
+    var q = String(state.edits['plan-find'] || '').trim().toLowerCase();
+    var matches = function (item) {
+      if (!q) return true;
+      var text = (' ' + item.prId + ' ' + item.title + ' ' + (item.author || '') + ' ' + (item.repoName || '') + ' ').toLowerCase();
+      return q.split(/\s+/).every(function (word) { return /^#\d+$/.test(word) ? text.indexOf(' ' + word.slice(1) + ' ') === 0 : text.indexOf(word) >= 0; });
+    };
+    var outsideCount = state.planFound ? state.planFound.total : null;
+    var tabBtn = function (key, label, n, cls) {
+      return '<button class="plan-tab' + (tab === key ? ' on' : '') + '" data-act="plan-tab" data-tab="' + key + '">' + label + (n == null ? '' : ' <span class="count' + (cls ? ' ' + cls : '') + '">' + n + '</span>') + '</button>';
+    };
+    var asking = active.filter(function (item) { return item.state === 'needs-you'; }).length;
+    html += '<div class="plan-tabs">' + tabBtn('active', 'In the plan', active.length) + (asking ? '<span class="count plan-asking" title="Waiting for you">' + asking + '</span>' : '') +
+      tabBtn('outside', 'Not in the plan', outsideCount) + tabBtn('done', 'Merged and finished', finishedItems.length) + '</div>';
+    html += drawPlanFind(tab);
+    var shown = (tab === 'active' ? active : tab === 'done' ? finishedItems : []).filter(matches);
+    if (tab === 'outside') html += drawPlanOutside();
+    else if (!shown.length) {
+      html += '<div class="empty">' + (q ? 'Nothing here matches “' + esc(q) + '”.'
+        : tab === 'done' ? 'Nothing merged or finished yet.'
+          : 'Nothing in the plan' + (finishedItems.length ? ' still to do' : ' yet') + '. Add pull requests from “Not in the plan”, tick them on the board and press “Add to plan”, or add whole repositories above.') + '</div>';
     }
     var groups = {};
     var order = [];
-    p.items.forEach(function (item) {
+    shown.forEach(function (item) {
       if (!groups[item.repoId]) { groups[item.repoId] = []; order.push(item.repoId); }
       groups[item.repoId].push(item);
     });
@@ -6847,32 +6874,39 @@
    * the plan would leave out (a draft, a "DO NOT MERGE") and what one is built
    * on (brought in with it) are said before it is added.
    */
-  function drawPlanFind() {
+  /** The search over the tab that is showing, with "add the chosen" when the ones not in the plan are. */
+  function drawPlanFind(tab) {
     var q = state.edits['plan-find'] || '';
-    var found = state.planFound;
     var picks = state.planPick || {};
     var picked = Object.keys(picks).filter(function (key) { return picks[key]; });
-    var html = '<div class="plan-find"><div class="row" style="gap:8px">' +
-      '<input type="search" class="plan-find-input" data-edit="plan-find" value="' + esc(q) + '" placeholder="Add pull requests: search by title, #number, author, branch or repository" autocomplete="off" spellcheck="false">' +
-      (picked.length ? '<button class="btn small primary" data-act="plan-find-add"' + busyAttr('plan-add') + '>Add ' + picked.length + ' chosen</button>' : '') +
-      '<button class="btn small" data-act="plan-find-browse" title="Every open pull request not in the plan yet">Browse all</button></div>';
-    if (found && (q.trim() || state.planBrowse)) {
-      if (!found.prs.length) html += '<div class="faint plan-find-none">No open pull request ' + (q.trim() ? 'matches “' + esc(q.trim()) + '”' : 'is left out of the plan') + '.</div>';
-      else {
-        html += '<div class="plan-find-list">' + found.prs.map(function (one) {
-          var checked = Boolean(picks[one.key]);
-          return '<div class="plan-find-row' + (checked ? ' on' : '') + '">' +
-            '<input type="checkbox" data-act-change="plan-find-pick" data-key="' + esc(one.key) + '"' + (checked ? ' checked' : '') + '>' +
-            '<span class="chip">' + esc(one.repoName) + '</span><span class="mono">#' + one.prId + '</span> <span class="plan-find-title">' + esc(one.title) + '</span>' +
-            '<span class="faint">' + esc(one.author) + (one.sourceBranch ? ' · <span class="mono">' + esc(one.sourceBranch) + ' → ' + esc(one.targetBranch) + '</span>' : '') + '</span>' +
-            (one.skip ? ' <span class="chip warnc" title="The plan leaves it out when it gets to it">' + esc(one.skip) + '</span>' : '') +
-            (one.builtOn && one.builtOn.length ? ' <span class="chip" title="Its branch was cut from these: they come into the plan with it, and merge first">+ #' + one.builtOn.join(', #') + '</span>' : '') +
-            '<span class="spacer"></span><button class="btn small" data-act="plan-find-one" data-repo="' + esc(one.repoId) + '" data-pr="' + one.prId + '"' + busyAttr('plan-add') + '>Add</button></div>';
-        }).join('') + '</div>';
-        if (found.total > found.prs.length) html += '<div class="faint plan-find-none">' + (found.total - found.prs.length) + ' more: say more to narrow it.</div>';
-      }
-    }
-    return html + '</div>';
+    return '<div class="plan-find row" style="gap:8px">' +
+      '<input type="search" class="plan-find-input" data-edit="plan-find" value="' + esc(q) + '" placeholder="Search by title, #number, author, branch or repository" autocomplete="off" spellcheck="false">' +
+      (tab === 'outside' && picked.length ? '<button class="btn small primary" data-act="plan-find-add"' + busyAttr('plan-add') + '>Add ' + picked.length + ' chosen</button>' : '') + '</div>';
+  }
+
+  /**
+   * The open pull requests that are not in the plan, every repository's, to add
+   * with a click or ticked together. What the plan would leave out (a draft, a
+   * "DO NOT MERGE") and what one is built on (brought in with it) are said
+   * before it is added.
+   */
+  function drawPlanOutside() {
+    var found = state.planFound;
+    if (!found) return '<div class="loading">Loading…</div>';
+    var q = String(state.edits['plan-find'] || '').trim();
+    if (!found.prs.length) return '<div class="empty">' + (q ? 'No open pull request outside the plan matches “' + esc(q) + '”.' : 'Every open pull request is in the plan.') + '</div>';
+    var picks = state.planPick || {};
+    var html = '<table class="list plan-items plan-outside"><tr><th></th><th>Pull request</th><th>Branch</th><th></th></tr>' + found.prs.map(function (one) {
+      var checked = Boolean(picks[one.key]);
+      return '<tr class="' + (checked ? 'on' : '') + '"><td class="pick"><input type="checkbox" data-act-change="plan-find-pick" data-key="' + esc(one.key) + '"' + (checked ? ' checked' : '') + '></td>' +
+        '<td><span class="chip">' + esc(one.repoName) + '</span> <button class="link" data-act="open-pr" data-repo="' + esc(one.repoId) + '" data-pr="' + one.prId + '">#' + one.prId + '</button> <span class="dim">' + esc(one.title) + '</span> <span class="faint">' + esc(one.author) + '</span>' +
+          (one.skip ? ' <span class="chip warnc" title="The plan leaves it out when it gets to it">' + esc(one.skip) + '</span>' : '') +
+          (one.builtOn && one.builtOn.length ? ' <span class="chip" title="Its branch was cut from these: they come into the plan with it, and merge first">+ #' + one.builtOn.join(', #') + '</span>' : '') + '</td>' +
+        '<td class="faint mono nowrap">' + esc(one.sourceBranch) + (one.targetBranch ? ' → ' + esc(one.targetBranch) : '') + '</td>' +
+        '<td class="nowrap"><button class="btn small" data-act="plan-find-one" data-repo="' + esc(one.repoId) + '" data-pr="' + one.prId + '"' + busyAttr('plan-add') + '>Add to plan</button></td></tr>';
+    }).join('') + '</table>';
+    if (found.total > found.prs.length) html += '<div class="faint plan-find-none">' + (found.total - found.prs.length) + ' more: search to narrow it.</div>';
+    return html;
   }
 
   var planFindTimer = null;
@@ -6881,7 +6915,7 @@
     planFindTimer = setTimeout(function () {
       planFindTimer = null;
       var q = String(state.edits['plan-find'] || '');
-      call('planCandidates', { q: q, limit: 40 }).then(function (r) {
+      call('planCandidates', { q: q, limit: 100 }).then(function (r) {
         // An answer to what was typed before is not shown over the newer one.
         if (String(state.edits['plan-find'] || '') !== q) return;
         state.planFound = r;
@@ -7535,7 +7569,7 @@
         return { repoId: key.slice(0, cut), prId: Number(key.slice(cut + 1)) };
       }));
     },
-    'plan-find-browse': function () { state.planBrowse = !state.planBrowse; findForPlan(); draw(); },
+    'plan-tab': function (el) { state.planTab = el.getAttribute('data-tab'); state.planPick = {}; if (state.planTab === 'outside') findForPlan(); draw(); },
     'plan-console': function (el) {
       var key = el.getAttribute('data-key');
       var item = (state.plan && state.plan.items || []).filter(function (one) { return one.key === key; })[0];
@@ -8875,11 +8909,25 @@
   // Without this the middle button would also start the browser's autoscroll on a tab.
   document.addEventListener('mousedown', function (event) { if (event.button === 1 && event.target.closest('.prtab, [data-act="open-pr"]')) event.preventDefault(); });
 
-  // What a person opened or closed, remembered for the next redraw (keepOpen).
+  /*
+   * What a person opened or closed, remembered for the next redraw (keepOpen).
+   * Taken from the click on its summary, not from 'toggle': that event comes a
+   * moment later, and the plan redraws several times a second — by then the
+   * fold it belongs to was replaced, its event went nowhere, and the new one
+   * was drawn closed again.
+   */
+  document.addEventListener('click', function (event) {
+    var summary = event.target && event.target.closest && event.target.closest('summary');
+    var fold = summary && summary.parentElement;
+    var id = fold && fold.tagName === 'DETAILS' && fold.getAttribute('data-keep');
+    if (!id || summary !== fold.querySelector('summary')) return;
+    state.openDetails = state.openDetails || {};
+    state.openDetails[id] = !fold.open;
+  }, true);
   document.addEventListener('toggle', function (event) {
     var el = event.target;
     var id = el && el.getAttribute && el.getAttribute('data-keep');
-    if (!id) return;
+    if (!id || !el.isConnected) return;
     state.openDetails = state.openDetails || {};
     state.openDetails[id] = el.open;
   }, true);
@@ -8888,7 +8936,7 @@
     var el = event.target;
     var key = el.getAttribute('data-edit');
     if (key) state.edits[key] = el.value;
-    if (key === 'plan-find') findForPlan();
+    if (key === 'plan-find') { if ((state.planTab || 'active') === 'outside') findForPlan(); else drawQuietly(); }
     if (key === 'others-typed' && state.tellOthers) {
       var mode = document.getElementById('tell-mode');
       if (mode) mode.hidden = !(el.value.trim() || state.tellOthers.picked.length + (state.tellOthers.author ? 1 : 0) > 1);
