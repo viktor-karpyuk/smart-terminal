@@ -1408,6 +1408,22 @@
     .dash-when { display: none; }
     .dash-recent-row { flex-wrap: wrap; }
   }
+  /* --- Pull requests as cards, on the board and a repository's list ------- */
+  .page table.list.pr-cards { border-collapse: separate; border-spacing: 0 8px; margin-top: -8px; }
+  .page table.list.pr-cards th { border-bottom: 0 !important; padding-bottom: 0 !important; }
+  .page table.list.pr-cards tr.pr-card td { background: var(--bg-elevated); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border) !important; padding: 12px 10px; transition: border-color .15s; }
+  .page table.list.pr-cards tr.pr-card td:first-child { border-left: 1px solid var(--border); border-radius: 12px 0 0 12px; padding-left: 14px; }
+  .page table.list.pr-cards tr.pr-card td:last-child { border-right: 1px solid var(--border); border-radius: 0 12px 12px 0; padding-right: 14px; }
+  .page table.list.pr-cards tr.pr-card:hover td { background: var(--bg-elevated) !important; border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+  .page table.list.pr-cards tr.pr-card.is-picked td { border-color: var(--accent); }
+  .page table.list.pr-cards tr.pr-card.closed td { opacity: .75; }
+  .page table.list.pr-cards tr.repo-group td { background: none; border: 0; padding: 14px 2px 0; }
+  .page table.list.pr-cards .repo-group-name { font-size: 0.833rem; text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); font-weight: 600; }
+  /* On the board the sections hold cards, not a box of rows. */
+  .dash .fold { background: transparent; border: 0; }
+  .dash .fold > .fold-head { padding: 6px 2px; border: 0 !important; background: none !important; }
+  .dash .fold > .fold-head strong { font-size: 1.083rem; }
+  .dash .fold > .fold-body { padding: 0; }
 </style>
 
 <div id="app">
@@ -3056,7 +3072,7 @@
      * The box stops the click from reaching the row — choosing several is not a
      * reason to be taken away from the list you are choosing them in.
      */
-    var html = '<table class="list"><tr><th class="pick"></th><th>Pull request</th><th>Age</th><th>Waiting for</th><th title="Published / found, and how many published ones are still open">Findings</th><th title="API-price equivalent of the reviews, not a charge">Cost</th></tr>';
+    var html = '<table class="list pr-cards"><tr><th class="pick"></th><th>Pull request</th><th>Age</th><th>Waiting for</th><th title="Published / found, and how many published ones are still open">Findings</th><th title="API-price equivalent of the reviews, not a charge">Cost</th></tr>';
     rows.forEach(function (row) {
       if (grouped && row.repoId !== lastRepo) {
         lastRepo = row.repoId;
@@ -3072,7 +3088,7 @@
       var pr = row.pr;
       var closed = pr.state !== 'OPEN';
       var key = prKeyOf(row.repoId, pr.id);
-      html += '<tr class="click' + (closed ? ' closed' : '') + '" data-act="open-pr" data-repo="' + esc(row.repoId) + '" data-pr="' + pr.id + '">' +
+      html += '<tr class="click pr-card' + (closed ? ' closed' : '') + (state.chosen && state.chosen[key] ? ' is-picked' : '') + '" data-act="open-pr" data-repo="' + esc(row.repoId) + '" data-pr="' + pr.id + '">' +
         '<td class="pick"><input type="checkbox" data-act-change="pick-pr" data-key="' + esc(key) + '"' + (state.chosen && state.chosen[key] ? ' checked' : '') + ' title="Choose it, to act on several at once"></td>' +
         '<td class="title-cell"><div class="t">#' + pr.id + ' ' + esc(pr.title) + '</div><div class="s">' + (withRepo ? '<span class="chip">' + esc(row.repoName) + '</span> ' : '') + esc(pr.author) + (pr.sourceBranch ? ' · <span class="mono">' + esc(pr.sourceBranch) + ' → ' + esc(pr.targetBranch) + '</span>' : '') +
         (row.migrations ? ' ' + migChip(row) : '') + planChip(key) +
