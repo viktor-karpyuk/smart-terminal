@@ -752,3 +752,81 @@ test('each repository advances so many of its pull requests at a time, within th
   await w.plan.tick();
   assert.equal(w.plan.running.size, 3, 'a repository\'s own number wins over the plan\'s');
 });
+
+test('stuck: a Claude session in its workshop takes it to the end, then is closed and the plan goes on', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-resolve-'));
+  fs.mkdirSync(path.join(dir, '.git'));
+  const w = world({ gate: { 1: { source: 'hold', message: 'Blocked by branch protection.', held: true } } });
+  const events = [];
+  w.plan.emit = (event) => events.push(event);
+  w.plan.fixer.dirFor = () => dir;
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(3);
+  const item = w.plan.item('r1#1');
+  assert.equal(item.state, 'waiting', 'not left for a person');
+  assert.match(item.why, /A Claude session is resolving it: Blocked by branch protection/);
+  assert.deepEqual(events.filter((e) => e.type === 'plan-resolve').map((e) => e.key).slice(0, 1), ['r1#1']);
+  assert.ok(!w.notes.some((note) => /needs you/.test(note)), 'nobody is told yet');
+
+  // The first window gets the brief, the next nothing.
+  const claim = w.plan.claimResolve({ key: 'r1#1' });
+  assert.equal(claim.take, true);
+  assert.equal(claim.cwd, dir);
+  assert.match(claim.brief, /Blocked by branch protection/);
+  assert.match(claim.brief, /plan-resolved\.json/);
+  assert.match(claim.brief, /other_repos/);
+  assert.equal(w.plan.claimResolve({ key: 'r1#1' }).take, false);
+  w.plan.claimResolve({ key: 'r1#1', sessionId: 's9' });
+
+  // While it works, the plan leaves the pull request alone.
+  await w.settle(2);
+  assert.equal(w.plan.item('r1#1').state, 'waiting');
+
+  // It says it is done: the session is closed and the plan goes on from verifying.
+  fs.writeFileSync(path.join(dir, '.git', 'plan-resolved.json'), JSON.stringify({ done: true, summary: 'Asked for the review the branch protection wanted.' }));
+  w.plan.tendResolvers();
+  assert.ok(events.some((e) => e.type === 'plan-resolve-close' && e.sessionId === 's9'));
+  assert.equal(w.plan.item('r1#1').state, 'queued');
+  assert.equal(w.plan.item('r1#1').step, 'verify');
+  assert.ok(!fs.existsSync(path.join(dir, '.git', 'plan-resolved.json')));
+
+  // The gate still holds: handed over again, at most three times in all, then it is a person's.
+  for (let round = 0; round < 3; round += 1) {
+    await w.settle(3);
+    if (w.plan.item('r1#1').state !== 'waiting') break;
+    fs.writeFileSync(path.join(dir, '.git', 'plan-resolved.json'), JSON.stringify({ done: true, summary: 'tried' }));
+    w.plan.tendResolvers();
+  }
+  await w.settle(3);
+  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+  assert.equal(w.plan.item('r1#1').resolveTries, 3);
+  assert.ok(w.notes.some((note) => /PR #1 needs you/.test(note)));
+});
+
+test('stuck: a session that says it needs a person, or never finishes, hands it to the person', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-resolve-'));
+  fs.mkdirSync(path.join(dir, '.git'));
+  const w = world({ gate: { 1: { source: 'hold', message: 'Blocked.', held: true }, 2: { source: 'hold', message: 'Blocked too.', held: true } } });
+  w.plan.emit = () => {};
+  w.plan.fixer.dirFor = (_repo, prId) => (prId === 1 ? dir : path.join(dir, 'none'));
+  w.addPr(1);
+  w.addPr(2);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  await w.settle(3);
+  fs.writeFileSync(path.join(dir, '.git', 'plan-resolved.json'), JSON.stringify({ done: false, needsYou: 'Decide whether promotions stack.' }));
+  w.plan.tendResolvers();
+  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+  assert.match(w.plan.item('r1#1').why, /says it needs you: Decide whether promotions stack/);
+  // #2's session never writes anything: after an hour it is the person's.
+  assert.equal(w.plan.item('r1#2').state, 'waiting');
+  await w.settle(8);
+  assert.equal(w.plan.item('r1#2').state, 'needs-you');
+  assert.match(w.plan.item('r1#2').why, /did not finish/);
+});

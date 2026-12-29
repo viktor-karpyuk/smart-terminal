@@ -2521,6 +2521,7 @@ class ReviewService {
       planRemove: (args) => s.plan.remove({ key: str(args.key, 'A pull request') }),
       planExclude: (args) => s.plan.exclude({ keys: Array.isArray(args.keys) ? args.keys.map(String).slice(0, 500) : [], repoId: args.repoId ? String(args.repoId) : null }),
       planRetry: (args) => s.plan.retry({ key: str(args.key, 'A pull request') }),
+      planResolveClaim: (args) => s.plan.claimResolve({ key: str(args.key, 'A pull request'), sessionId: args.sessionId ? String(args.sessionId) : null }),
       planSkip: (args) => s.plan.skip({ key: str(args.key, 'A pull request') }),
       planPause: () => s.plan.pause(),
       planResume: () => s.plan.resume(),
