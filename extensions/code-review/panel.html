@@ -1308,7 +1308,7 @@
   .pl-switch.small input:checked + i::after { transform: translateX(10px); }
   .pl-repos { border-top: 1px solid var(--border); padding: 12px 14px 14px; }
   .pl-repos-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
-  .pl-repo-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 6px; max-height: 300px; overflow: auto; }
+  .pl-repo-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 6px; max-height: 300px; overflow: auto; }
   .pl-repo { display: flex; align-items: center; gap: 10px; padding: 5px 8px; border-radius: 8px; background: var(--bg); min-width: 0; }
   .pl-repo-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pl-mini { display: inline-flex; align-items: center; gap: 5px; color: var(--text-faint); font-size: 0.833rem; }
@@ -7063,6 +7063,7 @@
       '<span class="pl-pills">' +
         '<span>' + esc(s.maxReviews) + ' review' + (Number(s.maxReviews) === 1 ? '' : 's') + ' each</span>' +
         '<span>' + esc(s.concurrency) + ' at once</span>' +
+        '<span>' + esc(s.perRepo || 2) + ' per repository</span>' +
         '<span>' + esc(s.buildFixes) + ' build fix' + (Number(s.buildFixes) === 1 ? '' : 'es') + '</span>' +
         '<span>' + esc(s.conflictTries || 3) + ' conflict tries</span>' +
         '<span>' + (budget ? money(budget) + ' budget' : 'no budget limit') + '</span>' +
@@ -7071,7 +7072,8 @@
       '</span><span class="pl-settings-edit">Edit</span></summary>' +
       '<div class="pl-grid">' +
         planField('Reviews per pull request', 'maxReviews', s.maxReviews, 1, 10, 'The first review, then one of each round of fixes while any are left. With 2: review, fix, review the delta, fix, merge.') +
-        planField('At once', 'concurrency', s.concurrency, 1, 6, 'How many pull requests move at the same time. Merges of one repository still go one by one.') +
+        planField('At once, in all', 'concurrency', s.concurrency, 1, 20, 'How many pull requests move at the same time across every repository.') +
+        planField('At once, per repository', 'perRepo', s.perRepo || 2, 1, 10, 'How many pull requests of one repository move at the same time — reviewing, fixing, verifying. Its merges still go one by one, each judged on the target as the one before left it.') +
         planField('Build fix attempts', 'buildFixes', s.buildFixes, 0, 5, 'How many times a red build is handed to the workshop before the plan asks you.') +
         planField('Conflict attempts', 'conflictTries', s.conflictTries || 3, 1, 5, 'How many times its conflicts are resolved, each time told what the check said, before the plan asks you.') +
         '<div class="pl-field" title="The plan pauses when its reviews and fixes have cost this much. Without a limit it never pauses for money."><span>Budget</span>' +
@@ -7090,6 +7092,7 @@
         return '<div class="pl-repo"><span class="pl-repo-name">' + esc(repo.name) + '</span>' +
           '<label class="pl-switch small" title="Its new pull requests join the plan as they are opened"><input type="checkbox" data-act-change="plan-set" data-field="scopeRepo" data-repo="' + esc(repo.id) + '"' + (p.scope.all || scoped[repo.id] ? ' checked' : '') + (p.scope.all ? ' disabled' : '') + '><i></i>new PRs</label>' +
           '<label class="pl-mini" title="Reviews per pull request here; empty is the plan\'s">reviews <input type="number" min="1" max="10" placeholder="' + esc(s.maxReviews) + '" data-act-change="plan-set" data-field="repoReviews" data-repo="' + esc(repo.id) + '" value="' + esc(own == null ? '' : own) + '"></label>' +
+          '<label class="pl-mini" title="How many of its pull requests move at the same time; empty is the plan\'s">at once <input type="number" min="1" max="10" placeholder="' + esc(s.perRepo || 2) + '" data-act-change="plan-set" data-field="repoParallel" data-repo="' + esc(repo.id) + '" value="' + esc(s.repoParallel && s.repoParallel[repo.id] != null ? s.repoParallel[repo.id] : '') + '"></label>' +
           '<button class="btn small ghost" data-act="plan-repo" data-repo="' + esc(repo.id) + '" title="Its open pull requests into the plan now, and the new ones as they come">Add all</button></div>';
       }).join('') + '</div>' : '<div class="pl-faint">No repositories yet: add one under Repositories.</div>') +
       '</div></details>';
@@ -9531,10 +9534,10 @@
     if (el.getAttribute('data-act-change') === 'plan-set') {
       var field = el.getAttribute('data-field');
       var change = {};
-      if (field === 'repoReviews') {
-        var reviews = Object.assign({}, state.plan && state.plan.settings.repoReviews || {});
-        if (el.value.trim() === '') delete reviews[el.getAttribute('data-repo')]; else reviews[el.getAttribute('data-repo')] = el.value.trim();
-        change.repoReviews = reviews;
+      if (field === 'repoReviews' || field === 'repoParallel') {
+        var own = Object.assign({}, state.plan && state.plan.settings[field] || {});
+        if (el.value.trim() === '') delete own[el.getAttribute('data-repo')]; else own[el.getAttribute('data-repo')] = el.value.trim();
+        change[field] = own;
       } else if (field === 'scopeAll') change.scopeAll = el.checked;
       // Unticked, it comes back with the last limit it had, or the usual thirty.
       else if (field === 'budgetNone') {

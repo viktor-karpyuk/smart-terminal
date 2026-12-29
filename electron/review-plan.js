@@ -43,7 +43,7 @@ const rules = require('./review-rules');
 const PREF = 'autopilot.plan';
 const TICK_MS = 20 * 1000;
 const LOG_KEEP = 40;
-const DEFAULTS = Object.freeze({ concurrency: 2, maxReviews: 3, budgetUsd: 30, buildFixes: 2, conflictTries: 3, strategy: '' });
+const DEFAULTS = Object.freeze({ concurrency: 2, perRepo: 2, maxReviews: 3, budgetUsd: 30, buildFixes: 2, conflictTries: 3, strategy: '' });
 
 /**
  * What a person would say in the note when a file cannot be merged line by
@@ -84,7 +84,7 @@ const clampInt = (value, min, max, fallback) => {
 };
 
 function emptyPlan() {
-  return { status: 'idle', createdAt: null, settings: { ...DEFAULTS, repoReviews: {} }, scope: { all: false, repos: [] }, removed: [], items: [], holds: {}, holdInfo: {}, announcedDone: false };
+  return { status: 'idle', createdAt: null, settings: { ...DEFAULTS, repoReviews: {}, repoParallel: {} }, scope: { all: false, repos: [] }, removed: [], items: [], holds: {}, holdInfo: {}, announcedDone: false };
 }
 
 /** Who a task typed into the workshop is asked by (review-store's TASK_ASKER). */
@@ -137,7 +137,7 @@ class ReviewPlan {
       const value = JSON.parse(this.store.pref(PREF, '') || 'null');
       if (!value || typeof value !== 'object' || !Array.isArray(value.items)) return emptyPlan();
       const plan = { ...emptyPlan(), ...value };
-      plan.settings = { ...DEFAULTS, repoReviews: {}, ...(value.settings ?? {}) };
+      plan.settings = { ...DEFAULTS, repoReviews: {}, repoParallel: {}, ...(value.settings ?? {}) };
       plan.scope = { all: Boolean(value.scope?.all), repos: Array.isArray(value.scope?.repos) ? value.scope.repos : [] };
       return plan;
     } catch {
@@ -164,6 +164,12 @@ class ReviewPlan {
     if (said) this.log(item, said);
     item.updatedAt = new Date(this.now()).toISOString();
     this.save();
+  }
+
+  /** How many pull requests of one repository move at the same time: its own number, or the plan's. */
+  perRepo(repoId) {
+    const own = this.plan.settings.repoParallel?.[repoId];
+    return clampInt(own ?? this.plan.settings.perRepo, 1, 10, DEFAULTS.perRepo);
   }
 
   maxReviews(repoId) {
@@ -829,7 +835,15 @@ class ReviewPlan {
 
   configure(input = {}) {
     const s = this.plan.settings;
-    if (input.concurrency !== undefined) s.concurrency = clampInt(input.concurrency, 1, 6, DEFAULTS.concurrency);
+    if (input.concurrency !== undefined) s.concurrency = clampInt(input.concurrency, 1, 20, DEFAULTS.concurrency);
+    if (input.perRepo !== undefined) s.perRepo = clampInt(input.perRepo, 1, 10, DEFAULTS.perRepo);
+    if (input.repoParallel && typeof input.repoParallel === 'object') {
+      s.repoParallel = {};
+      for (const [repoId, value] of Object.entries(input.repoParallel)) {
+        if (value === '' || value === null || value === undefined) continue;
+        s.repoParallel[repoId] = clampInt(value, 1, 10, s.perRepo);
+      }
+    }
     if (input.maxReviews !== undefined) s.maxReviews = clampInt(input.maxReviews, 1, 10, DEFAULTS.maxReviews);
     if (input.buildFixes !== undefined) s.buildFixes = clampInt(input.buildFixes, 0, 5, DEFAULTS.buildFixes);
     if (input.conflictTries !== undefined) s.conflictTries = clampInt(input.conflictTries, 1, 5, DEFAULTS.conflictTries);
@@ -902,12 +916,21 @@ class ReviewPlan {
       await this.tendHolds();
       await this.tendMigrations();
       if (this.overBudget()) return;
-      const limit = clampInt(this.plan.settings.concurrency, 1, 6, DEFAULTS.concurrency);
+      const limit = clampInt(this.plan.settings.concurrency, 1, 20, DEFAULTS.concurrency);
       const now = this.now();
+      // How many of each repository are moving now: each repository advances so many at a time, within the plan's limit.
+      const byRepo = new Map();
+      for (const key of this.running) {
+        const one = this.item(key);
+        if (one) byRepo.set(one.repoId, (byRepo.get(one.repoId) ?? 0) + 1);
+      }
       for (const item of this.ordered(this.plan.items)) {
         if (this.running.size >= limit) break;
         if (!ACTIVE.has(item.state) || this.running.has(item.key)) continue;
         if (item.nextAt && item.nextAt > now) continue;
+        // The build fix of a held repository is never kept waiting for a slot of its own repository.
+        if (!item.fixesHold && (byRepo.get(item.repoId) ?? 0) >= this.perRepo(item.repoId)) continue;
+        byRepo.set(item.repoId, (byRepo.get(item.repoId) ?? 0) + 1);
         void this.advance(item);
       }
       this.announceDone();

@@ -736,3 +736,19 @@ test('the pull request that fixes the target goes first, past one on the reposit
   assert.equal(w.plan.acquireLane(w.plan.item('r1#2')), true);
   assert.equal(w.plan.acquireLane(w.plan.item('r1#1')), false);
 });
+
+test('each repository advances so many of its pull requests at a time, within the plan\'s limit', async () => {
+  const w = world();
+  for (const id of [1, 2, 3, 4]) w.addPr(id);
+  await w.plan.add({ prs: [1, 2, 3, 4].map((prId) => ({ repoId: 'r1', prId })) });
+  w.plan.configure({ concurrency: 10, perRepo: 2 });
+  // Steps that never end, so what started is what is counted.
+  w.plan.run = () => new Promise(() => {});
+  await w.plan.tick();
+  assert.equal(w.plan.running.size, 2);
+  w.plan.running.clear();
+  w.plan.configure({ repoParallel: { r1: 3 } });
+  for (const item of w.plan.plan.items) item.state = 'queued';
+  await w.plan.tick();
+  assert.equal(w.plan.running.size, 3, 'a repository\'s own number wins over the plan\'s');
+});
