@@ -65,6 +65,17 @@ const SCOPE_REFRESH_MS = 5 * 60 * 1000;
 const BUILD_SHOWS_MS = 5 * 60 * 1000;
 
 const keyOf = (repoId, prId) => `${repoId}#${Number(prId)}`;
+
+/**
+ * The order an author wrote down: "(mergear después de #118)", "merge after
+ * #98, #116 and #117", "depends on #12". Numbers of the same repository.
+ */
+function declaredAfter(text) {
+  const out = new Set();
+  const said = /(?:merg(?:e|ear)\s+(?:after|despu[eé]s\s+de)|depends\s+on|depende\s+de|after\s+merging|needs)\s+((?:#\d+(?:\s*(?:,|y|and|&)\s*)?)+)/gi;
+  for (const match of String(text ?? '').matchAll(said)) for (const number of match[1].matchAll(/#(\d+)/g)) out.add(Number(number[1]));
+  return [...out];
+}
 const clampInt = (value, min, max, fallback) => {
   const number = Number.parseInt(value, 10);
   return Number.isInteger(number) ? Math.min(max, Math.max(min, number)) : fallback;
@@ -206,8 +217,12 @@ class ReviewPlan {
    * of these repositories (`repos`), or of all of them (`all`). A repository or
    * all of them is a scope: pull requests opened later join on their own.
    */
-  async add({ prs = [], repos = [], all = false } = {}) {
+  async add({ prs = [], repos = [], all = false, query = null, queryRepo = null } = {}) {
     const plan = this.plan;
+    // Every open pull request the plan's search finds (of one repository, with `queryRepo`), as they are now: what the plan would leave out stays out.
+    if (query !== null && query !== undefined) {
+      prs = [...prs, ...this.candidates({ q: String(query), limit: 'all', repoId: queryRepo || null }).prs.filter((one) => !one.skip)];
+    }
     plan.createdAt ??= new Date(this.now()).toISOString();
     if (all) plan.scope.all = true;
     for (const repoId of repos) {
@@ -250,8 +265,8 @@ class ReviewPlan {
       let more = 0;
       for (const item of [...this.plan.items]) {
         if (FINISHED.has(item.state)) continue;
-        for (const one of this.engine.orderOf?.(item.repoId, item.prId) ?? []) {
-          if (one.why !== 'built') continue;
+        for (const one of this.afterOf(item.repoId, item.prId)) {
+          if (one.why !== 'built' && one.why !== 'declared') continue;
           const key = keyOf(item.repoId, one.prId);
           if (this.item(key)) continue;
           if (this.addOne(item.repoId, one.prId, { pulledBy: item.prId })) more += 1;
@@ -262,6 +277,23 @@ class ReviewPlan {
     }
     this.number();
     return pulled;
+  }
+
+  /**
+   * The open pull requests this one merges after: the ones the board works out
+   * (its branch cut from another — `built` —, or the same lines as an older one
+   * — `clash`) and the ones its author named in its title or description
+   * (`declared`). A declared one is a dependency like a built one: it comes
+   * into the plan with it, and goes first.
+   */
+  afterOf(repoId, prId) {
+    const found = this.engine.orderOf?.(repoId, prId) ?? [];
+    const seen = new Set(found.map((one) => one.prId));
+    const pr = this.store.pr(repoId, prId);
+    const declared = declaredAfter(`${pr?.title ?? ''}\n${pr?.description ?? ''}`)
+      .filter((other) => other !== Number(prId) && !seen.has(other) && this.store.pr(repoId, other)?.state === 'OPEN')
+      .map((other) => ({ prId: other, title: this.store.pr(repoId, other)?.title ?? '', why: 'declared' }));
+    return [...found, ...declared];
   }
 
   /**
@@ -277,7 +309,7 @@ class ReviewPlan {
     }
     for (const [repoId, items] of byRepo) {
       const inPlan = new Map(items.map((item) => [item.prId, item]));
-      const after = new Map(items.map((item) => [item.prId, (this.engine.orderOf?.(repoId, item.prId) ?? []).filter((one) => inPlan.has(one.prId)).map((one) => ({ prId: one.prId, why: one.why }))]));
+      const after = new Map(items.map((item) => [item.prId, this.afterOf(repoId, item.prId).filter((one) => inPlan.has(one.prId)).map((one) => ({ prId: one.prId, why: one.why }))]));
       const placed = [];
       const done = new Set();
       const left = [...items].sort((a, b) => a.prId - b.prId);
@@ -357,11 +389,11 @@ class ReviewPlan {
    * repository's name; every word has to match. Read from what is stored —
    * no call to any forge — so it can answer at every key pressed.
    */
-  candidates({ q = '', limit = 40 } = {}) {
+  candidates({ q = '', limit = 40, repoId = null } = {}) {
     const words = String(q ?? '').toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
     const found = [];
     for (const repo of this.store.repos({ withHidden: false })) {
-      if (repo.movedTo) continue;
+      if (repo.movedTo || (repoId && repo.id !== repoId)) continue;
       for (const pr of this.store.prs(repo.id, { states: ['OPEN'] })) {
         if (this.item(keyOf(repo.id, pr.id))) continue;
         const text = ` ${pr.id} ${pr.title ?? ''} ${pr.author ?? ''} ${pr.sourceBranch ?? ''} ${pr.targetBranch ?? ''} ${repo.name} `.toLowerCase();
@@ -370,7 +402,7 @@ class ReviewPlan {
         const title = String(pr.title ?? '').toLowerCase();
         // An exact number first, then title matches, then the newest.
         const score = (words.some((word) => word.replace(/^#/, '') === String(pr.id)) ? 100 : 0) + words.filter((word) => title.includes(word)).length * 10;
-        const after = (this.engine.orderOf?.(repo.id, pr.id) ?? []).filter((one) => one.why === 'built').map((one) => one.prId);
+        const after = this.afterOf(repo.id, pr.id).filter((one) => one.why === 'built' || one.why === 'declared').map((one) => one.prId);
         found.push({
           key: keyOf(repo.id, pr.id),
           repoId: repo.id,
@@ -382,14 +414,29 @@ class ReviewPlan {
           targetBranch: pr.targetBranch ?? '',
           createdOn: pr.createdOn ?? null,
           skip: rules.skipReason(repo, pr),
+          excluded: this.plan.removed.includes(keyOf(repo.id, pr.id)),
           builtOn: after,
           score,
         });
       }
     }
     found.sort((a, b) => b.score - a.score || String(b.createdOn ?? '').localeCompare(String(a.createdOn ?? '')) || b.prId - a.prId);
-    const most = Math.min(100, Math.max(1, Number(limit) || 40));
-    return { ok: true, total: found.length, prs: found.slice(0, most).map(({ score, ...one }) => one) };
+    // Per repository, for the quick "add all of this one": every match counted, not only the ones shown.
+    const repos = new Map();
+    for (const one of found) {
+      const there = repos.get(one.repoId) ?? { repoId: one.repoId, repoName: one.repoName, count: 0, addable: 0 };
+      there.count += 1;
+      if (!one.skip) there.addable += 1;
+      repos.set(one.repoId, there);
+    }
+    const most = limit === 'all' ? found.length : Math.min(100, Math.max(1, Number(limit) || 40));
+    return {
+      ok: true,
+      total: found.length,
+      addable: found.filter((one) => !one.skip).length,
+      byRepo: [...repos.values()].sort((a, b) => b.count - a.count || a.repoName.localeCompare(b.repoName)),
+      prs: found.slice(0, most).map(({ score, ...one }) => one),
+    };
   }
 
   remove({ key }) {
@@ -402,6 +449,39 @@ class ReviewPlan {
     this.releaseLane(item);
     this.save();
     return { ok: true, plan: this.summary() };
+  }
+
+  /**
+   * Out of the plan, several at once: these keys (`keys`), or every one of a
+   * repository (`repoId`, which also stops it from bringing new ones in). One
+   * in the middle of a step stays, and is said. A key that is not in the plan
+   * is excluded: a repository in the plan will not bring it in, though it can
+   * still be added by hand.
+   */
+  exclude({ keys = [], repoId = null } = {}) {
+    const wanted = new Set((Array.isArray(keys) ? keys : []).map(String));
+    if (repoId) {
+      for (const item of this.plan.items) if (item.repoId === repoId && !FINISHED.has(item.state)) wanted.add(item.key);
+      this.plan.scope.repos = this.plan.scope.repos.filter((one) => one !== repoId);
+    }
+    const busy = [];
+    let out = 0;
+    for (const key of wanted) {
+      const item = this.item(key);
+      if (item && this.running.has(key)) {
+        busy.push(item.prId);
+        continue;
+      }
+      if (item) {
+        this.plan.items = this.plan.items.filter((one) => one.key !== key);
+        this.releaseLane(item);
+        this.forgetConsole(key);
+      }
+      if (!this.plan.removed.includes(key)) this.plan.removed.push(key);
+      out += 1;
+    }
+    this.save();
+    return { ok: true, removed: out, busy, plan: this.summary() };
   }
 
   /** Tried again from the step it stopped at, with its counters as they are. */
@@ -959,14 +1039,14 @@ class ReviewPlan {
 
   /** Waits for the plan's pull requests this one merges after. */
   stepOrder(item) {
-    const after = this.engine.orderOf?.(item.repoId, item.prId) ?? [];
+    const after = this.afterOf(item.repoId, item.prId);
     for (const one of after) {
       const other = this.item(keyOf(item.repoId, one.prId));
       if (other && !FINISHED.has(other.state)) {
-        return { wait: 60 * 1000, why: `It merges after PR #${one.prId} (${one.why === 'built' ? 'its branch was cut from it' : 'both change the same lines'}).` };
+        return { wait: 60 * 1000, why: `It merges after PR #${one.prId} (${one.why === 'built' ? 'its branch was cut from it' : one.why === 'declared' ? 'its author said so' : 'both change the same lines'}).` };
       }
       // Cut from a branch the plan does not have: merging this one would take that one's commits in with it, so that one comes in first.
-      if (!other && one.why === 'built' && this.addOne(item.repoId, one.prId, { pulledBy: item.prId })) {
+      if (!other && (one.why === 'built' || one.why === 'declared') && this.addOne(item.repoId, one.prId, { pulledBy: item.prId })) {
         this.number();
         return { wait: 30 * 1000, why: `Its branch was cut from PR #${one.prId}: that one was brought into the plan, and merges first.` };
       }

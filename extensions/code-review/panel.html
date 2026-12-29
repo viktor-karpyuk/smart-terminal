@@ -1171,7 +1171,6 @@
   .plan-scope { margin: 8px 0 12px; }
   .plan-scope summary { cursor: pointer; color: var(--text-dim); }
   .plan-steps { display: inline-flex; gap: 2px; flex-wrap: nowrap; white-space: nowrap; }
-  .plan-items td:nth-child(2) { min-width: 470px; }
   .plan-step { font-size: 0.75rem; padding: 0 5px; border-radius: 4px; color: var(--text-faint); border: 1px solid transparent; }
   .plan-step.done { color: var(--text-dim); background: var(--bg-elevated); }
   .plan-step.now { color: var(--accent); border-color: var(--accent); }
@@ -1188,6 +1187,8 @@
   .plan-tab:hover { color: var(--text); }
   .plan-find { margin: 0 0 10px; }
   .plan-done-bar { margin: 0 0 8px; gap: 10px; }
+  .plan-take { margin: 0 6px 0 0; vertical-align: middle; }
+  .plan-quick { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 8px; }
   .plan-outside tr.on td { background: var(--bg-elevated); }
   .plan-find-input { flex: 1; min-width: 0; }
   .plan-find-list { margin-top: 8px; max-height: 320px; overflow: auto; }
@@ -1212,6 +1213,169 @@
   .plan-say { padding: 8px 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
   .plan-say textarea { width: 100%; box-sizing: border-box; resize: vertical; font: inherit; }
   .count.plan-asking { background: var(--bad-soft, var(--bg-elevated)); color: var(--danger); }
+  /* --- The autonomous plan ------------------------------------------------ */
+  .pl { --pl-gap: 12px; display: flex; flex-direction: column; gap: 14px; }
+  .pl button { font: inherit; }
+  .pl-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .pl-head-text { min-width: 0; flex: 1 1 320px; }
+  .pl-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .pl-title h2 { margin: 0; font-size: 1.5rem; font-weight: 650; letter-spacing: -0.01em; }
+  .pl-sub { margin-top: 4px; color: var(--text-dim); }
+  .pl-head-actions { display: flex; gap: 8px; }
+  .pl-status { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px 2px 8px; border-radius: 999px; font-size: 0.875rem; border: 1px solid var(--border); color: var(--text-dim); background: var(--bg-elevated); }
+  .pl-status i { width: 7px; height: 7px; border-radius: 50%; background: var(--text-faint); }
+  .pl-status.is-running i, .pl-status.is-working i { background: var(--ok); }
+  .pl-status.is-working { color: var(--text); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+  .pl-status.is-working i { animation: pl-pulse 1.4s ease-in-out infinite; }
+  .pl-status.is-paused i { background: var(--warn); }
+  @keyframes pl-pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent); } 50% { box-shadow: 0 0 0 5px transparent; } }
+  .pl-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border)); background: color-mix(in srgb, var(--danger) 9%, transparent); }
+
+  .pl-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--pl-gap); }
+  .pl-card { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--bg-elevated); color: var(--text); cursor: pointer; transition: border-color .15s, transform .15s; min-width: 0; }
+  .pl-card:hover { border-color: var(--border-strong, var(--accent)); }
+  .pl-card.is-static { cursor: default; }
+  .pl-card-label { font-size: 0.833rem; text-transform: uppercase; letter-spacing: .05em; color: var(--text-faint); }
+  .pl-card-value { font-size: 1.75rem; font-weight: 650; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .pl-card-note { font-size: 0.875rem; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .pl-card.is-attention { border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); }
+  .pl-card.is-attention .pl-card-note { color: var(--danger); }
+  .pl-card.is-live .pl-card-value { color: var(--ok); }
+  .pl-card.is-good .pl-card-value { color: var(--ok); }
+  .pl-bar { display: block; width: 100%; height: 4px; margin-top: 6px; border-radius: 4px; background: var(--bg); overflow: hidden; }
+  .pl-bar i { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+  .pl-bar i.is-high { background: var(--warn); }
+
+  .pl-settings { border: 1px solid var(--border); border-radius: 12px; background: var(--bg-elevated); }
+  .pl-settings > summary { list-style: none; display: flex; align-items: center; gap: 12px; padding: 10px 14px; cursor: pointer; flex-wrap: wrap; }
+  .pl-settings > summary::-webkit-details-marker { display: none; }
+  .pl-settings-title { font-weight: 600; }
+  .pl-settings-edit { margin-left: auto; color: var(--accent); font-size: 0.917rem; }
+  .pl-settings[open] .pl-settings-edit { color: var(--text-dim); }
+  .pl-settings[open] .pl-settings-edit::after { content: ' — close'; }
+  .pl-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pl-pills span { padding: 1px 9px; border-radius: 999px; background: var(--bg); color: var(--text-dim); font-size: 0.875rem; border: 1px solid var(--border); }
+  .pl-pills span.is-accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+  .pl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px 14px; padding: 4px 14px 14px; border-top: 1px solid var(--border); padding-top: 12px; }
+  .pl-field { display: flex; flex-direction: column; gap: 5px; font-size: 0.875rem; color: var(--text-dim); min-width: 0; }
+  .pl-field input, .pl-field select { width: 100%; box-sizing: border-box; }
+  .pl-inline { display: flex; align-items: center; gap: 10px; min-height: 28px; }
+  .pl-inline input { width: 90px; }
+  .pl-none { color: var(--text); }
+  .pl-switch { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; color: var(--text-dim); font-size: 0.875rem; user-select: none; }
+  .pl-switch input { position: absolute; opacity: 0; pointer-events: none; }
+  .pl-switch i { position: relative; width: 28px; height: 16px; border-radius: 999px; background: var(--border); transition: background .15s; flex: none; }
+  .pl-switch i::after { content: ''; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--text); transition: transform .15s; }
+  .pl-switch input:checked + i { background: var(--accent); }
+  .pl-switch input:checked + i::after { transform: translateX(12px); background: var(--on-accent, #fff); }
+  .pl-switch input:disabled + i { opacity: .5; }
+  .pl-switch.small i { width: 24px; height: 14px; }
+  .pl-switch.small i::after { width: 10px; height: 10px; }
+  .pl-switch.small input:checked + i::after { transform: translateX(10px); }
+  .pl-repos { border-top: 1px solid var(--border); padding: 12px 14px 14px; }
+  .pl-repos-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+  .pl-repo-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 6px; max-height: 300px; overflow: auto; }
+  .pl-repo { display: flex; align-items: center; gap: 10px; padding: 5px 8px; border-radius: 8px; background: var(--bg); min-width: 0; }
+  .pl-repo-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pl-mini { display: inline-flex; align-items: center; gap: 5px; color: var(--text-faint); font-size: 0.833rem; }
+  .pl-mini input { width: 46px; padding: 2px 4px; }
+  .btn.ghost { background: transparent; }
+
+  .pl-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 4px; }
+  .pl-segs { display: inline-flex; padding: 3px; gap: 2px; border-radius: 10px; background: var(--bg-elevated); border: 1px solid var(--border); }
+  .pl-seg { display: inline-flex; align-items: center; gap: 7px; border: 0; background: none; color: var(--text-dim); padding: 5px 12px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
+  .pl-seg:hover { color: var(--text); }
+  .pl-seg.on { background: var(--bg); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.25); }
+  .pl-seg-n { font-size: 0.833rem; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+  .pl-seg-alert { font-size: 0.75rem; min-width: 16px; text-align: center; padding: 0 5px; border-radius: 999px; background: var(--danger); color: #fff; }
+  .pl-search { flex: 1 1 260px; display: flex; align-items: center; gap: 8px; padding: 0 10px; height: 34px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-input, var(--bg)); min-width: 0; }
+  .pl-search:focus-within { border-color: var(--accent); }
+  .pl-search svg { width: 14px; height: 14px; flex: none; fill: none; stroke: var(--text-faint); stroke-width: 1.6; }
+  .pl-search input { flex: 1; min-width: 0; border: 0 !important; background: transparent !important; outline: none; box-shadow: none !important; padding: 0; height: 100%; color: var(--text); }
+
+  .pl-quick { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .pl-quick > .pl-faint { flex: 1 1 280px; }
+  .pl-quick-label { color: var(--text-faint); font-size: 0.833rem; text-transform: uppercase; letter-spacing: .05em; margin-right: 2px; }
+  .pl-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-elevated); color: var(--text); cursor: pointer; font-size: 0.917rem; }
+  .pl-chip:hover { border-color: var(--accent); }
+  .pl-chip span { color: var(--text-faint); font-variant-numeric: tabular-nums; }
+  .pl-chip.is-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent, #fff); }
+  .pl-chip.is-primary:hover { filter: brightness(1.08); }
+  .pl-check-all { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; color: var(--text-dim); font-size: 0.875rem; cursor: pointer; }
+
+  .pl-group { display: flex; flex-direction: column; gap: 8px; }
+  .pl-group-head { display: flex; align-items: center; gap: 8px; margin: 6px 2px 0; font-size: 0.833rem; text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); font-weight: 600; }
+  .pl-item { border: 1px solid var(--border); border-radius: 12px; background: var(--bg-elevated); transition: border-color .15s; min-width: 0; }
+  .pl-item:hover { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+  .pl-item.is-needs-you { border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); }
+  .pl-item.is-busy { border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
+  .pl-item.is-picked { border-color: var(--accent); }
+  .pl-item-row { display: flex; align-items: center; gap: 12px; padding: 10px 14px; min-width: 0; }
+  .pl-take { flex: none; margin: 0; }
+  .pl-order { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: 0.833rem; font-weight: 600; background: var(--bg); color: var(--text-dim); border: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+  .pl-item.is-merged .pl-order { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+  .pl-item.is-busy .pl-order { color: var(--ok); border-color: var(--ok); }
+  .pl-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .pl-item-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .pl-item-title > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .pl-num { flex: none; font-variant-numeric: tabular-nums; }
+  .pl-item-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 0.875rem; color: var(--text-faint); min-width: 0; }
+  .pl-item-meta .is-accent { color: var(--accent); }
+  .pl-item-meta .is-warn { color: var(--warn); }
+  .pl-last { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46ch; }
+  .pl-repo-tag { color: var(--text-dim); }
+  .pl-item-side { flex: none; display: flex; align-items: center; gap: 10px; }
+  .pl-state { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; font-size: 0.875rem; border: 1px solid var(--border); color: var(--text-dim); white-space: nowrap; }
+  .pl-state.accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+  .pl-state.warnc { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }
+  .pl-state.badc { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); background: color-mix(in srgb, var(--danger) 8%, transparent); }
+  .pl-state.okc { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+  .pl-pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); animation: pl-pulse 1.4s ease-in-out infinite; }
+  .pl-actions { display: flex; align-items: center; gap: 4px; }
+  .pl-icon { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 7px; border: 1px solid transparent; background: none; color: var(--text-faint); cursor: pointer; }
+  .pl-icon:hover { color: var(--text); border-color: var(--border); background: var(--bg); }
+  .pl-steps-wrap { padding: 0 14px 10px 52px; }
+  .pl-steps { display: flex; list-style: none; margin: 0; padding: 0; gap: 0; }
+  .pl-steps li { flex: 1; min-width: 0; position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 0.75rem; color: var(--text-faint); }
+  .pl-steps li::before { content: ''; position: absolute; top: 4px; left: -50%; right: 50%; height: 2px; background: var(--border); }
+  .pl-steps li:first-child::before { display: none; }
+  .pl-steps li i { position: relative; width: 10px; height: 10px; border-radius: 50%; background: var(--bg); border: 2px solid var(--border); box-sizing: border-box; }
+  .pl-steps li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+  .pl-steps li.done::before, .pl-steps li.now::before, .pl-steps li.next::before, .pl-steps li.stuck::before { background: var(--accent); }
+  .pl-steps li.done i { background: var(--accent); border-color: var(--accent); }
+  .pl-steps li.now i { border-color: var(--ok); background: var(--ok); animation: pl-pulse 1.4s ease-in-out infinite; }
+  .pl-steps li.now span, .pl-steps li.next span { color: var(--text); }
+  .pl-steps li.next i { border-color: var(--accent); }
+  .pl-steps li.stuck i { border-color: var(--danger); background: var(--danger); }
+  .pl-steps li.stuck span { color: var(--danger); }
+  .pl-why { margin: 0 14px 10px 52px; padding: 7px 10px; border-radius: 8px; background: var(--bg); color: var(--text-dim); font-size: 0.917rem; }
+  .pl-why.is-bad { color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, var(--bg)); }
+  .pl-console-wrap { padding: 0 14px 14px; }
+  .pl .plan-console { border-radius: 10px; background: var(--bg); }
+  .pl .plan-lines { max-height: 320px; }
+  .pl-empty { padding: 36px 20px; text-align: center; color: var(--text-dim); border: 1px dashed var(--border); border-radius: 12px; }
+  .pl-empty-title { font-size: 1.083rem; color: var(--text); margin-bottom: 4px; }
+  .pl-faint { color: var(--text-faint); font-size: 0.875rem; }
+  .pl-more { text-align: center; }
+  .pl-foot { display: flex; justify-content: flex-end; gap: 16px; padding-top: 6px; border-top: 1px solid var(--border); }
+  .link.danger { color: var(--danger); }
+
+  /* Narrow: two cards a row, actions under the title, the steps by name only where they fit. */
+  @media (max-width: 900px) {
+    .pl-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .pl-item-row { flex-wrap: wrap; }
+    .pl-item-main { flex-basis: calc(100% - 80px); }
+    .pl-item-side { width: 100%; justify-content: space-between; padding-left: 38px; }
+    .pl-steps-wrap, .pl-why { margin-left: 14px; padding-left: 0; }
+    .pl-steps-wrap { padding-left: 14px; }
+    .pl-steps li span { display: none; }
+    .pl-steps li.now span, .pl-steps li.stuck span { display: block; }
+  }
+  @media (max-width: 520px) {
+    .pl-cards { grid-template-columns: minmax(0, 1fr); }
+    .pl-segs { width: 100%; }
+    .pl-seg { flex: 1; justify-content: center; padding: 5px 6px; }
+  }
 </style>
 
 <div id="app">
@@ -6643,6 +6807,15 @@
    * sessions talk to each other through their own tools; this is where a person
    * sees it.
    */
+  function planExclude(args, words) {
+    act('plan-exclude', function () { return call('planExclude', args); }, function (r) {
+      state.plan = r.plan;
+      state.planTake = {};
+      say(words || (r.removed + ' out of the plan' + (r.busy.length ? '; #' + r.busy.join(', #') + ' ' + (r.busy.length === 1 ? 'is' : 'are') + ' in the middle of a step and stayed' : '') + '.'));
+      if ((state.planTab || 'active') === 'outside') findForPlan();
+    });
+  }
+
   function cleanupWords(r) {
     var parts = [];
     if (r.workshops) parts.push(r.workshops + ' workshop' + (r.workshops === 1 ? '' : 's'));
@@ -6692,10 +6865,10 @@
   function planSteps(item) {
     var at = PLAN_STEPS.findIndex(function (step) { return step[0] === item.step; });
     var done = item.state === 'merged';
-    return '<span class="plan-steps">' + PLAN_STEPS.map(function (step, index) {
-      var cls = done || index < at ? 'done' : index === at ? (item.state === 'needs-you' ? 'stuck' : item.state === 'working' ? 'now' : 'next') : '';
-      return '<span class="plan-step ' + cls + '" title="' + step[1] + '">' + step[1] + '</span>';
-    }).join('') + '</span>';
+    return '<ol class="pl-steps">' + PLAN_STEPS.map(function (step, index) {
+      var cls = done || index < at ? 'done' : index === at ? (item.state === 'needs-you' ? 'stuck' : item.state === 'working' || item.busy ? 'now' : 'next') : '';
+      return '<li class="' + cls + '" title="' + step[1] + '"><i></i><span>' + step[1] + '</span></li>';
+    }).join('') + '</ol>';
   }
 
   /**
@@ -6703,56 +6876,95 @@
    * waits or stopped, what it cost, and the few settings that decide how far it
    * goes on its own. Settings save as they change.
    */
+  /**
+   * The autonomous plan, drawn as a place to watch and steer rather than a
+   * table: where it stands at a glance (status, what is in it, what works now,
+   * what merged, what it cost), its settings folded into one line, and each
+   * pull request as a card with its place in the merge order, its steps, why it
+   * waits, and its console. Cards wrap to the width there is: nothing scrolls
+   * sideways.
+   */
   function drawPlan() {
     var p = state.plan;
     if (!p) return '<div class="loading">Loading…</div>';
     var s = p.settings || {};
     var shownRepos = ((state.overview && state.overview.repos) || []).filter(function (repo) { return !repo.hidden; });
     var running = p.status === 'running';
-    var html = '<div class="page plan"><div class="row"><h2 style="margin:0">Autonomous plan</h2>' +
-      '<span class="chip ' + (running ? 'accent' : p.status === 'paused' ? 'mine' : '') + '">' + (running ? 'running' : p.status === 'paused' ? 'paused' : p.items.length ? 'done' : 'empty') + '</span>' +
-      '<span class="spacer"></span><span class="faint">' + money(p.spentUsd || 0) + (s.budgetUsd ? ' of ' + money(s.budgetUsd) : '') + ' spent' + (s.budgetUsd ? '' : ' · no limit') + '</span> ' +
-      (running ? '<button class="btn small" data-act="plan-pause"' + busyAttr('plan-pause') + '>Pause</button>' : p.items.length ? '<button class="btn small go" data-act="plan-resume"' + busyAttr('plan-resume') + '>Resume</button>' : '') +
-      '</div>';
-    html += '<p class="dim" style="margin-top:6px">Each pull request in the plan is reviewed, its findings published and fixed, the fixes pushed and verified, the fixes\' delta reviewed again while reviews are left, then brought up to date with its target, its build waited for, and merged — in merge order, one merge at a time per repository, through the same gate as the board. It stops and asks when that gate stands and it cannot pass it by itself; the others go on.</p>';
-
-    Object.keys(p.holds || {}).forEach(function (repoId) {
-      html += '<div class="banner bad">' + esc(p.holds[repoId]) + ' <button class="btn small" data-act="plan-release" data-repo="' + esc(repoId) + '">It is green again: go on</button></div>';
-    });
-
-    html += '<div class="plan-settings">' +
-      planField('Reviews per pull request', 'maxReviews', s.maxReviews, 1, 10, 'The first review, then one of each round of fixes while any are left. With 2: review, fix, review the delta, fix, merge.') +
-      planField('At once', 'concurrency', s.concurrency, 1, 6, 'How many pull requests move at the same time. Merges of one repository still go one by one.') +
-      planField('Build fix attempts', 'buildFixes', s.buildFixes, 0, 5, 'How many times a red build is handed to the workshop before the plan asks you.') +
-      planField('Conflict attempts', 'conflictTries', s.conflictTries || 3, 1, 5, 'How many times the plan resolves a pull request\'s conflicts, each time told what the check said, before it asks you.') +
-      '<div class="plan-field" title="The plan pauses when its reviews and fixes have cost this much. Without a limit it never pauses for money.">Budget (USD)' +
-        '<span class="row" style="gap:8px">' +
-          (s.budgetUsd ? '<input type="number" min="1" step="5" data-act-change="plan-set" data-field="budgetUsd" value="' + esc(s.budgetUsd) + '">' : '<span class="plan-unlimited">no limit</span>') +
-          '<label class="row" style="gap:4px;cursor:pointer;color:var(--text-dim)"><input type="checkbox" data-act-change="plan-set" data-field="budgetNone"' + (s.budgetUsd ? '' : ' checked') + '> No limit</label>' +
-        '</span></div>' +
-      '<label class="plan-field">Merge as<select data-act-change="plan-set" data-field="strategy">' +
-        [['', 'the last one used'], ['MERGE_COMMIT', 'merge commit'], ['SQUASH', 'squash'], ['FAST_FORWARD', 'fast-forward']].map(function (o) { return '<option value="' + o[0] + '"' + (String(s.strategy || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') +
-      '</select></label></div>';
-
-    // Which repositories feed the plan with every pull request they open, and how many reviews each gets.
-    var scoped = {};
-    (p.scope.repos || []).forEach(function (id) { scoped[id] = true; });
-    html += '<details class="plan-scope"' + keepOpen('plan-scope', !p.items.length) + '><summary>Repositories: new pull requests and reviews per repository</summary>' +
-      '<label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" data-act-change="plan-set" data-field="scopeAll"' + (p.scope.all ? ' checked' : '') + '> Every repository: their open pull requests, and each new one as it is opened</label>' +
-      (shownRepos.length ? '<table class="list"><tr><th>Repository</th><th>New pull requests join</th><th>Reviews per pull request</th><th></th></tr>' : '<div class="faint">No repositories yet: add one under Repositories.</div>') +
-      shownRepos.map(function (repo) {
-        var own = s.repoReviews && s.repoReviews[repo.id];
-        return '<tr><td>' + esc(repo.name) + '</td>' +
-          '<td><input type="checkbox" data-act-change="plan-set" data-field="scopeRepo" data-repo="' + esc(repo.id) + '"' + (p.scope.all || scoped[repo.id] ? ' checked' : '') + (p.scope.all ? ' disabled' : '') + '></td>' +
-          '<td><input class="plan-num" type="number" min="1" max="10" placeholder="' + esc(s.maxReviews) + '" data-act-change="plan-set" data-field="repoReviews" data-repo="' + esc(repo.id) + '" value="' + esc(own == null ? '' : own) + '"></td>' +
-          '<td><button class="btn small" data-act="plan-repo" data-repo="' + esc(repo.id) + '" title="Its open pull requests into the plan now, and the new ones as they come">Add all of it</button></td></tr>';
-      }).join('') + (shownRepos.length ? '</table>' : '') +
-      (shownRepos.length ? '<div class="row"><span class="spacer"></span><button class="btn small" data-act="plan-all"' + busyAttr('plan-add') + '>Add every repository</button></div>' : '') + '</details>';
-
-    // Below: what is in the plan, what is not (to add), and what is done — one search over whichever is showing.
     var DONE = { merged: true, closed: true, skipped: true };
     var active = p.items.filter(function (item) { return !DONE[item.state]; });
     var finishedItems = p.items.filter(function (item) { return DONE[item.state]; });
+    var asking = active.filter(function (item) { return item.state === 'needs-you'; }).length;
+    var busy = active.filter(function (item) { return item.busy || item.state === 'working'; }).length;
+    var waiting = active.filter(function (item) { return item.state === 'waiting'; }).length;
+    var merged = finishedItems.filter(function (item) { return item.state === 'merged'; }).length;
+    var status = running ? (busy ? 'working' : 'running') : p.status === 'paused' ? 'paused' : p.items.length ? 'done' : 'empty';
+    var statusText = { working: 'Working', running: 'Running', paused: 'Paused', done: 'Done', empty: 'Empty' }[status];
+
+    var html = '<div class="page pl">';
+    html += '<header class="pl-head"><div class="pl-head-text"><div class="pl-title"><h2>Autonomous plan</h2><span class="pl-status is-' + status + '"><i></i>' + statusText + '</span></div>' +
+      '<div class="pl-sub">Reviews, fixes and merges the pull requests in it, in merge order — and stops only for what it cannot get past on its own.</div></div>' +
+      '<div class="pl-head-actions">' +
+        (running ? '<button class="btn" data-act="plan-pause"' + busyAttr('plan-pause') + '>Pause</button>'
+          : active.length ? '<button class="btn primary" data-act="plan-resume"' + busyAttr('plan-resume') + '>Resume</button>' : '') +
+      '</div></header>';
+
+    Object.keys(p.holds || {}).forEach(function (repoId) {
+      html += '<div class="pl-banner"><span>' + esc(p.holds[repoId]) + '</span><button class="btn small" data-act="plan-release" data-repo="' + esc(repoId) + '">It is green again: go on</button></div>';
+    });
+
+    // At a glance; each card opens what it counts.
+    var budget = Number(s.budgetUsd) || 0;
+    var share = budget ? Math.min(100, Math.round((p.spentUsd || 0) / budget * 100)) : 0;
+    var card = function (tab, label, value, note, tone) {
+      return '<button class="pl-card' + (tone ? ' is-' + tone : '') + '" data-act="plan-tab" data-tab="' + tab + '"><span class="pl-card-label">' + label + '</span><span class="pl-card-value">' + value + '</span><span class="pl-card-note">' + note + '</span></button>';
+    };
+    html += '<div class="pl-cards">' +
+      card('active', 'In the plan', active.length, asking ? asking + ' need' + (asking === 1 ? 's' : '') + ' you' : active.length ? 'in merge order' : 'nothing queued', asking ? 'attention' : '') +
+      card('active', 'Working now', busy, waiting ? waiting + ' waiting' : busy ? 'live in their consoles' : 'idle', busy ? 'live' : '') +
+      card('done', 'Merged', merged, finishedItems.length > merged ? (finishedItems.length - merged) + ' closed or left out' : 'by the plan', merged ? 'good' : '') +
+      '<div class="pl-card is-static"><span class="pl-card-label">Spent</span><span class="pl-card-value">' + money(p.spentUsd || 0) + '</span><span class="pl-card-note">' + (budget ? 'of ' + money(budget) : 'no limit') + '</span>' +
+        (budget ? '<span class="pl-bar"><i style="width:' + share + '%"' + (share >= 90 ? ' class="is-high"' : '') + '></i></span>' : '') + '</div>' +
+      '</div>';
+
+    // The settings in one line; opened to change them.
+    var strategyName = { '': 'last merge used', MERGE_COMMIT: 'merge commit', SQUASH: 'squash', FAST_FORWARD: 'fast-forward' }[String(s.strategy || '')] || 'merge commit';
+    var scopeText = p.scope.all ? 'every repository' : (p.scope.repos || []).length ? p.scope.repos.length + ' repositor' + (p.scope.repos.length === 1 ? 'y' : 'ies') : '';
+    html += '<details class="pl-settings"' + keepOpen('plan-settings', false) + '><summary><span class="pl-settings-title">Settings</span>' +
+      '<span class="pl-pills">' +
+        '<span>' + esc(s.maxReviews) + ' review' + (Number(s.maxReviews) === 1 ? '' : 's') + ' each</span>' +
+        '<span>' + esc(s.concurrency) + ' at once</span>' +
+        '<span>' + esc(s.buildFixes) + ' build fix' + (Number(s.buildFixes) === 1 ? '' : 'es') + '</span>' +
+        '<span>' + esc(s.conflictTries || 3) + ' conflict tries</span>' +
+        '<span>' + (budget ? money(budget) + ' budget' : 'no budget limit') + '</span>' +
+        '<span>' + esc(strategyName) + '</span>' +
+        (scopeText ? '<span class="is-accent">new PRs from ' + esc(scopeText) + '</span>' : '') +
+      '</span><span class="pl-settings-edit">Edit</span></summary>' +
+      '<div class="pl-grid">' +
+        planField('Reviews per pull request', 'maxReviews', s.maxReviews, 1, 10, 'The first review, then one of each round of fixes while any are left. With 2: review, fix, review the delta, fix, merge.') +
+        planField('At once', 'concurrency', s.concurrency, 1, 6, 'How many pull requests move at the same time. Merges of one repository still go one by one.') +
+        planField('Build fix attempts', 'buildFixes', s.buildFixes, 0, 5, 'How many times a red build is handed to the workshop before the plan asks you.') +
+        planField('Conflict attempts', 'conflictTries', s.conflictTries || 3, 1, 5, 'How many times its conflicts are resolved, each time told what the check said, before the plan asks you.') +
+        '<div class="pl-field" title="The plan pauses when its reviews and fixes have cost this much. Without a limit it never pauses for money."><span>Budget</span>' +
+          '<div class="pl-inline">' + (budget ? '<input type="number" min="1" step="5" data-act-change="plan-set" data-field="budgetUsd" value="' + esc(budget) + '">' : '<span class="pl-none">no limit</span>') +
+          '<label class="pl-switch"><input type="checkbox" data-act-change="plan-set" data-field="budgetNone"' + (budget ? '' : ' checked') + '><i></i>No limit</label></div></div>' +
+        '<label class="pl-field"><span>Merge as</span><select data-act-change="plan-set" data-field="strategy">' +
+          [['', 'the last one used'], ['MERGE_COMMIT', 'merge commit'], ['SQUASH', 'squash'], ['FAST_FORWARD', 'fast-forward']].map(function (o) { return '<option value="' + o[0] + '"' + (String(s.strategy || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') +
+        '</select></label>' +
+      '</div>';
+    var scoped = {};
+    (p.scope.repos || []).forEach(function (id) { scoped[id] = true; });
+    html += '<div class="pl-repos"><div class="pl-repos-head"><span class="pl-settings-title">Repositories</span>' +
+        '<label class="pl-switch"><input type="checkbox" data-act-change="plan-set" data-field="scopeAll"' + (p.scope.all ? ' checked' : '') + '><i></i>Every repository brings in its new pull requests</label></div>' +
+      (shownRepos.length ? '<div class="pl-repo-list">' + shownRepos.map(function (repo) {
+        var own = s.repoReviews && s.repoReviews[repo.id];
+        return '<div class="pl-repo"><span class="pl-repo-name">' + esc(repo.name) + '</span>' +
+          '<label class="pl-switch small" title="Its new pull requests join the plan as they are opened"><input type="checkbox" data-act-change="plan-set" data-field="scopeRepo" data-repo="' + esc(repo.id) + '"' + (p.scope.all || scoped[repo.id] ? ' checked' : '') + (p.scope.all ? ' disabled' : '') + '><i></i>new PRs</label>' +
+          '<label class="pl-mini" title="Reviews per pull request here; empty is the plan\'s">reviews <input type="number" min="1" max="10" placeholder="' + esc(s.maxReviews) + '" data-act-change="plan-set" data-field="repoReviews" data-repo="' + esc(repo.id) + '" value="' + esc(own == null ? '' : own) + '"></label>' +
+          '<button class="btn small ghost" data-act="plan-repo" data-repo="' + esc(repo.id) + '" title="Its open pull requests into the plan now, and the new ones as they come">Add all</button></div>';
+      }).join('') + '</div>' : '<div class="pl-faint">No repositories yet: add one under Repositories.</div>') +
+      '</div></details>';
+
+    // What is in it, what is not, and what is done — one search over whichever is showing.
     var tab = state.planTab || (active.length || !p.items.length ? 'active' : 'done');
     if (tab === 'outside' && !state.planFound) findForPlan();
     var q = String(state.edits['plan-find'] || '').trim().toLowerCase();
@@ -6762,24 +6974,39 @@
       return q.split(/\s+/).every(function (word) { return /^#\d+$/.test(word) ? text.indexOf(' ' + word.slice(1) + ' ') === 0 : text.indexOf(word) >= 0; });
     };
     var outsideCount = state.planFound ? state.planFound.total : null;
-    var tabBtn = function (key, label, n, cls) {
-      return '<button class="plan-tab' + (tab === key ? ' on' : '') + '" data-act="plan-tab" data-tab="' + key + '">' + label + (n == null ? '' : ' <span class="count' + (cls ? ' ' + cls : '') + '">' + n + '</span>') + '</button>';
+    var seg = function (key, label, n, alert) {
+      return '<button class="pl-seg' + (tab === key ? ' on' : '') + '" data-act="plan-tab" data-tab="' + key + '">' + label +
+        (n == null ? '' : '<span class="pl-seg-n">' + n + '</span>') + (alert ? '<span class="pl-seg-alert" title="Waiting for you">' + alert + '</span>' : '') + '</button>';
     };
-    var asking = active.filter(function (item) { return item.state === 'needs-you'; }).length;
-    html += '<div class="plan-tabs">' + tabBtn('active', 'In the plan', active.length) + (asking ? '<span class="count plan-asking" title="Waiting for you">' + asking + '</span>' : '') +
-      tabBtn('outside', 'Not in the plan', outsideCount) + tabBtn('done', 'Merged and finished', finishedItems.length) + '</div>';
-    html += drawPlanFind(tab);
-    // The finished ones are cleaned up from where they are listed: all of them here, or one by one on its row.
-    if (tab === 'done' && finishedItems.length) {
-      html += '<div class="row plan-done-bar"><span class="faint">Cleaning up deletes, from this computer, the workshop, conflict copy, Claude sessions and console of a finished pull request.</span><span class="spacer"></span>' +
-        '<button class="btn small" data-act="plan-cleanup-all" data-count="' + finishedItems.length + '"' + busyAttr('plan-cleanup') + '>Clean up all ' + finishedItems.length + ' finished</button></div>';
-    }
+    html += '<div class="pl-toolbar"><div class="pl-segs">' + seg('active', 'In the plan', active.length, asking) + seg('outside', 'Not in the plan', outsideCount) + seg('done', 'Finished', finishedItems.length) + '</div>' +
+      drawPlanFind(tab) + '</div>';
+
     var shown = (tab === 'active' ? active : tab === 'done' ? finishedItems : []).filter(matches);
+    if (tab === 'done' && finishedItems.length) {
+      html += '<div class="pl-quick"><span class="pl-faint">Cleaning up deletes the workshop, conflict copy, Claude sessions and console of a finished pull request from this computer.</span>' +
+        '<button class="btn small" data-act="plan-cleanup-all" data-count="' + finishedItems.length + '"' + busyAttr('plan-cleanup') + '>Clean up all ' + finishedItems.length + '</button></div>';
+    }
+    if (tab === 'active' && shown.length) {
+      var takes = state.planTake || {};
+      var taken = Object.keys(takes).filter(function (key) { return takes[key]; });
+      var byRepo = {};
+      shown.forEach(function (item) { if (!item.busy) { byRepo[item.repoId] = byRepo[item.repoId] || { name: item.repoName || item.repoId, n: 0 }; byRepo[item.repoId].n += 1; } });
+      var quiet = shown.filter(function (item) { return !item.busy; });
+      if (quiet.length) {
+        html += '<div class="pl-quick"><span class="pl-quick-label">Remove</span>' +
+          (taken.length ? '<button class="btn small" data-act="plan-exclude-chosen"' + busyAttr('plan-exclude') + '>' + taken.length + ' chosen</button>' : '') +
+          '<button class="pl-chip" data-act="plan-exclude-shown" data-keys="' + esc(quiet.map(function (item) { return item.key; }).join(',')) + '"' + busyAttr('plan-exclude') + ' title="Every one listed that is not in the middle of a step">All ' + quiet.length + (q ? ' shown' : '') + '</button>' +
+          Object.keys(byRepo).map(function (repoId) {
+            return '<button class="pl-chip" data-act="plan-exclude-repo" data-repo="' + esc(repoId) + '"' + busyAttr('plan-exclude') + ' title="Every one of ' + esc(byRepo[repoId].name) + ' out of the plan, and its new ones no longer brought in">' + esc(byRepo[repoId].name) + '<span>' + byRepo[repoId].n + '</span></button>';
+          }).join('') + '</div>';
+      }
+    }
+
     if (tab === 'outside') html += drawPlanOutside();
     else if (!shown.length) {
-      html += '<div class="empty">' + (q ? 'Nothing here matches “' + esc(q) + '”.'
-        : tab === 'done' ? 'Nothing merged or finished yet.'
-          : 'Nothing in the plan' + (finishedItems.length ? ' still to do' : ' yet') + '. Add pull requests from “Not in the plan”, tick them on the board and press “Add to plan”, or add whole repositories above.') + '</div>';
+      html += '<div class="pl-empty"><div class="pl-empty-title">' + (q ? 'Nothing matches “' + esc(q) + '”' : tab === 'done' ? 'Nothing finished yet' : 'Nothing in the plan' + (finishedItems.length ? ' still to do' : ' yet')) + '</div>' +
+        (q ? '' : tab === 'done' ? '<div>Merged, closed and left-out pull requests show up here.</div>'
+          : '<div>Add pull requests from <button class="link" data-act="plan-tab" data-tab="outside">Not in the plan</button>, tick them on the board and press “Add to plan”, or let whole repositories bring theirs in from Settings.</div>') + '</div>';
     }
     var groups = {};
     var order = [];
@@ -6789,41 +7016,54 @@
     });
     order.forEach(function (repoId) {
       var list = groups[repoId];
-      html += '<h3>' + esc(list[0].repoName || repoId) + '</h3><table class="list plan-items"><tr><th>Pull request</th><th>Where it is</th><th>Reviews</th><th class="num">Cost</th><th></th></tr>';
-      list.forEach(function (item) {
-        var st = PLAN_STATES[item.state] || [item.state, ''];
-        var max = (s.repoReviews && s.repoReviews[item.repoId]) || s.maxReviews;
-        var last = item.log && item.log.length ? item.log[item.log.length - 1] : null;
-        var actions = '';
-        if (item.state === 'needs-you' || item.state === 'skipped' || item.state === 'waiting') actions += '<button class="btn small" data-act="plan-retry" data-key="' + esc(item.key) + '">' + (item.state === 'waiting' ? 'Look now' : 'Retry') + '</button>';
-        if (item.state !== 'merged' && item.state !== 'skipped' && !item.busy) actions += '<button class="btn small" data-act="plan-skip" data-key="' + esc(item.key) + '" title="Leave it out of the plan, kept in the list">Leave out</button>';
-        if (item.state === 'merged' || item.state === 'closed' || item.state === 'skipped') {
-          actions += '<button class="btn small" data-act="plan-cleanup" data-key="' + esc(item.key) + '" data-pr="' + item.prId + '" data-repo-name="' + esc(item.repoName || '') + '"' + busyAttr('plan-cleanup') + ' title="Delete its workshop, its conflict copy, its Claude sessions and its console from this computer">Clean up</button>';
-        } else if (!item.busy) actions += '<button class="btn small" data-act="plan-remove" data-key="' + esc(item.key) + '" title="Out of the plan; a repository in the plan will not take it in again">×</button>';
-        actions = '<button class="btn small' + (open ? ' on' : '') + '" data-act="plan-console" data-key="' + esc(item.key) + '" title="What it is doing now, and a place to tell it something">Console</button>' + actions;
-        var open = planConsoleOpen(item);
-        var afterText = (item.after || []).length ? 'after #' + item.after.map(function (one) { return one.prId; }).join(', #') : '';
-        html += '<tr class="plan-row' + (open ? ' open' : '') + '"><td><span class="plan-order" title="Its place in this repository\'s merge order">' + (item.order || '·') + '</span>' +
-            '<button class="link" data-act="open-pr" data-repo="' + esc(item.repoId) + '" data-pr="' + item.prId + '">#' + item.prId + '</button> <span class="dim">' + esc(item.title) + '</span>' +
-            (item.author ? ' <span class="faint">' + esc(item.author) + '</span>' : '') +
-            (afterText || item.pulledBy ? '<div class="faint plan-dep">' + esc(afterText) + (afterText && item.pulledBy ? ' · ' : '') + (item.pulledBy ? 'brought in: #' + item.pulledBy + ' is built on it' : '') + '</div>' : '') + '</td>' +
-          '<td><div class="row" style="gap:6px"><span class="chip ' + st[1] + '">' + (item.busy ? '<span class="dot busy"></span>' : '') + st[0] + '</span>' + (item.state === 'merged' ? '' : planSteps(item)) + '</div>' +
-            (item.why ? '<div class="' + (item.state === 'needs-you' ? 'bad' : 'faint') + ' plan-why">' + esc(item.why) + '</div>' : '') +
-            (item.log && item.log.length ? '<details class="plan-log"' + keepOpen('plan-log:' + item.key, false) + '><summary class="faint">' + esc(last.text) + ' · ' + esc(when(last.at)) + '</summary>' +
-              item.log.slice().reverse().map(function (one) { return '<div><span class="faint">' + esc(when(one.at)) + '</span> ' + esc(one.text) + '</div>'; }).join('') + '</details>' : '') + '</td>' +
-          '<td class="nowrap">' + (item.reviews || 0) + ' / ' + esc(max) + '</td>' +
-          '<td class="num faint nowrap">' + (item.spentUsd ? money(item.spentUsd) : '—') + '</td>' +
-          '<td class="nowrap">' + actions + '</td></tr>';
-        if (open) html += '<tr class="plan-console-row"><td colspan="5">' + planConsole(item) + '</td></tr>';
-      });
-      html += '</table>';
+      html += '<section class="pl-group"><div class="pl-group-head"><span>' + esc(list[0].repoName || repoId) + '</span><span class="pl-faint">' + list.length + '</span></div>';
+      list.forEach(function (item) { html += planCard(item, s, tab); });
+      html += '</section>';
     });
-    var finished = p.items.filter(function (item) { return item.state === 'merged' || item.state === 'closed' || item.state === 'skipped'; }).length;
-    html += '<div class="row" style="margin-top:10px"><span class="spacer"></span>' +
-      (finished && tab !== 'done' ? '<button class="btn small" data-act="plan-cleanup-all" data-count="' + finished + '"' + busyAttr('plan-cleanup') + ' title="Delete the workshops, conflict copies, Claude sessions and consoles of every finished one from this computer, and take them out of the plan">Clean up the finished ' + finished + '</button> ' : '') +
-      '<button class="btn small" data-act="plan-consoles-clear"' + busyAttr('plan-consoles-clear') + ' title="Empty every pull request\'s console; nothing else changes">Clear all consoles</button> ' +
-      '<button class="btn small" data-act="plan-clear-all"' + busyAttr('plan-clear') + ' title="Empty the plan, its repositories included">Empty the plan</button></div>';
+    if (p.items.length) {
+      html += '<footer class="pl-foot">' +
+        '<button class="link" data-act="plan-consoles-clear"' + busyAttr('plan-consoles-clear') + ' title="Empty every pull request\'s console; nothing else changes">Clear all consoles</button>' +
+        '<button class="link danger" data-act="plan-clear-all"' + busyAttr('plan-clear') + ' title="Empty the plan, its repositories included">Empty the plan</button></footer>';
+    }
     return html + '</div>';
+  }
+
+  /** One pull request of the plan: its place, what it is, where it stands, and — opened — its console. */
+  function planCard(item, s, tab) {
+    var st = PLAN_STATES[item.state] || [item.state, ''];
+    var max = (s.repoReviews && s.repoReviews[item.repoId]) || s.maxReviews;
+    var open = planConsoleOpen(item);
+    var finished = item.state === 'merged' || item.state === 'closed' || item.state === 'skipped';
+    var last = item.log && item.log.length ? item.log[item.log.length - 1] : null;
+    var after = (item.after || []).length ? 'after #' + item.after.map(function (one) { return one.prId; }).join(', #') : '';
+    var stepName = (PLAN_STEPS.filter(function (one) { return one[0] === item.step; })[0] || [null, item.step])[1];
+    var actions = '';
+    if (item.state === 'needs-you' || item.state === 'skipped' || item.state === 'waiting') actions += '<button class="btn small' + (item.state === 'needs-you' ? ' primary' : '') + '" data-act="plan-retry" data-key="' + esc(item.key) + '">' + (item.state === 'waiting' ? 'Look now' : 'Retry') + '</button>';
+    actions += '<button class="btn small' + (open ? ' on' : '') + '" data-act="plan-console" data-key="' + esc(item.key) + '" title="What it is doing now, and a place to tell it something">Console</button>';
+    if (finished) actions += '<button class="btn small" data-act="plan-cleanup" data-key="' + esc(item.key) + '" data-pr="' + item.prId + '" data-repo-name="' + esc(item.repoName || '') + '"' + busyAttr('plan-cleanup') + ' title="Delete its workshop, conflict copy, Claude sessions and console from this computer">Clean up</button>';
+    else if (!item.busy) {
+      actions += '<button class="pl-icon" data-act="plan-skip" data-key="' + esc(item.key) + '" title="Leave it out: kept in the list, not worked on">⏸</button>' +
+        '<button class="pl-icon" data-act="plan-remove" data-key="' + esc(item.key) + '" title="Out of the plan; a repository in the plan will not bring it in again">×</button>';
+    }
+    var pickable = tab === 'active' && !item.busy;
+    return '<article class="pl-item is-' + item.state + (item.busy ? ' is-busy' : '') + (open ? ' is-open' : '') + '">' +
+      '<div class="pl-item-row">' +
+        (pickable ? '<input type="checkbox" class="pl-take" data-act-change="plan-take" data-key="' + esc(item.key) + '"' + (state.planTake && state.planTake[item.key] ? ' checked' : '') + ' title="Choose it, to remove several at once">' : '') +
+        '<span class="pl-order" title="Its place in this repository\'s merge order">' + (finished ? (item.state === 'merged' ? '✓' : '–') : (item.order || '·')) + '</span>' +
+        '<div class="pl-item-main">' +
+          '<div class="pl-item-title"><button class="link pl-num" data-act="open-pr" data-repo="' + esc(item.repoId) + '" data-pr="' + item.prId + '">#' + item.prId + '</button><span>' + esc(item.title) + '</span></div>' +
+          '<div class="pl-item-meta">' + (item.author ? '<span>' + esc(item.author) + '</span>' : '') + (after ? '<span>' + esc(after) + '</span>' : '') +
+            (item.pulledBy ? '<span class="is-accent">brought in for #' + item.pulledBy + '</span>' : '') +
+            '<span>' + (item.reviews || 0) + '/' + esc(max) + ' reviews</span>' + (item.spentUsd ? '<span>' + money(item.spentUsd) + '</span>' : '') +
+            (last ? '<span class="pl-last" title="' + esc(when(last.at)) + '">' + esc(last.text) + '</span>' : '') + '</div>' +
+        '</div>' +
+        '<div class="pl-item-side"><span class="pl-state ' + st[1] + '">' + (item.busy ? '<i class="pl-pulse"></i>' : '') + (finished ? st[0] : st[0] + ' · ' + esc(stepName)) + '</span>' +
+          '<div class="pl-actions">' + actions + '</div></div>' +
+      '</div>' +
+      (finished ? '' : '<div class="pl-steps-wrap">' + planSteps(item) + '</div>') +
+      (item.why ? '<div class="pl-why' + (item.state === 'needs-you' ? ' is-bad' : '') + '">' + esc(item.why) + '</div>' : '') +
+      (open ? '<div class="pl-console-wrap">' + planConsole(item) + '</div>' : '') +
+      '</article>';
   }
 
   /** Open when somebody opened it, or by itself while it works or waits for you — until somebody closes it. */
@@ -6900,33 +7140,45 @@
     var q = state.edits['plan-find'] || '';
     var picks = state.planPick || {};
     var picked = Object.keys(picks).filter(function (key) { return picks[key]; });
-    return '<div class="plan-find row" style="gap:8px">' +
-      '<input type="search" class="plan-find-input" data-edit="plan-find" value="' + esc(q) + '" placeholder="Search by title, #number, author, branch or repository" autocomplete="off" spellcheck="false">' +
-      (tab === 'outside' && picked.length ? '<button class="btn small primary" data-act="plan-find-add"' + busyAttr('plan-add') + '>Add ' + picked.length + ' chosen</button>' : '') + '</div>';
+    return '<div class="pl-search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>' +
+      '<input type="search" data-edit="plan-find" value="' + esc(q) + '" placeholder="Search title, #number, author, branch, repository" autocomplete="off" spellcheck="false">' +
+      (tab === 'outside' && picked.length ? '<button class="btn small primary" data-act="plan-find-add"' + busyAttr('plan-add') + '>Add ' + picked.length + '</button>' : '') + '</div>';
   }
 
   /**
    * The open pull requests that are not in the plan, every repository's, to add
-   * with a click or ticked together. What the plan would leave out (a draft, a
-   * "DO NOT MERGE") and what one is built on (brought in with it) are said
-   * before it is added.
+   * with a click, ticked together, all at once, or a repository at a time. What
+   * the plan would leave out and what one depends on are said before.
    */
   function drawPlanOutside() {
     var found = state.planFound;
     if (!found) return '<div class="loading">Loading…</div>';
     var q = String(state.edits['plan-find'] || '').trim();
-    if (!found.prs.length) return '<div class="empty">' + (q ? 'No open pull request outside the plan matches “' + esc(q) + '”.' : 'Every open pull request is in the plan.') + '</div>';
+    if (!found.prs.length) return '<div class="pl-empty"><div class="pl-empty-title">' + (q ? 'Nothing outside the plan matches “' + esc(q) + '”' : 'Every open pull request is in the plan') + '</div></div>';
     var picks = state.planPick || {};
-    var html = '<table class="list plan-items plan-outside"><tr><th></th><th>Pull request</th><th>Branch</th><th></th></tr>' + found.prs.map(function (one) {
+    var allPicked = found.prs.every(function (one) { return picks[one.key]; });
+    var html = '<div class="pl-quick"><span class="pl-quick-label">Add</span>' +
+      (found.addable ? '<button class="pl-chip is-primary" data-act="plan-add-query" data-count="' + found.addable + '"' + busyAttr('plan-add') + ' title="' + esc(q ? 'Every open pull request matching “' + q + '”' : 'Every open pull request not in the plan') + ', except drafts and DO NOT MERGE">All ' + found.addable + '</button>' : '') +
+      (found.byRepo || []).map(function (repo) {
+        return repo.addable ? '<button class="pl-chip" data-act="plan-add-query" data-repo="' + esc(repo.repoId) + '" data-count="' + repo.addable + '"' + busyAttr('plan-add') + ' title="Every open pull request of ' + esc(repo.repoName) + (q ? ' matching “' + esc(q) + '”' : '') + ' not in the plan">' + esc(repo.repoName) + '<span>' + repo.addable + '</span></button>' : '';
+      }).join('') +
+      '<label class="pl-check-all"><input type="checkbox" data-act-change="plan-find-all"' + (allPicked ? ' checked' : '') + '> tick all shown</label></div>';
+    html += '<div class="pl-group">' + found.prs.map(function (one) {
       var checked = Boolean(picks[one.key]);
-      return '<tr class="' + (checked ? 'on' : '') + '"><td class="pick"><input type="checkbox" data-act-change="plan-find-pick" data-key="' + esc(one.key) + '"' + (checked ? ' checked' : '') + '></td>' +
-        '<td><span class="chip">' + esc(one.repoName) + '</span> <button class="link" data-act="open-pr" data-repo="' + esc(one.repoId) + '" data-pr="' + one.prId + '">#' + one.prId + '</button> <span class="dim">' + esc(one.title) + '</span> <span class="faint">' + esc(one.author) + '</span>' +
-          (one.skip ? ' <span class="chip warnc" title="The plan leaves it out when it gets to it">' + esc(one.skip) + '</span>' : '') +
-          (one.builtOn && one.builtOn.length ? ' <span class="chip" title="Its branch was cut from these: they come into the plan with it, and merge first">+ #' + one.builtOn.join(', #') + '</span>' : '') + '</td>' +
-        '<td class="faint mono nowrap">' + esc(one.sourceBranch) + (one.targetBranch ? ' → ' + esc(one.targetBranch) : '') + '</td>' +
-        '<td class="nowrap"><button class="btn small" data-act="plan-find-one" data-repo="' + esc(one.repoId) + '" data-pr="' + one.prId + '"' + busyAttr('plan-add') + '>Add to plan</button></td></tr>';
-    }).join('') + '</table>';
-    if (found.total > found.prs.length) html += '<div class="faint plan-find-none">' + (found.total - found.prs.length) + ' more: search to narrow it.</div>';
+      return '<article class="pl-item is-outside' + (checked ? ' is-picked' : '') + '"><div class="pl-item-row">' +
+        '<input type="checkbox" class="pl-take" data-act-change="plan-find-pick" data-key="' + esc(one.key) + '"' + (checked ? ' checked' : '') + '>' +
+        '<div class="pl-item-main"><div class="pl-item-title"><button class="link pl-num" data-act="open-pr" data-repo="' + esc(one.repoId) + '" data-pr="' + one.prId + '">#' + one.prId + '</button><span>' + esc(one.title) + '</span></div>' +
+          '<div class="pl-item-meta"><span class="pl-repo-tag">' + esc(one.repoName) + '</span>' + (one.author ? '<span>' + esc(one.author) + '</span>' : '') +
+            (one.sourceBranch ? '<span class="mono">' + esc(one.sourceBranch) + ' → ' + esc(one.targetBranch) + '</span>' : '') +
+            (one.builtOn && one.builtOn.length ? '<span class="is-accent" title="It depends on these: they come into the plan with it, and merge first">+ #' + one.builtOn.join(', #') + '</span>' : '') +
+            (one.skip ? '<span class="is-warn" title="The plan leaves it out when it gets to it">' + esc(one.skip) + '</span>' : '') +
+            (one.excluded ? '<span title="A repository in the plan does not bring it in; adding it by hand does">excluded</span>' : '') + '</div></div>' +
+        '<div class="pl-item-side"><div class="pl-actions">' +
+          (one.excluded ? '' : '<button class="pl-icon" data-act="plan-exclude-one" data-key="' + esc(one.key) + '" title="Exclude: a repository in the plan will not bring it in">⊘</button>') +
+          '<button class="btn small" data-act="plan-find-one" data-repo="' + esc(one.repoId) + '" data-pr="' + one.prId + '"' + busyAttr('plan-add') + '>Add</button></div></div>' +
+        '</div></article>';
+    }).join('') + '</div>';
+    if (found.total > found.prs.length) html += '<div class="pl-faint pl-more">' + (found.total - found.prs.length) + ' more — search to narrow it.</div>';
     return html;
   }
 
@@ -6950,7 +7202,7 @@
     act('plan-add', function () { return call('planAdd', { prs: prs }); }, function (r) {
       state.plan = r.plan;
       state.planPick = {};
-      say(r.added ? r.added + ' pull request' + (r.added === 1 ? '' : 's') + ' added to the plan' + (r.pulled ? ', ' + r.pulled + ' of them because another is built on it' : '') + '.' : 'They were in the plan already.');
+      say(r.added ? r.added + ' pull request' + (r.added === 1 ? '' : 's') + ' added to the plan' + (r.pulled ? ', ' + r.pulled + ' of them because another depends on it' : '') + '.' : 'They were in the plan already.');
       findForPlan();
     });
   }
@@ -6967,7 +7219,7 @@
   }
 
   function planField(label, field, value, min, max, hint) {
-    return '<label class="plan-field" title="' + esc(hint) + '">' + esc(label) + '<input type="number" min="' + min + '" max="' + max + '" data-act-change="plan-set" data-field="' + field + '" value="' + esc(value) + '"></label>';
+    return '<label class="pl-field" title="' + esc(hint) + '"><span>' + esc(label) + '</span><input type="number" min="' + min + '" max="' + max + '" data-act-change="plan-set" data-field="' + field + '" value="' + esc(value) + '"></label>';
   }
 
   function drawBus() {
@@ -7580,6 +7832,23 @@
       act('plan-add', function () { return call('planAdd', { prs: prs }); }, function (r) {
         state.plan = r.plan; state.chosen = {};
         say(r.added ? r.added + ' pull request' + (r.added === 1 ? '' : 's') + ' added to the plan.' : 'They were in the plan already.');
+      });
+    },
+    'plan-exclude-one': function (el) { planExclude({ keys: [el.getAttribute('data-key')] }, 'Excluded: a repository in the plan will not bring it in.'); },
+    'plan-exclude-chosen': function () {
+      var takes = state.planTake || {};
+      planExclude({ keys: Object.keys(takes).filter(function (key) { return takes[key]; }) });
+    },
+    'plan-exclude-shown': function (el) { planExclude({ keys: String(el.getAttribute('data-keys') || '').split(',').filter(Boolean) }); },
+    'plan-exclude-repo': function (el) { planExclude({ repoId: el.getAttribute('data-repo') }); },
+    'plan-add-query': function (el) {
+      var repoId = el.getAttribute('data-repo');
+      var q = String(state.edits['plan-find'] || '');
+      act('plan-add', function () { return call('planAdd', Object.assign({ query: q, count: el.getAttribute('data-count') }, repoId ? { queryRepo: repoId } : {})); }, function (r) {
+        state.plan = r.plan;
+        state.planPick = {};
+        say(r.added + ' pull request' + (r.added === 1 ? '' : 's') + ' added to the plan' + (r.pulled ? ', ' + r.pulled + ' of them because another depends on it' : '') + '.');
+        findForPlan();
       });
     },
     'plan-find-one': function (el) { addToPlan([{ repoId: el.getAttribute('data-repo'), prId: Number(el.getAttribute('data-pr')) }]); },
@@ -9073,6 +9342,18 @@
         change.scopeRepos = repos;
       } else change[field] = el.value;
       act('plan-set', function () { return call('planConfigure', change); }, function (r) { state.plan = r.plan; });
+      return;
+    }
+    if (el.getAttribute('data-act-change') === 'plan-take') {
+      state.planTake = state.planTake || {};
+      if (el.checked) state.planTake[el.getAttribute('data-key')] = true; else delete state.planTake[el.getAttribute('data-key')];
+      draw();
+      return;
+    }
+    if (el.getAttribute('data-act-change') === 'plan-find-all') {
+      state.planPick = {};
+      if (el.checked && state.planFound) state.planFound.prs.forEach(function (one) { state.planPick[one.key] = true; });
+      draw();
       return;
     }
     if (el.getAttribute('data-act-change') === 'plan-find-pick') {

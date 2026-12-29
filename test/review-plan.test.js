@@ -469,3 +469,31 @@ test('only finished pull requests are cleaned up, and they leave the plan for go
   assert.deepEqual(w.plan.plan.items.map((item) => item.prId), [3]);
   assert.ok(w.plan.plan.removed.includes('r1#1'));
 });
+
+test('the order an author wrote in the title is followed, and brings the earlier ones in', async () => {
+  const w = world();
+  w.addPr(117);
+  w.addPr(118, { title: 'POS-616: vender por peso (mergear después de #117)' });
+  w.addPr(119, { title: 'POS-648: carnicería (mergear después de #118)' });
+  const out = await w.plan.add({ prs: [{ repoId: 'r1', prId: 119 }] });
+  assert.equal(out.pulled, 2);
+  assert.deepEqual(w.plan.summary().items.map((item) => item.prId), [117, 118, 119]);
+  await w.settle();
+  assert.deepEqual(w.calls.filter((call) => call.startsWith('merge')), ['merge 117', 'merge 118', 'merge 119']);
+});
+
+test('exclude: several out at once, a whole repository, or one kept from being brought in', async () => {
+  const w = world();
+  for (const id of [1, 2, 3, 4]) w.addPr(id);
+  await w.plan.add({ prs: [1, 2, 3].map((prId) => ({ repoId: 'r1', prId })) });
+  w.plan.pause();
+  assert.equal(w.plan.exclude({ keys: ['r1#1', 'r1#2'] }).removed, 2);
+  assert.deepEqual(w.plan.plan.items.map((item) => item.prId), [3]);
+  w.plan.exclude({ keys: ['r1#4'] });
+  assert.ok(w.plan.candidates({ q: '#4' }).prs[0].excluded);
+  await w.plan.add({ repos: ['r1'] });
+  assert.ok(!w.plan.item('r1#4'), 'an excluded one is not brought in by its repository');
+  w.plan.exclude({ repoId: 'r1' });
+  assert.equal(w.plan.plan.items.length, 0);
+  assert.deepEqual(w.plan.plan.scope.repos, []);
+});

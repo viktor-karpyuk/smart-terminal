@@ -221,7 +221,7 @@ const REVIEW_WRITE = [
   'setWorkshopBrief', 'setFixDepth', 'setFixPresets', 'addWorkshopTask',
   'remind', 'sweepReminders', 'escalateNow', 'speak',
   'approve', 'unapprove', 'requestChanges', 'undoRequestChanges', 'decline', 'merge', 'cancelAutoMerge',
-  'planAdd', 'planRemove', 'planRetry', 'planSkip', 'planPause', 'planResume', 'planClear', 'planConfigure', 'planRelease', 'planDirect', 'planTask', 'planClearConsole', 'planCleanup',
+  'planAdd', 'planRemove', 'planExclude', 'planRetry', 'planSkip', 'planPause', 'planResume', 'planClear', 'planConfigure', 'planRelease', 'planDirect', 'planTask', 'planClearConsole', 'planCleanup',
 ] as const;
 // `terminal` opens the pull request's own session inside the panel, and `terminalAt` says which pull request the panel is showing.
 const REVIEW_APP = ['shell', 'ask', 'terminal', 'terminalAt'] as const;
@@ -1328,7 +1328,7 @@ export function needsConsent(name: string, args: Record<string, unknown>): strin
      * person says yes to that: on the way in, not at every pull request.
      */
     if (name === 'review.planAdd') {
-      const count = Array.isArray(args?.prs) ? args.prs.length : 0;
+      const count = typeof args?.query === 'string' ? Number(args?.count ?? 0) : Array.isArray(args?.prs) ? args.prs.length : 0;
       const what = args?.all ? 'every open pull request of every repository, and the ones opened later'
         : Array.isArray(args?.repos) && args.repos.length ? `every open pull request of ${args.repos.length} repositor${args.repos.length === 1 ? 'y' : 'ies'}, and the ones opened later`
           : `${count} pull request${count === 1 ? '' : 's'}`;
