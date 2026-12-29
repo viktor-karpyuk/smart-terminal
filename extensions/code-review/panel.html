@@ -1336,18 +1336,19 @@
   .pl-icon:hover { color: var(--text); border-color: var(--border); background: var(--bg); }
   .pl-steps-wrap { padding: 0 14px 10px 52px; }
   .pl-steps { display: flex; list-style: none; margin: 0; padding: 0; gap: 0; }
+  .pl-steps li { margin: 0; padding: 0; border: 0; background: none; box-shadow: none; }
   .pl-steps li { flex: 1; min-width: 0; position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 0.75rem; color: var(--text-faint); }
   .pl-steps li::before { content: ''; position: absolute; top: 4px; left: -50%; right: 50%; height: 2px; background: var(--border); }
   .pl-steps li:first-child::before { display: none; }
   .pl-steps li i { position: relative; width: 10px; height: 10px; border-radius: 50%; background: var(--bg); border: 2px solid var(--border); box-sizing: border-box; }
   .pl-steps li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-  .pl-steps li.done::before, .pl-steps li.now::before, .pl-steps li.next::before, .pl-steps li.stuck::before { background: var(--accent); }
-  .pl-steps li.done i { background: var(--accent); border-color: var(--accent); }
-  .pl-steps li.now i { border-color: var(--ok); background: var(--ok); animation: pl-pulse 1.4s ease-in-out infinite; }
-  .pl-steps li.now span, .pl-steps li.next span { color: var(--text); }
-  .pl-steps li.next i { border-color: var(--accent); }
-  .pl-steps li.stuck i { border-color: var(--danger); background: var(--danger); }
-  .pl-steps li.stuck span { color: var(--danger); }
+  .pl-steps li.is-done::before, .pl-steps li.is-now::before, .pl-steps li.is-at::before, .pl-steps li.is-stuck::before { background: var(--accent); }
+  .pl-steps li.is-done i { background: var(--accent); border-color: var(--accent); }
+  .pl-steps li.is-now i { border-color: var(--ok); background: var(--ok); animation: pl-pulse 1.4s ease-in-out infinite; }
+  .pl-steps li.is-now span, .pl-steps li.is-at span { color: var(--text); }
+  .pl-steps li.is-at i { border-color: var(--accent); background: var(--bg); }
+  .pl-steps li.is-stuck i { border-color: var(--danger); background: var(--danger); }
+  .pl-steps li.is-stuck span { color: var(--danger); }
   .pl-why { margin: 0 14px 10px 52px; padding: 7px 10px; border-radius: 8px; background: var(--bg); color: var(--text-dim); font-size: 0.917rem; }
   .pl-why.is-bad { color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, var(--bg)); }
   .pl-console-wrap { padding: 0 14px 14px; }
@@ -1369,7 +1370,7 @@
     .pl-steps-wrap, .pl-why { margin-left: 14px; padding-left: 0; }
     .pl-steps-wrap { padding-left: 14px; }
     .pl-steps li span { display: none; }
-    .pl-steps li.now span, .pl-steps li.stuck span { display: block; }
+    .pl-steps li.is-now span, .pl-steps li.is-at span, .pl-steps li.is-stuck span { display: block; }
   }
   @media (max-width: 520px) {
     .pl-cards { grid-template-columns: minmax(0, 1fr); }
@@ -2139,8 +2140,7 @@
     var asides = main.querySelectorAll('aside');
     for (var a = 0; a < asides.length; a++) if (asideScrolls[a] != null) asides[a].scrollTop = asideScrolls[a];
     putPlacesBack(main, sectionScrolls);
-    // A run's steps follow the newest one, the way a terminal does.
-    Array.prototype.forEach.call(main.querySelectorAll('.ws-lines'), function (el) { el.scrollTop = el.scrollHeight; });
+    // A run's steps follow the newest one, the way a terminal does — putPlacesBack did it, unless somebody had scrolled up to read.
     var list = main.querySelector('.split > aside');
     if (list) {
       // The file in front stays in sight as Enter walks down the list; nothing moves if it already is.
@@ -2192,16 +2192,39 @@
    * section, and a fix's prompt and steps — read while the fix runs, and sent
    * back to their top by every redraw it caused until they were keyed too.
    */
+  /*
+   * Every box that scrolls on its own, and where it was. The page is drawn again
+   * many times a minute — a run's progress, the plan's steps — and each time a
+   * list inside it (the plan's repositories, a console, a fold) came back at its
+   * top, or a console back at its end, under somebody reading it. Named by
+   * `data-scroll-key` when it has one, otherwise by its class and its place
+   * among the boxes like it.
+   */
+  var SCROLLERS = '[data-scroll-key], .ws-lines, .plan-lines, .pl-repo-list, .runs-body, .fold-body, .dash-recent, .plan-find-list';
+  /** The ones that follow what is written last, the way a terminal does — unless somebody scrolled up to read. */
+  function followsEnd(el) { return el.classList.contains('ws-lines') || el.classList.contains('plan-lines'); }
+  function scrollerKey(el, counts) {
+    var named = el.getAttribute('data-scroll-key');
+    if (named) return named;
+    var kind = el.className;
+    counts[kind] = (counts[kind] || 0) + 1;
+    return kind + '#' + counts[kind];
+  }
   function keptPlaces(root) {
     var places = {};
-    Array.prototype.forEach.call(root.querySelectorAll('[data-scroll-key]'), function (el) { places[el.getAttribute('data-scroll-key')] = el.scrollTop; });
+    var counts = {};
+    Array.prototype.forEach.call(root.querySelectorAll(SCROLLERS), function (el) {
+      places[scrollerKey(el, counts)] = { top: el.scrollTop, atEnd: el.scrollTop + el.clientHeight >= el.scrollHeight - 4 };
+    });
     return places;
   }
-  /** Scroll each keyed scroller back to where the same key was; one with a new key stays at its top. */
+  /** Each scroller back where the same one was; a new one at its top, or at its end if it follows what is written. */
   function putPlacesBack(root, places) {
-    Array.prototype.forEach.call(root.querySelectorAll('[data-scroll-key]'), function (el) {
-      var kept = places[el.getAttribute('data-scroll-key')];
-      if (kept != null) el.scrollTop = kept;
+    var counts = {};
+    Array.prototype.forEach.call(root.querySelectorAll(SCROLLERS), function (el) {
+      var kept = places[scrollerKey(el, counts)];
+      if (followsEnd(el) && (!kept || kept.atEnd)) el.scrollTop = el.scrollHeight;
+      else if (kept) el.scrollTop = kept.top;
     });
   }
 
@@ -6916,7 +6939,8 @@
     var at = PLAN_STEPS.findIndex(function (step) { return step[0] === item.step; });
     var done = item.state === 'merged';
     return '<ol class="pl-steps">' + PLAN_STEPS.map(function (step, index) {
-      var cls = done || index < at ? 'done' : index === at ? (item.state === 'needs-you' ? 'stuck' : item.state === 'working' || item.busy ? 'now' : 'next') : '';
+      // Classes of its own: `next` was the board's "next step" card, and drew this step as a box.
+      var cls = done || index < at ? 'is-done' : index === at ? (item.state === 'needs-you' ? 'is-stuck' : item.state === 'working' || item.busy ? 'is-now' : 'is-at') : '';
       return '<li class="' + cls + '" title="' + step[1] + '"><i></i><span>' + step[1] + '</span></li>';
     }).join('') + '</ol>';
   }
@@ -7005,7 +7029,7 @@
     (p.scope.repos || []).forEach(function (id) { scoped[id] = true; });
     html += '<div class="pl-repos"><div class="pl-repos-head"><span class="pl-settings-title">Repositories</span>' +
         '<label class="pl-switch"><input type="checkbox" data-act-change="plan-set" data-field="scopeAll"' + (p.scope.all ? ' checked' : '') + '><i></i>Every repository brings in its new pull requests</label></div>' +
-      (shownRepos.length ? '<div class="pl-repo-list">' + shownRepos.map(function (repo) {
+      (shownRepos.length ? '<div class="pl-repo-list" data-scroll-key="plan-repos">' + shownRepos.map(function (repo) {
         var own = s.repoReviews && s.repoReviews[repo.id];
         return '<div class="pl-repo"><span class="pl-repo-name">' + esc(repo.name) + '</span>' +
           '<label class="pl-switch small" title="Its new pull requests join the plan as they are opened"><input type="checkbox" data-act-change="plan-set" data-field="scopeRepo" data-repo="' + esc(repo.id) + '"' + (p.scope.all || scoped[repo.id] ? ' checked' : '') + (p.scope.all ? ' disabled' : '') + '><i></i>new PRs</label>' +
@@ -7104,7 +7128,7 @@
           '<div class="pl-item-title"><button class="link pl-num" data-act="open-pr" data-repo="' + esc(item.repoId) + '" data-pr="' + item.prId + '">#' + item.prId + '</button><span>' + esc(item.title) + '</span></div>' +
           '<div class="pl-item-meta">' + (item.author ? '<span>' + esc(item.author) + '</span>' : '') + (after ? '<span>' + esc(after) + '</span>' : '') +
             (item.pulledBy ? '<span class="is-accent">brought in for #' + item.pulledBy + '</span>' : '') +
-            '<span>' + (item.reviews || 0) + '/' + esc(max) + ' reviews</span>' + (item.spentUsd ? '<span>' + money(item.spentUsd) + '</span>' : '') +
+            '<span title="Reviews this plan ran on it, of the most it runs here">' + (item.reviews ? item.reviews + '/' + esc(max) + ' reviews' : item.step !== 'review' || item.state === 'merged' ? 'reviewed before the plan' : '0/' + esc(max) + ' reviews') + '</span>' + (item.spentUsd ? '<span>' + money(item.spentUsd) + '</span>' : '') +
             (last ? '<span class="pl-last" title="' + esc(when(last.at)) + '">' + esc(last.text) + '</span>' : '') + '</div>' +
         '</div>' +
         '<div class="pl-item-side"><span class="pl-state ' + st[1] + '">' + (item.busy ? '<i class="pl-pulse"></i>' : '') + (finished ? st[0] : st[0] + ' · ' + esc(stepName)) + '</span>' +
@@ -7154,7 +7178,7 @@
     var kept = (item.log || []).length + past.length;
     return '<div class="plan-console"><div class="plan-console-head"><span class="faint">' + past.length + ' run' + (past.length === 1 ? '' : 's') + ' kept · ' + (item.log || []).length + ' step' + ((item.log || []).length === 1 ? '' : 's') + '</span><span class="spacer"></span>' +
         (kept > 1 ? '<button class="btn small" data-act="plan-console-clear" data-key="' + esc(item.key) + '"' + busyAttr('plan-console-clear-' + item.key) + ' title="Empty this console. Where it is in the plan and what you told it stay.">Clear</button>' : '') + '</div>' +
-      '<div class="ws-lines plan-lines mono">' + lines.join('') + '</div>' +
+      '<div class="ws-lines plan-lines mono" data-scroll-key="console:' + esc(item.key) + '">' + lines.join('') + '</div>' +
       (told ? '<div class="plan-told"><span class="faint">It follows, in its fixes and conflict resolutions:</span><ul>' + told + '</ul></div>' : '') +
       (item.state === 'merged' || item.state === 'closed' ? '' :
         '<div class="plan-say"><textarea rows="2" data-edit="' + esc(say) + '" placeholder="Tell it something: how to fix things here, what not to touch — or a change to make before it merges">' + esc(state.edits[say] || '') + '</textarea>' +
