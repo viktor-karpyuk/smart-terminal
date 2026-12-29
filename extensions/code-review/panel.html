@@ -1376,6 +1376,37 @@
     .pl-segs { width: 100%; }
     .pl-seg { flex: 1; justify-content: center; padding: 5px 6px; }
   }
+  /* --- The dashboard, in the plan's language ------------------------------ */
+  .dash .dash-cards { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  @media (max-width: 900px) { .dash .dash-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .pl-card.is-on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .pl-card.is-warn .pl-card-value { color: var(--warn); }
+  .pl-card.is-attention .pl-card-value { color: var(--danger); }
+  .pl-chip.is-on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated)); }
+  .dash .fold { border-radius: 12px; background: var(--bg-elevated); margin-top: 0; }
+  .dash .fold > .fold-head { padding: 11px 14px; border-radius: 12px; }
+  .dash .fold.open > .fold-head { border-radius: 12px 12px 0 0; }
+  .dash .fold > .fold-body { padding: 4px 6px 8px; overflow-x: auto; }
+  .dash table.list { width: 100%; border-collapse: separate; border-spacing: 0; }
+  .dash table.list th { font-size: 0.75rem; letter-spacing: .06em; color: var(--text-faint); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  .dash table.list td { padding: 10px; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); vertical-align: top; }
+  .dash table.list tr:last-child td { border-bottom: 0; }
+  .dash table.list tr:hover td { background: color-mix(in srgb, var(--text-faint) 6%, transparent); }
+  .dash table.list .t { font-weight: 600; }
+  .dash table.list .s { margin-top: 3px; color: var(--text-faint); font-size: 0.875rem; }
+  .dash .runs-strip { border-radius: 12px; background: var(--bg-elevated); margin: 0; }
+  .dash .picked-bar { border-radius: 12px; }
+  .dash-recent { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-elevated); overflow: hidden; }
+  .dash-recent-row { display: flex; align-items: center; gap: 10px; padding: 9px 14px; border: 0; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); background: none; color: var(--text); text-align: left; cursor: pointer; min-width: 0; }
+  .dash-recent-row:last-child { border-bottom: 0; }
+  .dash-recent-row:hover { background: color-mix(in srgb, var(--text-faint) 6%, transparent); }
+  .dash-when { width: 72px; flex: none; }
+  .dash-recent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
+  .dash-recent-side { flex: none; display: flex; align-items: center; gap: 8px; }
+  @media (max-width: 700px) {
+    .dash-when { display: none; }
+    .dash-recent-row { flex-wrap: wrap; }
+  }
 </style>
 
 <div id="app">
@@ -2268,21 +2299,35 @@
       ['REVIEWING', d.stats.running, 'In progress'], ['', d.stats.open, 'Open PRs'], ['TO_PUBLISH', d.stats.toPublish, 'Ready to publish'],
       ['REPLIED', d.stats.replied, 'Replied to you'], ['TO_VERIFY', d.stats.toVerify, 'To verify'], ['UNREVIEWED', d.rows.filter(function (r) { return r.flags.indexOf('UNREVIEWED') >= 0; }).length, 'Not reviewed']
     ];
-    var html = '<div class="page">';
+    var html = '<div class="page pl dash">';
+    var runsNow = runningList();
+    var needYou = d.rows.filter(function (r) { return r.rank === 0; }).length;
+    var repoCount = {};
+    d.rows.forEach(function (row) { repoCount[row.repoId] = true; });
+    var dashStatus = runsNow.length ? 'working' : needYou ? 'paused' : 'running';
+    html += '<header class="pl-head"><div class="pl-head-text"><div class="pl-title"><h2>Dashboard</h2><span class="pl-status is-' + dashStatus + '"><i></i>' +
+        (runsNow.length ? runsNow.length + ' running' : needYou ? needYou + ' need' + (needYou === 1 ? 's' : '') + ' you' : 'All caught up') + '</span></div>' +
+      '<div class="pl-sub">' + d.stats.open + ' open pull request' + (d.stats.open === 1 ? '' : 's') + ' across ' + Object.keys(repoCount).length + ' repositor' + (Object.keys(repoCount).length === 1 ? 'y' : 'ies') + ' — what only you can do comes first.</div></div>' +
+      '<div class="pl-head-actions"><button class="btn" data-act="nav" data-view="plan" title="Review, fix and merge them in order, on their own">Open the plan</button></div></header>';
     // Every open pull request that cannot merge right now, one tile away: the owner's overview of what is stuck.
     var blockedCount = d.stats.blocked || 0;
-    var blockedTile = '<div class="stat blocked-tile' + (f.blocked ? ' on' : '') + (blockedCount > 0 ? ' urgent' : '') + '" data-act="dash-blocked" title="' + (f.blocked ? 'Back to the board' : 'Every open pull request that cannot merge now, with why and the next step') + '"><div class="n' + (blockedCount > 0 ? ' bad' : ' faint') + '">' + blockedCount + '</div><div class="l">Can\'t merge</div></div>';
+    var dashCard = function (act, extra, label, value, note, tone, on, title) {
+      return '<button class="pl-card' + (tone ? ' is-' + tone : '') + (on ? ' is-on' : '') + '" data-act="' + act + '"' + extra + ' title="' + esc(title) + '"><span class="pl-card-label">' + label + '</span><span class="pl-card-value">' + value + '</span><span class="pl-card-note">' + note + '</span></button>';
+    };
+    var blockedTile = dashCard('dash-blocked', '', 'Can\'t merge', blockedCount, f.blocked ? 'showing them · back to the board' : blockedCount ? 'with why, and the next step' : 'nothing stuck', blockedCount ? 'attention' : '', f.blocked, f.blocked ? 'Back to the board' : 'Every open pull request that cannot merge now, with why and the next step');
     // Every fix still wanting something, across the pull requests: what is left in a workshop is not forgotten there.
     var fixesCount = d.stats.fixes || 0;
     var fixesOn = Boolean(f.fixes && !f.blocked);
     var fixesLoud = (d.fixBoard || []).some(function (one) { return one.items.some(function (item) { return item.loud; }); });
-    var fixesTile = '<div class="stat fixes-tile' + (fixesOn ? ' on' : '') + (fixesLoud ? ' urgent' : '') + '" data-act="dash-fixes" title="' + (fixesOn ? 'Back to the board' : 'Every pull request with a fix still waiting, failed, lost, cut off or not pushed, with the next step') + '"><div class="n' + (fixesLoud ? ' bad' : fixesCount > 0 ? ' warn' : ' faint') + '">' + fixesCount + '</div><div class="l">Fixes</div></div>';
-    html += '<div class="stats">' + blockedTile + fixesTile + stats.map(function (s) {
-      var on = s[0] && f.flags.indexOf(s[0]) >= 0;
+    var fixesTile = dashCard('dash-fixes', '', 'Fixes', fixesCount, fixesOn ? 'showing them · back to the board' : fixesCount ? 'waiting, failed or not pushed' : 'none waiting', fixesLoud ? 'attention' : fixesCount ? 'warn' : '', fixesOn, fixesOn ? 'Back to the board' : 'Every pull request with a fix still waiting, failed, lost, cut off or not pushed, with the next step');
+    var NOTES = { REVIEWING: 'reviews and fixes running', '': 'every one, on the board', TO_PUBLISH: 'findings to publish', REPLIED: 'answers waiting for you', TO_VERIFY: 'comments to verify', UNREVIEWED: 'no review at their commit' };
+    html += '<div class="pl-cards dash-cards">' + blockedTile + stats.map(function (st) {
+      var on = st[0] && f.flags.indexOf(st[0]) >= 0;
       // What waits on you is coloured when there is some; a zero is quiet.
-      var urgent = s[1] > 0 && (s[0] === 'TO_PUBLISH' || s[0] === 'REPLIED' || s[0] === 'TO_VERIFY' || s[0] === 'UNREVIEWED');
-      return '<div class="stat' + (on ? ' on' : '') + (urgent ? ' urgent' : '') + '" data-act="dash-flag" data-flag="' + s[0] + '" title="' + (s[0] ? 'Show only these' : 'Show all') + '"><div class="n' + (urgent ? ' warn' : s[1] === 0 ? ' faint' : '') + '">' + s[1] + '</div><div class="l">' + s[2] + '</div></div>';
-    }).join('') + '</div>';
+      var urgent = st[1] > 0 && (st[0] === 'TO_PUBLISH' || st[0] === 'REPLIED' || st[0] === 'TO_VERIFY' || st[0] === 'UNREVIEWED');
+      var tone = urgent ? 'warn' : st[0] === 'REVIEWING' && st[1] > 0 ? 'live' : '';
+      return dashCard('dash-flag', ' data-flag="' + st[0] + '"', st[2], st[1], NOTES[st[0]] || '', tone, on, st[0] ? 'Show only these' : 'Show all');
+    }).join('') + fixesTile + '</div>';
     if (d.readErrors && d.readErrors.length) {
       html += fold('read-errors', '<span class="warn">⚠</span><strong>' + d.readErrors.length + ' repositor' + (d.readErrors.length === 1 ? 'y' : 'ies') + ' could not be read</strong>',
         esc(d.readErrors.map(function (e) { return e.repoName; }).join(', ')),
@@ -2293,24 +2338,27 @@
     }
     html += redTargetsHtml(d.redTargets);
 
-    var runs = runningList();
-    html += drawRunsStrip(runs);
+    var runs = runsNow;
+    // Only while something runs: an empty box saying so took the middle of the screen.
+    if (runs.length) html += drawRunsStrip(runs);
 
     var authors = {};
     d.rows.forEach(function (row) { authors[row.pr.author] = (authors[row.pr.author] || 0) + 1; });
-    html += '<div class="row" style="margin:12px 0 6px">';
-    html += '<input type="text" id="dash-search" placeholder="Search title, author, repository, #number" data-bind="dash-text" data-edit="dash-text" value="' + esc(f.text) + '" style="width:280px" title="Press / to search">';
-    html += '<span class="chip click' + (f.mine ? ' on' : '') + '" data-act="dash-mine" title="PRs waiting on something only you can do">Mine</span>';
-    html += '<span class="chip click' + (byRepo() ? ' on' : '') + '" data-act="dash-by-repo" title="Each repository\'s pull requests together, under its name">By repository</span>';
+    html += '<div class="pl-toolbar"><div class="pl-segs">' +
+        '<button class="pl-seg' + (f.mine ? ' on' : '') + '" data-act="dash-mine" title="PRs waiting on something only you can do">Mine</button>' +
+        '<button class="pl-seg' + (byRepo() ? ' on' : '') + '" data-act="dash-by-repo" title="Each repository\'s pull requests together, under its name">By repository</button></div>' +
+      '<div class="pl-search"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3"/></svg>' +
+        '<input type="search" id="dash-search" placeholder="Search title, author, repository, #number" data-bind="dash-text" data-edit="dash-text" value="' + esc(f.text) + '" title="Press / to search" autocomplete="off" spellcheck="false"></div></div>';
+    html += '<div class="pl-quick"><span class="pl-quick-label">Show</span>';
     ['UNREVIEWED', 'STALE', 'TO_PUBLISH', 'REPLIED', 'TO_VERIFY', 'AWAITING_THEM', 'APPROVED', 'CHANGES_REQUESTED', 'DRAFT'].forEach(function (flag) {
-      html += '<span class="chip click' + (f.flags.indexOf(flag) >= 0 ? ' on' : '') + '" data-act="dash-flag" data-flag="' + flag + '">' + FLAG_LABELS[flag] + '</span>';
+      html += '<button class="pl-chip' + (f.flags.indexOf(flag) >= 0 ? ' is-on' : '') + '" data-act="dash-flag" data-flag="' + flag + '">' + FLAG_LABELS[flag] + '</button>';
     });
-    if (f.flags.length > 1) html += '<button class="btn small" data-act="dash-mode">' + (f.mode === 'ALL' ? 'All of them' : 'Any of them') + '</button>';
+    if (f.flags.length > 1) html += '<button class="pl-chip" data-act="dash-mode">' + (f.mode === 'ALL' ? 'All of them' : 'Any of them') + '</button>';
     html += '</div>';
     var authorNames = Object.keys(authors).sort();
     if (authorNames.length > 1) {
-      html += '<div class="row" style="margin-bottom:8px"><span class="faint">Authors</span>' + authorNames.map(function (name) {
-        return '<span class="chip click' + (f.authors.indexOf(name) >= 0 ? ' on' : '') + '" data-act="dash-author" data-author="' + esc(name) + '">' + esc(name) + ' ' + authors[name] + '</span>';
+      html += '<div class="pl-quick"><span class="pl-quick-label">Authors</span>' + authorNames.map(function (name) {
+        return '<button class="pl-chip' + (f.authors.indexOf(name) >= 0 ? ' is-on' : '') + '" data-act="dash-author" data-author="' + esc(name) + '">' + esc(name) + '<span>' + authors[name] + '</span></button>';
       }).join('') + '</div>';
     }
     var text = f.text.trim().toLowerCase();
@@ -2369,9 +2417,11 @@
     // A dozen is what anyone reads; the rest is one click away.
     var recentAll = isOpen('recent-all', false);
     var recent = recentAll ? d.recent : d.recent.slice(0, 12);
-    html += '<div><h3>Recent reviews</h3>' + (d.recent.length ? '<table class="list">' + recent.map(function (item) {
-      return '<tr class="click" data-act="open-pr" data-repo="' + esc(item.repoId) + '" data-pr="' + item.prId + '"' + (item.error ? ' title="' + esc(item.error) + '"' : '') + '><td class="faint nowrap">' + esc(when(item.at)) + '</td><td>' + esc(item.repoName) + ' #' + item.prId + ' <span class="dim">' + esc(item.title) + '</span></td><td class="nowrap">' + statusChip(item.status) + (item.trigger === 'AUTO' ? ' <span class="chip">auto</span>' : '') + '</td><td class="faint nowrap num">' + (item.costUsd ? money(item.costUsd) : '—') + '</td></tr>';
-    }).join('') + '</table>' + (d.recent.length > 12 ? '<button class="link" data-act="fold" data-key="recent-all" style="margin-top:6px">' + (recentAll ? 'Show fewer' : 'Show all ' + d.recent.length) + '</button>' : '') : '<div class="faint">Nothing yet.</div>') + '</div>';
+    html += '<section class="pl-group"><div class="pl-group-head"><span>Recent reviews</span><span class="pl-faint">' + d.recent.length + '</span></div>' + (d.recent.length ? '<div class="dash-recent">' + recent.map(function (item) {
+      return '<button class="dash-recent-row" data-act="open-pr" data-repo="' + esc(item.repoId) + '" data-pr="' + item.prId + '"' + (item.error ? ' title="' + esc(item.error) + '"' : '') + '>' +
+        '<span class="pl-faint dash-when">' + esc(when(item.at)) + '</span><span class="pl-repo-tag">' + esc(item.repoName) + '</span><span class="pl-num">#' + item.prId + '</span><span class="dash-recent-title">' + esc(item.title) + '</span>' +
+        '<span class="dash-recent-side">' + statusChip(item.status) + (item.trigger === 'AUTO' ? ' <span class="chip">auto</span>' : '') + '<span class="pl-faint">' + (item.costUsd ? money(item.costUsd) : '—') + '</span></span></button>';
+    }).join('') + '</div>' + (d.recent.length > 12 ? '<button class="link" data-act="fold" data-key="recent-all" style="margin-top:6px">' + (recentAll ? 'Show fewer' : 'Show all ' + d.recent.length) + '</button>' : '') : '<div class="pl-faint">Nothing yet.</div>') + '</section>';
     html += '</div></div>';
     return html;
   }
