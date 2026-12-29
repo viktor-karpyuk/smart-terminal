@@ -43,7 +43,7 @@ const rules = require('./review-rules');
 const PREF = 'autopilot.plan';
 const TICK_MS = 20 * 1000;
 const LOG_KEEP = 40;
-const DEFAULTS = Object.freeze({ concurrency: 2, maxReviews: 3, budgetUsd: 30, buildFixes: 2, conflictTries: 3, strategy: '' });
+const DEFAULTS = Object.freeze({ concurrency: 2, perRepo: 2, maxReviews: 3, budgetUsd: 30, buildFixes: 2, conflictTries: 3, strategy: '' });
 
 /**
  * What a person would say in the note when a file cannot be merged line by
@@ -63,6 +63,8 @@ const FINISHED = new Set(['merged', 'closed', 'skipped']);
 const SCOPE_REFRESH_MS = 5 * 60 * 1000;
 /** How long after a push of its own the plan gives a pull request that had checks for its build to show up. */
 const BUILD_SHOWS_MS = 5 * 60 * 1000;
+/** How often the target of a held repository has its build read again. */
+const HOLD_READ_MS = 2 * 60 * 1000;
 
 const keyOf = (repoId, prId) => `${repoId}#${Number(prId)}`;
 
@@ -82,7 +84,7 @@ const clampInt = (value, min, max, fallback) => {
 };
 
 function emptyPlan() {
-  return { status: 'idle', createdAt: null, settings: { ...DEFAULTS, repoReviews: {} }, scope: { all: false, repos: [] }, removed: [], items: [], holds: {}, announcedDone: false };
+  return { status: 'idle', createdAt: null, settings: { ...DEFAULTS, repoReviews: {}, repoParallel: {} }, scope: { all: false, repos: [] }, removed: [], items: [], holds: {}, holdInfo: {}, announcedDone: false };
 }
 
 /** Who a task typed into the workshop is asked by (review-store's TASK_ASKER). */
@@ -135,7 +137,7 @@ class ReviewPlan {
       const value = JSON.parse(this.store.pref(PREF, '') || 'null');
       if (!value || typeof value !== 'object' || !Array.isArray(value.items)) return emptyPlan();
       const plan = { ...emptyPlan(), ...value };
-      plan.settings = { ...DEFAULTS, repoReviews: {}, ...(value.settings ?? {}) };
+      plan.settings = { ...DEFAULTS, repoReviews: {}, repoParallel: {}, ...(value.settings ?? {}) };
       plan.scope = { all: Boolean(value.scope?.all), repos: Array.isArray(value.scope?.repos) ? value.scope.repos : [] };
       return plan;
     } catch {
@@ -162,6 +164,12 @@ class ReviewPlan {
     if (said) this.log(item, said);
     item.updatedAt = new Date(this.now()).toISOString();
     this.save();
+  }
+
+  /** How many pull requests of one repository move at the same time: its own number, or the plan's. */
+  perRepo(repoId) {
+    const own = this.plan.settings.repoParallel?.[repoId];
+    return clampInt(own ?? this.plan.settings.perRepo, 1, 10, DEFAULTS.perRepo);
   }
 
   maxReviews(repoId) {
@@ -256,6 +264,7 @@ class ReviewPlan {
    */
   async analyze() {
     const repos = [...new Set(this.plan.items.filter((item) => !FINISHED.has(item.state)).map((item) => item.repoId))];
+    for (const repoId of repos) await this.findMigrationFolders(repoId).catch(() => null);
     for (const repoId of repos) {
       // What foresee works out is what orderOf answers; read now rather than at the next list read.
       if (typeof this.engine.foresee === 'function') await this.engine.foresee(repoId).catch(() => null);
@@ -312,7 +321,8 @@ class ReviewPlan {
       const after = new Map(items.map((item) => [item.prId, this.afterOf(repoId, item.prId).filter((one) => inPlan.has(one.prId)).map((one) => ({ prId: one.prId, why: one.why }))]));
       const placed = [];
       const done = new Set();
-      const left = [...items].sort((a, b) => a.prId - b.prId);
+      // A pull request opened to fix the build goes before everything else of its repository.
+      const left = [...items].sort((a, b) => Number(Boolean(b.fixesHold)) - Number(Boolean(a.fixesHold)) || a.prId - b.prId);
       while (left.length) {
         let index = left.findIndex((item) => after.get(item.prId).every((one) => done.has(one.prId) || FINISHED.has(inPlan.get(one.prId)?.state)));
         if (index < 0) index = 0;
@@ -634,10 +644,164 @@ class ReviewPlan {
     return { ok: true, runs: this.runsOf(item.key) };
   }
 
-  /** What the person told this pull request, as one note for a fix or a resolution. */
+  /**
+   * A repository in the plan that names no migrations folder, given the ones
+   * its target has: every folder holding Flyway-numbered files
+   * (`V<number>__…sql`), read from the target branch in the clone. Saved as
+   * the repository's setting, so the reviewer watches their numbers from now
+   * on — and the plan can number them at each turn. Once per repository and
+   * run; a repository with no such folder is left as it is.
+   */
+  async findMigrationFolders(repoId) {
+    this.lookedForMigrations ??= new Set();
+    if (this.lookedForMigrations.has(repoId)) return null;
+    this.lookedForMigrations.add(repoId);
+    const repo = this.store.repo(repoId);
+    if (!repo?.localPath || String(repo.migrationsPath ?? '').trim()) return null;
+    const git = this.service.git;
+    if (!git?.run) return null;
+    const target = this.store.prs(repoId, { states: ['OPEN'] }).find((pr) => pr.targetBranch)?.targetBranch;
+    if (!target) return null;
+    const remotes = (await git.run(repo.localPath, ['remote'])).stdout.split('\n').map((one) => one.trim()).filter(Boolean);
+    let listed = null;
+    for (const remote of [...new Set([...remotes.filter((one) => one !== 'origin'), 'origin'])]) {
+      const out = await git.run(repo.localPath, ['ls-tree', '-r', '--name-only', `${remote}/${target}`]);
+      if (out.ok && out.stdout.trim()) {
+        listed = out.stdout;
+        break;
+      }
+    }
+    if (!listed) return null;
+    const counts = new Map();
+    for (const line of listed.split('\n')) {
+      const file = line.trim();
+      if (!/(^|\/)[Vv]\d+__[^/]*\.sql$/.test(file)) continue;
+      const folder = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '';
+      if (folder) counts.set(folder, (counts.get(folder) ?? 0) + 1);
+    }
+    // Folders of test fixtures or samples are not where the application's migrations live.
+    // Folders of tests, fixtures or samples (`src/test/…`, `db/testMigrations`) are not where the application's migrations live.
+    const folders = [...counts].filter(([folder, n]) => n >= 2 && !/(^|\/)[^/]*(test|fixture|sample|example)[^/]*(\/|$)/i.test(folder)).map(([folder]) => folder).sort();
+    if (!folders.length) return null;
+    this.store.run('UPDATE cr_repo SET migrations_path = ? WHERE id = ?', folders.join('\n'), repoId);
+    for (const item of this.plan.items) if (item.repoId === repoId && !FINISHED.has(item.state)) this.log(item, `Migrations found in ${folders.join(', ')}: their numbers are watched, and set at each turn.`);
+    await Promise.resolve(this.service.migrations?.check?.(repoId)).catch(() => null);
+    this.emit({ type: 'repos' });
+    return folders;
+  }
+
+  /**
+   * Every migration of the repositories in the plan, and what the plan will
+   * do with each: the target's highest number, then the plan's pull requests
+   * in merge order with the number each migration has now and the number it
+   * will have at that pull request's turn — the same rule `followTarget`
+   * applies (right after the target, past numbers other open pull requests
+   * use) — and the open pull requests outside the plan, whose numbers count.
+   * Read from what the migrations watch keeps and the target's file list.
+   */
+  async migrations() {
+    const watch = this.service.migrations;
+    if (!watch) return { ok: true, repos: [] };
+    for (const repoId of new Set(this.plan.items.map((item) => item.repoId))) await this.findMigrationFolders(repoId).catch(() => null);
+    const plainOf = (file) => {
+      const name = String(file ?? '').split('/').pop();
+      const m = /^[Vv](\d+)__/.exec(name) ?? /^(\d+)(?=[_\-.])/.exec(name);
+      return m ? Number(m[1]) : null;
+    };
+    const repos = [];
+    for (const repoId of [...new Set(this.plan.items.map((item) => item.repoId))]) {
+      const repo = this.store.repo(repoId);
+      if (!repo) continue;
+      let inv = watch.inventory?.(repoId) ?? null;
+      if (!inv) {
+        await Promise.resolve(watch.check?.(repoId)).catch(() => null);
+        inv = watch.inventory?.(repoId) ?? null;
+      }
+      if (!inv?.folders?.length) continue;
+      const open = new Map();
+      for (const one of inv.prs ?? []) {
+        const files = (one.files ?? []).map((file) => file.path ?? file.file ?? String(file)).filter((file) => plainOf(file) !== null);
+        if (files.length) open.set(Number(one.prId), [...(open.get(Number(one.prId)) ?? []), ...files]);
+      }
+      const target = this.store.prs(repoId, { states: ['OPEN'] }).find((pr) => pr.targetBranch)?.targetBranch ?? 'develop';
+      let highest = 0;
+      let latest = null;
+      for (const folder of inv.folders) {
+        const listed = (await Promise.resolve(watch.onTarget?.(repo, target, folder)).catch(() => null)) ?? [];
+        for (const file of listed) {
+          const n = plainOf(file);
+          if (n !== null && n >= highest) {
+            highest = n;
+            latest = String(file).split('/').pop();
+          }
+        }
+      }
+      const mine = this.plan.items.filter((item) => item.repoId === repoId && !FINISHED.has(item.state))
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      const inPlan = new Set(mine.map((item) => item.prId));
+      let next = highest;
+      const turns = [];
+      const placed = new Set();
+      // A migration belongs to the first pull request in the order that adds it: one built on it carries the same file, and it moves with that one.
+      const owner = new Map();
+      for (const item of mine) {
+        const all = (open.get(item.prId) ?? []).slice().sort((a, b) => plainOf(a) - plainOf(b) || a.localeCompare(b));
+        const inherited = all.filter((file) => owner.has(file)).map((file) => ({ file: file.split('/').pop(), now: plainOf(file), from: owner.get(file) }));
+        const files = all.filter((file) => !owner.has(file));
+        for (const file of files) owner.set(file, item.prId);
+        // Numbers the others still open at this one's turn use: the ones after it in the plan, and those outside it.
+        const others = new Set();
+        for (const [prId, list] of open) if (prId !== item.prId && !placed.has(prId)) for (const file of list) if (!all.includes(file)) others.add(plainOf(file));
+        const rows = files.map((file) => {
+          do next += 1; while (others.has(next));
+          return { file: file.split('/').pop(), now: plainOf(file), atTurn: next };
+        });
+        placed.add(item.prId);
+        turns.push({ prId: item.prId, title: item.title, order: item.order ?? null, state: item.state, step: item.step, files: rows, inherited });
+      }
+      const outside = [...open].filter(([prId]) => !inPlan.has(prId) && this.store.pr(repoId, prId)?.state === 'OPEN')
+        .map(([prId, files]) => ({ prId, title: this.store.pr(repoId, prId)?.title ?? '', files: files.map((file) => ({ file: file.split('/').pop(), now: plainOf(file) })) }));
+      const clashes = (this.store.migrationClashes(repoId) ?? []).map((one) => ({ number: one.number, prs: (one.members ?? []).map((member) => member.prId).filter(Boolean) }));
+      repos.push({ repoId, repoName: repo.name, folders: inv.folders, target, highest, latest, turns, outside, clashes, checkedAt: inv.checkedAt ?? null });
+    }
+    return { ok: true, repos };
+  }
+
+  /**
+   * What a fix or a resolution of this pull request is told besides its finding:
+   * the order the plan merges this repository in — what goes before it, and
+   * what comes after — so what depends on order (a migration's number, a
+   * version) is chosen for that order rather than left as "nobody has decided
+   * the order"; and what the person told it.
+   */
   noteFor(item) {
+    const parts = [];
+    const mine = this.plan.items.filter((one) => one.repoId === item.repoId && !['closed', 'skipped'].includes(one.state)).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    if (mine.length > 1) {
+      const before = mine.filter((one) => one.state === 'merged' || (one.order ?? 0) < (item.order ?? 0)).map((one) => `#${one.prId}${one.state === 'merged' ? ' (merged)' : ''}`);
+      const after = mine.filter((one) => one.state !== 'merged' && (one.order ?? 0) > (item.order ?? 0)).map((one) => `#${one.prId}`);
+      parts.push([
+        `The order is decided: an autonomous plan merges this repository's pull requests one at a time, in this order: ${mine.map((one) => `#${one.prId}`).join(' → ')}.`,
+        `This one, #${item.prId}, merges after ${before.length ? before.join(', ') : 'none of them'}${after.length ? ` and before ${after.join(', ')}` : ''}.`,
+        'Whatever depends on the order — migration numbers above all, versions — choose for exactly this order: a migration of this branch must take a number above every migration the ones merged before it add (and above what the target has), so it runs after them everywhere. Do not answer that the order is still to be decided.',
+      ].join(' '));
+    }
     const said = (item.directives ?? []).map((one) => one.text).join('\n\n');
-    return said ? `What the person running the plan asked for, to follow in this pull request:\n${said}` : '';
+    if (said) parts.push(`What the person running the plan asked for, to follow in this pull request:\n${said}`);
+    return parts.join('\n\n');
+  }
+
+  /**
+   * A finding automatic fixing gave up on because nobody had said the order —
+   * which the plan has — tried once more with it. Only that kind, only once.
+   */
+  orderRetry(item, finding, fixes) {
+    const why = this.fixer.autoSkip(finding, fixes);
+    if (!why || !/changed nothing/i.test(why)) return false;
+    if (!/orden|order|antes que|before|merge|mergea|número|number|V\d{3,}/i.test(why)) return false;
+    item.orderTried = item.orderTried ?? [];
+    if (item.orderTried.includes(finding.id)) return false;
+    return true;
   }
 
   pause() {
@@ -671,7 +835,15 @@ class ReviewPlan {
 
   configure(input = {}) {
     const s = this.plan.settings;
-    if (input.concurrency !== undefined) s.concurrency = clampInt(input.concurrency, 1, 6, DEFAULTS.concurrency);
+    if (input.concurrency !== undefined) s.concurrency = clampInt(input.concurrency, 1, 20, DEFAULTS.concurrency);
+    if (input.perRepo !== undefined) s.perRepo = clampInt(input.perRepo, 1, 10, DEFAULTS.perRepo);
+    if (input.repoParallel && typeof input.repoParallel === 'object') {
+      s.repoParallel = {};
+      for (const [repoId, value] of Object.entries(input.repoParallel)) {
+        if (value === '' || value === null || value === undefined) continue;
+        s.repoParallel[repoId] = clampInt(value, 1, 10, s.perRepo);
+      }
+    }
     if (input.maxReviews !== undefined) s.maxReviews = clampInt(input.maxReviews, 1, 10, DEFAULTS.maxReviews);
     if (input.buildFixes !== undefined) s.buildFixes = clampInt(input.buildFixes, 0, 5, DEFAULTS.buildFixes);
     if (input.conflictTries !== undefined) s.conflictTries = clampInt(input.conflictTries, 1, 5, DEFAULTS.conflictTries);
@@ -741,13 +913,24 @@ class ReviewPlan {
       this.number();
       this.settleOutside();
       this.watchMerged();
+      await this.tendHolds();
+      await this.tendMigrations();
       if (this.overBudget()) return;
-      const limit = clampInt(this.plan.settings.concurrency, 1, 6, DEFAULTS.concurrency);
+      const limit = clampInt(this.plan.settings.concurrency, 1, 20, DEFAULTS.concurrency);
       const now = this.now();
+      // How many of each repository are moving now: each repository advances so many at a time, within the plan's limit.
+      const byRepo = new Map();
+      for (const key of this.running) {
+        const one = this.item(key);
+        if (one) byRepo.set(one.repoId, (byRepo.get(one.repoId) ?? 0) + 1);
+      }
       for (const item of this.ordered(this.plan.items)) {
         if (this.running.size >= limit) break;
         if (!ACTIVE.has(item.state) || this.running.has(item.key)) continue;
         if (item.nextAt && item.nextAt > now) continue;
+        // The build fix of a held repository is never kept waiting for a slot of its own repository.
+        if (!item.fixesHold && (byRepo.get(item.repoId) ?? 0) >= this.perRepo(item.repoId)) continue;
+        byRepo.set(item.repoId, (byRepo.get(item.repoId) ?? 0) + 1);
         void this.advance(item);
       }
       this.announceDone();
@@ -807,11 +990,18 @@ class ReviewPlan {
     for (const item of this.plan.items) {
       if (item.state !== 'merged' || item.step !== 'watch') continue;
       const after = this.store.pr(item.repoId, item.prId)?.afterMerge ?? null;
-      if (after?.state === 'RED') {
-        this.plan.holds[item.repoId] = `The build of ${after.targetBranch ?? 'the target'} failed after PR #${item.prId} was merged. Fix it, then resume the plan for this repository.`;
+      // Red already before this merge: not this merge's doing, and holding the rest would wait on somebody else's fix.
+      if (after?.state === 'RED' && after.alreadyRed) {
         item.step = 'done';
-        this.log(item, 'The target\'s build went red after the merge: the rest of this repository waits.');
-        this.notify(`The build broke after PR #${item.prId}`, `${item.repoName}: the plan holds this repository's other pull requests until it is green again.`, { view: 'pr', repoId: item.repoId, prId: item.prId });
+        this.log(item, `The build of ${after.targetBranch ?? 'the target'} was red before this merge too: not held for it.`);
+        changed = true;
+      } else if (after?.state === 'RED') {
+        this.plan.holds[item.repoId] = `The build of ${after.targetBranch ?? 'the target'} failed after PR #${item.prId} was merged. The plan is fixing it, and goes on when it is green again.`;
+        this.plan.holdInfo = this.plan.holdInfo ?? {};
+        this.plan.holdInfo[item.repoId] = { prId: item.prId, since: new Date(this.now()).toISOString(), readAt: 0, fixTried: false };
+        item.step = 'done';
+        this.log(item, 'The target\'s build went red after the merge: the rest of this repository waits while the plan fixes it.');
+        this.notify(`The build broke after PR #${item.prId}`, `${item.repoName}: the plan is fixing it, and holds this repository's other pull requests until it is green.`, { view: 'pr', repoId: item.repoId, prId: item.prId });
         changed = true;
       } else if (!after || after.state === 'GREEN' || after.state !== 'WATCHING') {
         item.step = 'done';
@@ -821,11 +1011,108 @@ class ReviewPlan {
     if (changed) this.save();
   }
 
-  /** Releases a repository's hold (after its target is green again, said by the person). */
-  release({ repoId }) {
-    delete this.plan.holds[String(repoId ?? '')];
+  /**
+   * A repository held because a merge turned its target red, worked out of the
+   * hold with nobody asked: the target's build read again every two minutes —
+   * green, by the plan's fix, a re-run or somebody's own fix, and the hold goes
+   * — and, once, a pull request that fixes it prepared, opened and put first in
+   * the plan. It is the one pull request of that repository that goes on while
+   * the hold stands. Holds from before (no record of which merge) are read from
+   * their own sentence.
+   */
+  async tendHolds() {
+    const info = (this.plan.holdInfo ??= {});
+    let changed = false;
+    for (const repoId of Object.keys(this.plan.holds)) {
+      let hold = info[repoId];
+      if (!hold) {
+        const prId = Number(/PR #(\d+)/.exec(this.plan.holds[repoId])?.[1]);
+        if (!Number.isInteger(prId)) continue;
+        hold = info[repoId] = { prId, since: new Date(this.now()).toISOString(), readAt: 0, fixTried: false };
+        changed = true;
+      }
+      if (this.now() - (hold.readAt ?? 0) >= HOLD_READ_MS) {
+        hold.readAt = this.now();
+        changed = true;
+        const watch = await this.engine.readAfterMerge?.(repoId, hold.prId, { force: true }).catch(() => null);
+        if (watch?.state === 'GREEN') {
+          this.releaseHold(repoId, `The build of ${watch.targetBranch ?? 'the target'} is green again: the plan goes on with this repository.`);
+          continue;
+        }
+      }
+      if (hold.fixTried) continue;
+      hold.fixTried = true;
+      changed = true;
+      const holder = this.plan.items.find((one) => one.repoId === repoId && one.prId === hold.prId);
+      try {
+        const job = await this.service.afterMerge.prepare(repoId, hold.prId, { kind: 'fix' });
+        if (job?.state !== 'PREPARED') throw new Error(job?.error ?? 'the fix could not be prepared');
+        const opened = await this.service.afterMerge.publish(repoId, hold.prId);
+        if (!opened?.prId) throw new Error('the fix was prepared but no pull request came back');
+        hold.fixPr = Number(opened.prId);
+        await this.engine.refreshPrs(repoId).catch(() => null);
+        await this.engine.loadPr?.(repoId, hold.fixPr).catch(() => null);
+        if (this.addOne(repoId, hold.fixPr, { chosen: true })) {
+          const fix = this.item(keyOf(repoId, hold.fixPr));
+          fix.fixesHold = true;
+          this.log(fix, `Opened by the plan to fix the build the merge of #${hold.prId} broke: it goes first.`);
+        }
+        if (holder) this.log(holder, `The build broke after this merge: the plan opened #${hold.fixPr} to fix it.`);
+        this.notify(`Fixing the build after PR #${hold.prId}`, `The plan opened #${hold.fixPr} and puts it first.`, { view: 'pr', repoId, prId: hold.fixPr });
+        this.wake();
+      } catch (error) {
+        hold.fixError = String(error?.message ?? error).slice(0, 300);
+        this.plan.holds[repoId] = `${this.plan.holds[repoId].replace(/ The plan is fixing it.*$/, '')} The plan could not prepare a fix (${hold.fixError}): fix it, or press "It is green again" once it is.`;
+        if (holder) this.log(holder, `Could not prepare a fix of the build: ${hold.fixError}`);
+      }
+    }
+    if (changed) {
+      this.number();
+      this.save();
+    }
+  }
+
+  /**
+   * Migrations the plan takes care of without being asked: every repository
+   * with something in the plan gets its migration folders found (once a run),
+   * and a pull request stopped on the review's comments about migration
+   * numbers or their order — what the plan now settles by renumbering at the
+   * turn — is taken up again, once.
+   */
+  async tendMigrations() {
+    const active = [...new Set(this.plan.items.filter((item) => !FINISHED.has(item.state)).map((item) => item.repoId))];
+    for (const repoId of active) await this.findMigrationFolders(repoId).catch(() => null);
+    let moved = false;
+    for (const item of this.plan.items) {
+      if (item.state !== 'needs-you' || item.migrationRetried) continue;
+      if (!/V\d{3,}|migraci|migration/i.test(item.why ?? '') || !/V\d{3,}|n[uú]mer|number|orden|order|salta|jump/i.test(item.why ?? '')) continue;
+      item.migrationRetried = true;
+      Object.assign(item, { state: 'queued', why: null, nextAt: 0, gateLoops: 0, verifiedAtGate: null, followedHead: null });
+      this.log(item, 'Stopped on the order of migrations, which the plan now settles by numbering them at its turn: taken up again.');
+      moved = true;
+    }
+    if (moved) {
+      this.save();
+      this.wake();
+    }
+  }
+
+  releaseHold(repoId, said) {
+    const hold = this.plan.holdInfo?.[repoId];
+    delete this.plan.holds[repoId];
+    if (this.plan.holdInfo) delete this.plan.holdInfo[repoId];
+    for (const item of this.plan.items) {
+      if (item.repoId !== repoId) continue;
+      if (item.state === 'waiting') item.nextAt = 0;
+      if (hold && item.prId === hold.prId) this.log(item, said);
+    }
     this.save();
     this.wake();
+  }
+
+  /** Releases a repository's hold (after its target is green again, said by the person). */
+  release({ repoId }) {
+    this.releaseHold(String(repoId ?? ''), 'Released by you: the plan goes on with this repository.');
     return { ok: true, plan: this.summary() };
   }
 
@@ -867,7 +1154,7 @@ class ReviewPlan {
           break;
         }
         const hold = this.plan.holds[item.repoId];
-        if (hold && ['update', 'build', 'gate', 'merge'].includes(item.step)) {
+        if (hold && !item.fixesHold && ['update', 'build', 'gate', 'merge'].includes(item.step)) {
           this.releaseLane(item);
           Object.assign(item, { state: 'waiting', why: hold, nextAt: this.now() + 60 * 1000 });
           break;
@@ -995,7 +1282,9 @@ class ReviewPlan {
     if (!open.length) return { next: 'push' };
     if (repo.fixMode === 'OFF') return { stop: `${open.length} finding(s) to fix, and fixes are switched off for ${repo.name}: turn them on in its settings, then retry.` };
     const fixes = this.store.fixesForPr(item.repoId, item.prId);
-    const eligible = open.filter((finding) => !this.fixer.autoSkip(finding, fixes));
+    const again = open.filter((finding) => this.orderRetry(item, finding, fixes));
+    for (const finding of again) item.orderTried.push(finding.id);
+    const eligible = open.filter((finding) => !this.fixer.autoSkip(finding, fixes) || again.includes(finding));
     if (!eligible.length) return { next: 'push' };
     const budget = Number(this.plan.settings.budgetUsd) || 0;
     const before = () => (budget > 0 && this.spent() >= budget ? `the plan has spent its $${budget.toFixed(2)} budget` : null);
@@ -1055,6 +1344,11 @@ class ReviewPlan {
   }
 
   acquireLane(item) {
+    // The pull request that fixes the target's build goes first, whoever is on the lane: the rest are waiting on it.
+    if (item.fixesHold) {
+      this.lanes.set(item.repoId, item.key);
+      return true;
+    }
     const holder = this.lanes.get(item.repoId);
     if (holder && holder !== item.key) {
       const other = this.item(holder);
@@ -1081,8 +1375,12 @@ class ReviewPlan {
       const done = await this.resolveConflicts(item, paths.length);
       await this.engine.loadPr(item.repoId, item.prId).catch(() => null);
       this.ownHead(item);
-      return { next: 'build', said: done };
+      // Back through the update: its migrations follow the target once the merge is in.
+      return { next: 'update', said: done };
     }
+    // Its turn: what merges before it is on the target, so its migrations are numbered to run after all of that.
+    const followed = await this.followTarget(item);
+    if (followed) return followed;
     const hold = this.engine.mergeHold(item.repoId, item.prId);
     if (hold?.reason === 'behind') {
       const out = await this.service.updateBranch(item.repoId, item.prId, { style: 'merge' });
@@ -1151,11 +1449,16 @@ class ReviewPlan {
         if (!gate.held) return { next: 'merge' };
         return { stop: gate.message };
       case 'review': {
+        // Comments about migration numbers or their order are the plan's to settle, at its turn, by renumbering: through the update first.
+        const head = this.store.pr(item.repoId, item.prId)?.headSha;
+        const aboutOrder = this.store.findingsForPr(item.repoId, item.prId).filter(wantsFix)
+          .some((finding) => /V\d{3,}|migraci|migration/i.test(`${finding.title ?? ''} ${finding.body ?? ''}`) && /V\d{3,}|n[uú]mer|number|orden|order/i.test(`${finding.title ?? ''} ${finding.body ?? ''}`));
+        if (aboutOrder && item.followedHead !== head) return { next: 'update', said: 'Its open comments are about the order of migrations: renumbered at its turn instead.' };
         if (/not published or dismissed/.test(gate.message)) return { next: 'publish' };
         if (/not verified/.test(gate.message)) return { next: 'verify' };
         if (/not resolved/.test(gate.message)) {
           const left = this.store.findingsForPr(item.repoId, item.prId).filter(wantsFix);
-          if (left.some((finding) => !this.fixer.autoSkip(finding, fixes))) return { next: 'fix' };
+          if (left.some((finding) => !this.fixer.autoSkip(finding, fixes) || this.orderRetry(item, finding, fixes))) return { next: 'fix' };
           return { stop: `${gate.message} Automatic fixing will not try them again: ${left.map((finding) => `"${finding.title}" (${this.fixer.autoSkip(finding, fixes)})`).slice(0, 3).join('; ')}.` };
         }
         if (/not been reviewed/.test(gate.message)) return { next: 'review' };
@@ -1174,7 +1477,7 @@ class ReviewPlan {
           }
           const fixes = this.store.fixesForPr(item.repoId, item.prId);
           const left = this.store.findingsForPr(item.repoId, item.prId).filter(wantsFix);
-          if (left.some((finding) => !this.fixer.autoSkip(finding, fixes)) && this.store.repo(item.repoId)?.fixMode !== 'OFF') return { next: 'fix' };
+          if (left.some((finding) => !this.fixer.autoSkip(finding, fixes) || this.orderRetry(item, finding, fixes)) && this.store.repo(item.repoId)?.fixMode !== 'OFF') return { next: 'fix' };
           return { stop: `${gate.message} ${left.length ? `Still open, and automatic fixing will not try again: ${left.map((finding) => `"${finding.title}" (${this.fixer.autoSkip(finding, fixes) ?? 'fixes are off'})`).slice(0, 3).join('; ')}.` : 'Its open comments are not ones the plan can fix.'} Answer or close them on the pull request, or tell it what to do.` };
         }
         return { stop: gate.message };
@@ -1236,6 +1539,46 @@ class ReviewPlan {
     }
     await c.push(item.repoId, item.prId, { sha: job.sha });
     return `Resolved ${count} conflicting file(s) and pushed the merge.`;
+  }
+
+  /**
+   * Its migrations numbered to follow the target, at the moment it is this
+   * pull request's turn — so whatever merged before it, in whatever order its
+   * branches were written, runs first everywhere. Done once per head; a
+   * renumbering is pushed like a resolution. Then the review's comments about
+   * the order or the numbers of migrations are settled by it, with what was
+   * done, since the plan's order is exactly what they asked for.
+   */
+  async followTarget(item) {
+    const c = this.service.conflicts;
+    if (typeof c?.followTarget !== 'function') return null;
+    const pr = this.store.pr(item.repoId, item.prId);
+    if (!pr || item.followedHead === pr.headSha) return null;
+    const job = await c.followTarget(item.repoId, item.prId);
+    let said = null;
+    if (job?.sha) {
+      await c.push(item.repoId, item.prId, { sha: job.sha });
+      await this.engine.loadPr(item.repoId, item.prId).catch(() => null);
+      this.ownHead(item);
+      said = `Migration numbers renumbered to follow ${pr.targetBranch}: ${(job.renames ?? []).map((one) => `${one.from.split('/').pop()} → ${one.to.split('/').pop()}`).join(', ')}.`;
+    }
+    item.followedHead = this.store.pr(item.repoId, item.prId)?.headSha ?? pr.headSha;
+    const settled = this.settleMigrationFindings(item, said ?? `At its turn its migrations already follow ${pr.targetBranch}.`);
+    if (!said && !settled) return null;
+    return { next: 'build', said: [said, settled ? `${settled} comment(s) about the order of migrations settled by it.` : ''].filter(Boolean).join(' ') };
+  }
+
+  /** The review's open comments about migration numbers or their order: answered by the plan's renumbering at merge time. */
+  settleMigrationFindings(item, how) {
+    let settled = 0;
+    for (const finding of this.store.findingsForPr(item.repoId, item.prId).filter(wantsFix)) {
+      const text = `${finding.title ?? ''} ${finding.body ?? ''}`;
+      if (!/V\d{3,}|migraci|migration/i.test(text) || !/V\d{3,}|n[uú]mer|number|orden|order/i.test(text)) continue;
+      this.store.setResolution(finding.id, 'RESOLVED', `The autonomous plan merges in order and numbers each pull request's migrations at its turn to follow the target. ${how}`);
+      this.store.closeFinding(finding.id, true);
+      settled += 1;
+    }
+    return settled;
   }
 
   /**

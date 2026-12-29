@@ -48,7 +48,7 @@ const { hasConflictMarkers } = require('./git');
 const { remoteIsRepo, forgeName } = require('./review-forge');
 // The one answer to "which remote is the pull request's forge", shared with the reviews and the fixes.
 const { liveRemote, liveForgeRemote, removeScratch } = require('./review-git');
-const { foldersOf, migrationNumber, renumberMessage, renumberComment, appliedNote } = require('./review-migrations');
+const { foldersOf, migrationNumber, renamedTo, renumberMessage, renumberComment, appliedNote } = require('./review-migrations');
 const shared = require('./conflict-merge');
 const { RESOLVE_DENIED, logOf, outcomeOf, chosenSides, settleSides, reviewFiles, unmergedOf, sideFromCommit, changedSince, identityArgs, decisionsOf, sideOf, markRenames, redoGroup, redoSide, fileStamp, syntaxBroken, parsePlan } = shared;
 
@@ -898,6 +898,107 @@ class ConflictResolver {
       if (merge) this.save(repoId, prId, { ...before, renumbering: undefined, error: message });
       else this.save(repoId, prId, before?.state === 'RESOLVED' ? { ...before, error: message } : { state: 'FAILED', step: 'renumber', error: message });
       throw error;
+    } finally {
+      activity.end(key);
+      this.engine.changed(repoId, prId);
+    }
+  }
+
+  /**
+   * This pull request's migrations renumbered to follow its target: the first
+   * one right after the highest number the target has, the rest after it in
+   * their order — down when it had jumped ahead, up when it was behind or took
+   * a number twice. A number another open pull request uses is skipped, so the
+   * merge is not held for a clash; that one is renumbered in its own turn.
+   *
+   * For a merge in order, as the autonomous plan does it: when this pull
+   * request's turn comes, what merged before it is on the target, so numbers
+   * taken from the target's highest always run after everything merged earlier
+   * — whatever order the branches were written in. Committed in a copy,
+   * checked, and left as a resolution to push, like `renumber`. Answers null
+   * when they already follow the target.
+   */
+  async followTarget(repoId, prId) {
+    const repo = this.engine.requireRepo(repoId);
+    this.engine.requireClone(repo);
+    const pr = this.engine.prOrThrow(repoId, prId);
+    const folders = foldersOf(repo);
+    if (!folders.length || !this.migrations) return null;
+    if (Array.isArray(pr.conflicts) && pr.conflicts.length) throw new Error(`#${pr.id} has conflicts with ${pr.targetBranch}: they are resolved first.`);
+    this.workable(repo, pr);
+    const key = this.key(repoId, prId);
+    const activity = this.engine.activity;
+    this.idle(key);
+    activity.start(key, { kind: 'conflicts', repoId, prId: pr.id, repoName: repo.name, title: `Migration numbers of #${pr.id} after ${pr.targetBranch}` });
+    const log = (text) => activity.line(key, text);
+    const { run } = this;
+    const plainOf = (file) => {
+      const number = migrationNumber(file);
+      return number !== null && /^\d+$/.test(number) ? Number(number) : null;
+    };
+    try {
+      log(`Copying ${pr.sourceBranch} to read its migrations…`);
+      const { dir, head, target, targetRef } = await this.prepare(repo, pr, log);
+      // Numbers other open pull requests use: skipped, so this merge does not clash with any of them.
+      const others = new Set();
+      for (const one of this.migrations.inventory?.(repoId)?.prs ?? []) {
+        if (Number(one.prId) === Number(pr.id)) continue;
+        for (const file of one.files ?? []) {
+          const n = plainOf(file.path ?? file.file ?? file);
+          if (n !== null) others.add(n);
+        }
+      }
+      const renames = [];
+      for (const folder of folders) {
+        const onTarget = await this.git.run(dir, ['ls-tree', '-r', '--name-only', targetRef, '--', folder]);
+        const added = await this.git.run(dir, ['diff', '--name-only', '--diff-filter=A', `${targetRef}...HEAD`, '--', folder]);
+        if (!onTarget.ok || !added.ok) throw new Error(`Could not read the migrations of ${folder}.`);
+        const highest = onTarget.stdout.split('\n').map((line) => plainOf(line.trim())).filter((n) => n !== null).reduce((most, n) => Math.max(most, n), 0);
+        const mine = added.stdout.split('\n').map((line) => line.trim()).filter(Boolean)
+          .map((file) => ({ file, number: plainOf(file) })).filter((one) => one.number !== null)
+          .sort((a, b) => a.number - b.number || a.file.localeCompare(b.file));
+        let next = highest;
+        const taken = new Set();
+        for (const one of mine) {
+          do next += 1; while (others.has(next) || taken.has(next));
+          taken.add(next);
+          if (one.number !== next) renames.push({ from: one.file, to: renamedTo(one.file, next), folder, was: one.number, now: next, highest });
+        }
+      }
+      if (!renames.length) {
+        log(`Its migrations already follow ${pr.targetBranch}.`);
+        return null;
+      }
+      // Two steps, through names nobody uses: V0988 → V0987 and V0987 → V0986 in one pass would trip over each other.
+      for (const [index, one] of renames.entries()) {
+        const moved = await this.git.run(dir, ['mv', '--', one.from, `${one.from}.renumbering-${index}`]);
+        if (!moved.ok) throw new Error(`git mv ${one.from}: ${String(moved.output ?? '').slice(0, 200)}`);
+      }
+      const own = renames.flatMap((one) => [one.from, one.to]);
+      const kept = [];
+      for (const [index, one] of renames.entries()) {
+        if (fs.existsSync(path.join(dir, one.to))) throw new Error(`${one.to} already exists; nothing was committed.`);
+        const moved = await this.git.run(dir, ['mv', '--', `${one.from}.renumbering-${index}`, one.to]);
+        if (!moved.ok) throw new Error(`git mv to ${one.to}: ${String(moved.output ?? '').slice(0, 200)}`);
+        log(`${path.posix.basename(one.from)} → ${path.posix.basename(one.to)}`);
+        await this.migrations.rewriteReferences(dir, path.posix.basename(one.from), path.posix.basename(one.to), { own, folders, kept });
+      }
+      const twice = await numbersTakenTwice(run, dir, folders, targetRef, renames.map((one) => one.to));
+      if (twice.length) throw new Error(`${twice.join('; ')}. Nothing was committed.`);
+      const addedAll = await this.git.run(dir, ['add', '-A']);
+      if (!addedAll.ok) throw new Error(`git add failed: ${String(addedAll.output ?? '').slice(0, 300)}`);
+      const step = { prId: pr.id, title: pr.title ?? '', branch: pr.sourceBranch ?? '', target: pr.targetBranch ?? '', renames: renames.map((one) => ({ from: one.from, to: one.to })), why: [`to run after everything already on ${pr.targetBranch} (its highest is ${renames[0].highest})`] };
+      const committed = await this.git.run(dir, [...(await identityArgs(run, dir)), 'commit', '--no-verify', '-m', renumberMessage(step)]);
+      if (!committed.ok) throw new Error(`git commit failed: ${String(committed.output ?? '').slice(0, 300)}`);
+      const sha = await this.git.head(dir);
+      log(`Renumbered as ${sha.slice(0, 7)} in the copy.`);
+      const check = await this.check(repo, dir, log, key);
+      if (check && ['FAILED', 'TIMEOUT'].includes(check.state)) throw new Error(`The repository's check ${check.state === 'TIMEOUT' ? 'timed out' : 'failed'} after renumbering; nothing was pushed.`);
+      const stat = (await this.git.run(dir, ['diff', '--stat', head, sha])).stdout.trim().slice(0, 4000);
+      const diff = (await this.git.run(dir, ['diff', '-M', head, sha])).stdout.slice(0, 200000);
+      this.migrations.reserve?.(repo, step);
+      this.save(repoId, prId, { state: 'RESOLVED', kind: 'renumber', head, target, targetBranch: pr.targetBranch, branch: pr.sourceBranch, paths: [], sha, check, stat, diff, renumbered: { renames: step.renames, why: step.why, references: [], base: head, merge: false, ...(kept.length ? { kept } : {}), applied: appliedNote(step.renames) }, error: null });
+      return { ...this.state(repoId, prId), renames };
     } finally {
       activity.end(key);
       this.engine.changed(repoId, prId);

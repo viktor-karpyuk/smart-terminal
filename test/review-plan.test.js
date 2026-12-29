@@ -10,7 +10,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { ReviewPlan } = require('../electron/review-plan');
 
-function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {}, approvals = {}, resolutions = {}, verdicts = {} } = {}) {
+function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {}, approvals = {}, resolutions = {}, verdicts = {}, follow = {} } = {}) {
   const prefs = {};
   const repos = new Map([['r1', { id: 'r1', name: 'shop', fixMode: 'MANUAL', skipDrafts: true, skipTitles: 'DO NOT MERGE' }]]);
   const prs = new Map();
@@ -40,6 +40,8 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
     findingsForPr: (repoId, prId) => findings.filter((one) => one.prId === Number(prId)),
     pendingReturn: (repoId, prId) => fixes.filter((one) => one.prId === Number(prId) && !one.returnedAt),
     approvals: (repoId, prId) => approvals[prId] ?? [],
+    setResolution: (id, resolution, note) => { const one = findings.find((f) => f.id === id); if (one) Object.assign(one, { resolution, resolutionNote: note }); },
+    closeFinding: (id, closed) => { const one = findings.find((f) => f.id === id); if (one) one.closedAt = closed ? iso() : null; },
   };
   const engine = {
     requireRepo: (id) => repos.get(id),
@@ -78,6 +80,8 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
     merge: async (repoId, prId) => {
       calls.push(`merge ${prId}`);
       pr(prId).state = 'MERGED';
+      // As mergedNow does: the target's build is watched from the merge on.
+      pr(prId).afterMerge = { state: 'WATCHING', targetBranch: 'develop', mergeCommit: `m${prId}` };
       return { ok: true };
     },
   };
@@ -108,7 +112,12 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
     },
   };
   const service = {
-    prView: (repoId, prId) => ({ mergeGate: gate[prId] ?? null, mergeHold: null, mergeRefusal: null }),
+    // As the board judges it: a gate a test set, or else our published comments still open.
+    prView: (repoId, prId) => {
+      const open = findings.filter((one) => one.prId === Number(prId) && one.publishedId && !one.closedAt && one.resolution !== 'RESOLVED').length;
+      const review = open ? { source: 'review', message: `${open} published comment(s) not resolved.`, held: false } : null;
+      return { mergeGate: gate[prId] ?? review, mergeHold: null, mergeRefusal: null };
+    },
     // `resolutions[pr]`: what each resolve answers in turn — 'ok', 'check' (its check fails) or 'side' (a file with no side chosen).
     conflicts: {
       state: () => null,
@@ -128,6 +137,14 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
       push: async (repoId, prId) => {
         calls.push(`push merge ${prId}`);
         pr(prId).headSha = `${pr(prId).headSha}m`;
+      },
+      // `follow[pr]`: the renames the turn's renumbering makes (none: its numbers already follow the target).
+      followTarget: async (repoId, prId) => {
+        if (follow[prId]) calls.push(`follow ${prId}`);
+        const renames = follow[prId] ?? [];
+        if (!renames.length) return null;
+        delete follow[prId];
+        return { state: 'RESOLVED', sha: 'f1', renames };
       },
       renumber: async (repoId, prId) => {
         calls.push(`renumber ${prId}`);
@@ -522,7 +539,9 @@ test('a stale analysis of conflicts is read again, not counted as a failed attem
 test('open comments and nothing new since the review: verified at this head first, and merged once settled', async () => {
   const gate = { 1: { source: 'review', message: 'No new commits since the review.', held: false } };
   // One published comment its review left, which automatic fixing will not try again — and which the code already settles.
-  const w = world({ found: { 1: [1] }, gate, verdicts: { 1: () => { delete gate[1]; } } });
+  let w = null;
+  // The verification finds the code already does what the comment asked: it is settled, and the gate opens.
+  w = world({ found: { 1: [1] }, gate, verdicts: { 1: () => { delete gate[1]; for (const one of w.findings) Object.assign(one, { resolution: 'RESOLVED', closedAt: 'now' }); } } });
   w.plan.fixer.autoSkip = () => 'its last attempt failed';
   w.addPr(1);
   await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
@@ -539,4 +558,197 @@ test('open comments the plan cannot fix and nothing new: said with what is left,
   assert.equal(w.plan.item('r1#1').state, 'needs-you');
   assert.match(w.plan.item('r1#1').why, /No new commits since the review\. .*Answer or close them/);
   assert.ok(!w.calls.includes('merge 1'));
+});
+
+test('a fix is told the merge order, and one that gave up for lack of it is tried once more with it', async () => {
+  const w = world({ found: { 2: [1] }, order: { 2: [1] } });
+  w.addPr(1);
+  w.addPr(2);
+  let tries = 0;
+  // Its first attempt changed nothing: "nobody has said in which order they merge".
+  w.plan.fixer.autoSkip = () => (tries ? 'the last attempt changed nothing: Falta decidir en qué orden se mergean' : null);
+  const fixAll = w.plan.fixer.fixAll;
+  const notes = [];
+  w.plan.fixer.fixAll = async (ids, options) => {
+    tries += 1;
+    notes.push(options.note);
+    // The first attempt leaves it open, as automatic fixing did; the one told the order fixes it.
+    if (tries === 1) return { committed: 0, tried: ids.length, errors: [], stopped: null, done: ids };
+    return fixAll(ids, options);
+  };
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  await w.settle();
+  assert.equal(tries, 2, 'tried once more, not forever');
+  assert.match(notes[0], /in this order: #1 → #2/);
+  assert.match(notes[0], /#2, merges after #1/);
+  assert.equal(w.plan.item('r1#2').state, 'merged');
+});
+
+test('at its turn, a pull request\'s migrations are renumbered to follow the target, and the comments about their order are settled', async () => {
+  const w = world({ found: { 1: [1] }, follow: { 1: [{ from: 'db/V1010__lines.sql', to: 'db/V0987__lines.sql' }] } });
+  w.addPr(1);
+  // The review's comment: "V1010 jumps over V0987–V1004 of other branches". Automatic fixing gives up on it: nobody said the order.
+  w.plan.fixer.autoSkip = () => 'the last attempt changed nothing: Falta decidir en qué orden se mergean';
+  w.plan.fixer.fixAll = async (ids) => ({ committed: 0, tried: ids.length, errors: [], stopped: null, done: ids });
+  const review = w.plan.engine.review;
+  w.plan.engine.review = async (...args) => {
+    const out = await review(...args);
+    for (const one of w.findings) one.title = 'V1010 deja atrás a V0987–V1004 de otras ramas y puede impedir el arranque';
+    return out;
+  };
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.ok(w.calls.includes('follow 1'));
+  assert.ok(w.calls.includes('push merge 1'), 'the renumbering is pushed');
+  assert.equal(w.findings[0].resolution, 'RESOLVED');
+  assert.match(w.findings[0].resolutionNote, /V1010__lines\.sql → V0987__lines\.sql/);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+});
+
+test('a merge that turns the target red: the plan opens a fix, puts it first, and goes on once green', async () => {
+  const w = world();
+  w.addPr(1);
+  w.addPr(2);
+  w.addPr(3);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(3);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+  // Its merge turned develop red; #2 is waiting behind it.
+  w.pr(1).afterMerge = { state: 'RED', targetBranch: 'develop', mergeCommit: 'm1' };
+  let green = false;
+  w.plan.engine.readAfterMerge = async () => ({ state: green ? 'GREEN' : 'RED', targetBranch: 'develop' });
+  w.plan.service.afterMerge = {
+    prepare: async () => { w.calls.push('prepare fix'); return { state: 'PREPARED' }; },
+    publish: async () => { w.calls.push('open fix'); return { ok: true, prId: 3 }; },
+  };
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 2 }] });
+  await w.settle(1);
+  assert.ok(w.plan.plan.holds.r1, 'held');
+  assert.ok(w.calls.includes('open fix'));
+  assert.equal(w.plan.item('r1#3').fixesHold, true);
+  await w.settle(6);
+  assert.equal(w.plan.item('r1#3').state, 'merged', 'the fix goes through the hold');
+  assert.notEqual(w.plan.item('r1#2').state, 'merged', 'the rest waits while it is red');
+  green = true;
+  await w.settle(6);
+  assert.equal(w.plan.plan.holds.r1, undefined, 'released once green');
+  assert.equal(w.plan.item('r1#2').state, 'merged');
+});
+
+test('the migrations view: each pull request\'s numbers now and at its turn, in merge order, past numbers outside the plan', async () => {
+  const w = world({ order: { 2: [1] } });
+  w.addPr(1);
+  w.addPr(2);
+  w.addPr(9);
+  w.store.migrationClashes = () => [];
+  w.plan.service.migrations = {
+    inventory: () => ({ folders: ['db'], checkedAt: 'now', prs: [
+      { prId: 1, files: [{ path: 'db/V1010__lines.sql' }] },
+      { prId: 2, files: [{ path: 'db/V0987__vat.sql' }, { path: 'db/V0988__vat_idx.sql' }] },
+      { prId: 9, files: [{ path: 'db/V0988__other.sql' }] },
+    ] }),
+    onTarget: async () => ['db/V0985__a.sql', 'db/V0986__b.sql'],
+  };
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  w.plan.pause();
+  const { repos } = await w.plan.migrations();
+  const [repo] = repos;
+  assert.equal(repo.highest, 986);
+  assert.equal(repo.latest, 'V0986__b.sql');
+  // #1 goes first: V1010 comes down to V0987 — not V0988, which #9 (outside the plan) uses, nor #2's V0987? #2 is still open at #1's turn.
+  assert.deepEqual(repo.turns.map((turn) => [turn.prId, turn.files.map((f) => [f.now, f.atTurn])]), [
+    [1, [[1010, 989]]],
+    [2, [[987, 990], [988, 991]]],
+  ]);
+  assert.deepEqual(repo.outside.map((one) => one.prId), [9]);
+});
+
+test('a repository in the plan without a migrations folder gets the ones its target has', async () => {
+  const w = world();
+  w.addPr(1);
+  const repo = w.repos.get('r1');
+  repo.localPath = '/src/shop';
+  let saved = null;
+  w.store.run = (sql, value, id) => { if (/migrations_path/.test(sql) && id === 'r1') { saved = value; repo.migrationsPath = value; } };
+  w.plan.service.git = {
+    run: async (dir, args) => (args[0] === 'remote' ? { ok: true, stdout: 'origin\n' } : {
+      ok: true,
+      stdout: ['app/src/main/resources/db/migration/V0001__init.sql', 'app/src/main/resources/db/migration/V0002__more.sql',
+        'app/src/test/resources/db/migration/V0001__fixture.sql', 'app/src/test/resources/db/migration/V0002__fixture.sql',
+        'app/src/main/resources/db/testMigrations/V0001__t.sql', 'app/src/main/resources/db/testMigrations/V0002__t.sql', 'README.md'].join('\n'),
+    }),
+  };
+  let checked = 0;
+  w.plan.service.migrations = { check: async () => { checked += 1; }, inventory: () => null };
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  assert.equal(saved, 'app/src/main/resources/db/migration');
+  assert.equal(checked, 1);
+  // Named once, it is left alone after.
+  await w.plan.findMigrationFolders('r1');
+  assert.equal(checked, 1);
+});
+
+test('the migrations view: a branch built on another carries its migrations, counted once, with the first', async () => {
+  const w = world({ order: { 2: [{ prId: 1, why: 'built' }] } });
+  w.addPr(1);
+  w.addPr(2);
+  w.store.migrationClashes = () => [];
+  w.plan.service.migrations = {
+    inventory: () => ({ folders: ['db'], prs: [
+      { prId: 1, files: [{ path: 'db/V0996__sku.sql' }] },
+      { prId: 2, files: [{ path: 'db/V0996__sku.sql' }, { path: 'db/V0999__label.sql' }] },
+    ] }),
+    onTarget: async () => ['db/V1018__bank.sql'],
+  };
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 2 }, { repoId: 'r1', prId: 1 }] });
+  w.plan.pause();
+  const [repo] = (await w.plan.migrations()).repos;
+  assert.deepEqual(repo.turns.map((turn) => [turn.prId, turn.files.map((f) => [f.now, f.atTurn]), turn.inherited.map((f) => [f.now, f.from])]), [
+    [1, [[996, 1019]], []],
+    [2, [[999, 1020]], [[996, 1]]],
+  ]);
+});
+
+test('a pull request stopped on the order of migrations is taken up again on its own, once', async () => {
+  const w = world();
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.pause();
+  Object.assign(w.plan.item('r1#1'), { state: 'needs-you', step: 'gate', why: '1 published comment(s) not resolved: "V1010 y V1014 saltan números que usan otras ramas"' });
+  w.plan.resume();
+  await w.settle(1);
+  assert.ok(w.plan.item('r1#1').migrationRetried);
+  assert.ok(w.plan.item('r1#1').log.some((one) => /taken up again/.test(one.text)));
+  // Stopped the same way again: it is a person's now.
+  Object.assign(w.plan.item('r1#1'), { state: 'needs-you', why: 'V1010 still jumps' });
+  await w.plan.tendMigrations();
+  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+});
+
+test('the pull request that fixes the target goes first, past one on the repository\'s lane', async () => {
+  const w = world();
+  w.addPr(1);
+  w.addPr(2);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  w.plan.pause();
+  w.plan.lanes.set('r1', 'r1#1');
+  w.plan.item('r1#2').fixesHold = true;
+  assert.equal(w.plan.acquireLane(w.plan.item('r1#2')), true);
+  assert.equal(w.plan.acquireLane(w.plan.item('r1#1')), false);
+});
+
+test('each repository advances so many of its pull requests at a time, within the plan\'s limit', async () => {
+  const w = world();
+  for (const id of [1, 2, 3, 4]) w.addPr(id);
+  await w.plan.add({ prs: [1, 2, 3, 4].map((prId) => ({ repoId: 'r1', prId })) });
+  w.plan.configure({ concurrency: 10, perRepo: 2 });
+  // Steps that never end, so what started is what is counted.
+  w.plan.run = () => new Promise(() => {});
+  await w.plan.tick();
+  assert.equal(w.plan.running.size, 2);
+  w.plan.running.clear();
+  w.plan.configure({ repoParallel: { r1: 3 } });
+  for (const item of w.plan.plan.items) item.state = 'queued';
+  await w.plan.tick();
+  assert.equal(w.plan.running.size, 3, 'a repository\'s own number wins over the plan\'s');
 });

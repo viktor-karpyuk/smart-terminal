@@ -2055,12 +2055,16 @@ export const useStore = create<State>((set, get) => ({
     const session = get().sessions[sessionId];
     if (!session || session.status === 'paused') return;
 
+    // Whether Claude was in the middle of a turn: only then is there anything to interrupt.
+    const working = Boolean(session.busy);
     set((state) => ({
       sessions: { ...state.sessions, [sessionId]: { ...state.sessions[sessionId], busy: false } },
     }));
-    announce(sessionId, `\r\n\x1b[38;5;244m── pausing: interrupting, then writing down where it got to ──\x1b[0m\r\n`);
+    announce(sessionId, working
+      ? `\r\n\x1b[38;5;244m── pausing: interrupting, then writing down where it got to ──\x1b[0m\r\n`
+      : `\r\n\x1b[38;5;244m── pausing: writing down where it got to ──\x1b[0m\r\n`);
 
-    const result = await window.api.session.pause(sessionId, session.ptyId ?? null);
+    const result = await window.api.session.pause(sessionId, session.ptyId ?? null, { working });
     if (session.ptyId) ptyIndex.delete(session.ptyId);
     // Pausing interrupts Claude and writes down where it got to, which takes
     // seconds — long enough to close the tab in. Spreading a record that is not

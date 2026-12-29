@@ -574,3 +574,43 @@ test('card: every way on is offered once, and what can only be refused is not of
   assert.match(P.drawConflictCard(failed), /data-act="conflicts-renumber"[^>]*>Renumber again/);
   assert.strictEqual(P.renumberHereButton(failed), '');
 });
+
+/*
+ * Numbers that follow the target, at a pull request's turn in a merge in order:
+ * right after the target's highest, down when the branch jumped ahead, up when
+ * it took a number twice — and past any number another open pull request uses.
+ */
+test('at its turn a branch\'s migrations follow the target: up past a number taken twice, and past one another branch uses', async (t) => {
+  const w = world(t, { other: true });
+  // #8 adds V3: the next free number after main's V2 is V4.
+  w.resolver.migrations.inventory = () => ({ prs: [{ prId: 8, files: [{ path: 'db/V3__users.sql' }] }] });
+  const job = await w.resolver.followTarget('r1', 7);
+  assert.equal(job.state, 'RESOLVED');
+  assert.deepEqual(job.renames.map((one) => [one.from, one.to]), [['db/V2__invoices.sql', 'db/V4__invoices.sql']]);
+  await w.resolver.push('r1', 7, { sha: job.sha });
+  assert.equal(onOrigin(w, 'refs/heads/feature', 'db/V4__invoices.sql'), 'create table invoices();');
+  assert.equal(onOrigin(w, 'refs/heads/feature', 'db/V2__invoices.sql'), null);
+  // The name is changed where the branch uses it, and only the exact one.
+  assert.equal(onOrigin(w, 'refs/heads/feature', 'db/changelog.txt'), 'include V4__invoices.sql\ninclude V22__invoices.sql');
+});
+
+test('a branch that jumped ahead comes down to right after the target', async (t) => {
+  const w = world(t);
+  sh(w.seed, 'checkout', '-q', 'feature');
+  sh(w.seed, 'mv', 'db/V2__invoices.sql', 'db/V9__invoices.sql');
+  sh(w.seed, 'commit', '-qm', 'jump ahead');
+  sh(w.seed, 'push', '-q', 'origin', 'feature');
+  w.resolver.migrations.inventory = () => ({ prs: [] });
+  const job = await w.resolver.followTarget('r1', 7);
+  assert.deepEqual(job.renames.map((one) => [one.from, one.to]), [['db/V9__invoices.sql', 'db/V3__invoices.sql']]);
+});
+
+test('migrations that already follow the target are left as they are', async (t) => {
+  const w = world(t);
+  sh(w.seed, 'checkout', '-q', 'feature');
+  sh(w.seed, 'mv', 'db/V2__invoices.sql', 'db/V3__invoices.sql');
+  sh(w.seed, 'commit', '-qm', 'after main');
+  sh(w.seed, 'push', '-q', 'origin', 'feature');
+  w.resolver.migrations.inventory = () => ({ prs: [] });
+  assert.equal(await w.resolver.followTarget('r1', 7), null);
+});

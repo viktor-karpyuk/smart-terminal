@@ -1274,7 +1274,7 @@ test('a finding whose fix no longer fit the moved branch says so, with the same 
   assert.match(context.findingCard(f, v), /title="Say on the pull request that abcdef1 fixes it, on its line">Answer the thread/);
 });
 
-const MG = fromPanel(['esc', 'when', 'parseTime', 'keyLabel', 'baseName', 'busyAttr', 'prKey', 'mergeState', 'conflictState', 'renumberHereButton', 'migChip', 'drawPrMigrations', 'drawMigrations']);
+const MG = fromPanel(['esc', 'when', 'parseTime', 'keyLabel', 'baseName', 'busyAttr', 'prKey', 'mergeState', 'conflictState', 'renumberHereButton', 'migChip', 'migKey', 'migTitle', 'drawPrMigrations', 'drawMigrations']);
 MG.busyAttr = () => '';
 MG.prKey = (key) => key;
 MG.state = { edits: {}, busy: {}, migOnlyClash: false, renumber: null, overview: { repos: [{ id: 'r1', name: 'erp' }, { id: 'r2', name: 'web' }] } };

@@ -570,6 +570,54 @@ class ReviewService {
    * watch theirs: the list a person reads to see which numbers are in flight.
    * `refresh` fetches the open branches first, for an answer about now.
    */
+  /**
+   * What some migration files say, read from the clone (no forge, no network):
+   * how long each is and the statements it runs, in short — "CREATE TABLE
+   * sku_presentation", "ALTER TABLE sale_line" — and, with `text`, the file
+   * itself. A file is read at the branch it was given on: the pull request's
+   * source branch, or the target's for one already merged. Kept by commit and
+   * path, so a page drawn again reads nothing twice.
+   */
+  async migrationFiles(repoId, files = [], { text = false } = {}) {
+    const repo = this.engine.requireRepo(repoId);
+    if (!repo.localPath) return [];
+    this.migrationFileCache ??= new Map();
+    const remote = (await this.migrations.remoteName?.(repo).catch(() => null)) ?? 'origin';
+    const out = [];
+    for (const one of files.slice(0, 200)) {
+      const pathName = String(one?.path ?? '');
+      if (!pathName || pathName.includes('..')) continue;
+      const pr = one.prId ? this.store.pr(repoId, Number(one.prId)) : null;
+      const branch = pr?.sourceBranch ?? String(one?.branch ?? '');
+      if (!branch) continue;
+      const ref = `${remote}/${branch}`;
+      const sha = await this.git.revParse?.(repo.localPath, ref).catch(() => null);
+      const cacheKey = `${repoId}@${sha ?? ref}:${pathName}`;
+      let read = this.migrationFileCache.get(cacheKey);
+      if (!read) {
+        // fileAt answers the file as its lines.
+        const got = await this.git.fileAt(repo.localPath, ref, pathName).catch(() => null);
+        const body = Array.isArray(got) ? got.join('\n') : got;
+        if (body == null) {
+          out.push({ path: pathName, prId: one.prId ?? null, missing: true });
+          continue;
+        }
+        const statements = [];
+        const said = /^\s*(create\s+(?:or\s+replace\s+)?(?:unique\s+)?(?:table|index|view|function|sequence|type|trigger|extension)|alter\s+table|drop\s+(?:table|index|view|function|column|sequence)|insert\s+into|update|delete\s+from|grant|rename)\s+(?:if\s+(?:not\s+)?exists\s+)?(?:concurrently\s+)?([\w."]+)/gim;
+        for (const match of String(body).matchAll(said)) {
+          const what = `${match[1].replace(/\s+/g, ' ').toUpperCase()} ${match[2].replace(/"/g, '')}`;
+          if (!statements.includes(what)) statements.push(what);
+          if (statements.length >= 12) break;
+        }
+        read = { lines: String(body).split('\n').length, bytes: Buffer.byteLength(String(body)), statements, body: String(body).slice(0, 60000) };
+        if (this.migrationFileCache.size > 2000) this.migrationFileCache.clear();
+        this.migrationFileCache.set(cacheKey, read);
+      }
+      out.push({ path: pathName, prId: one.prId ?? null, lines: read.lines, bytes: read.bytes, statements: read.statements, ...(text ? { text: read.body } : {}) });
+    }
+    return out;
+  }
+
   async migrationInventory({ repoId = null, refresh = false } = {}) {
     const repos = this.store.repos().filter((repo) => !repo.movedTo && foldersOf(repo).length && repo.localPath && (!repoId || repo.id === repoId));
     const out = [];
@@ -2482,6 +2530,7 @@ class ReviewService {
       planDirect: (args) => s.plan.direct({ key: str(args.key, 'A pull request'), text: args.text }),
       planTask: (args) => s.plan.task({ key: str(args.key, 'A pull request'), text: args.text }),
       planConsole: (args) => s.plan.console({ key: str(args.key, 'A pull request') }),
+      planMigrations: () => s.plan.migrations(),
       planCleanup: (args) => s.plan.cleanup(args.all ? { all: true } : { key: str(args.key, 'A pull request') }),
       planClearConsole: (args) => (args.all ? s.plan.clearConsoles() : s.plan.clearConsole({ key: str(args.key, 'A pull request') })),
       planCandidates: (args) => s.plan.candidates({ q: String(args.q ?? '').slice(0, 200), limit: args.limit }),
@@ -3110,6 +3159,7 @@ class ReviewService {
       /** Who keeps each clashing number, and what everything else is renamed to. Nothing changes. */
       migrationPlan: async (args) => ({ ok: true, plan: await s.migrations.plan(str(args.repoId, 'A repository'), migrationChoices(args)) }),
       /** Every migration the open pull requests add, by repository. `refresh` fetches first. */
+      migrationFiles: async (args) => ({ ok: true, files: await s.migrationFiles(str(args.repoId, 'A repository'), Array.isArray(args.files) ? args.files : [], { text: args.text === true }) }),
       migrationInventory: async (args) => ({ ok: true, repos: await s.migrationInventory({ repoId: args.repoId ? String(args.repoId) : null, refresh: args.refresh === true }) }),
       /** Carry the plan out: a commit on each pull request that gives up a number, pushed to its branch. */
       renumberMigrations: async (args) => {
