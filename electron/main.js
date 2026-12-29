@@ -2767,20 +2767,26 @@ function registerIpc() {
    * What comes back is the brief, so the caller can show it and hand it over
    * again when the session is picked up.
    */
-  ipcMain.handle('session:pause', async (_e, { sessionId, ptyId } = {}) => {
+  ipcMain.handle('session:pause', async (_e, { sessionId, ptyId, working = true } = {}) => {
     if (!sessionId) return { ok: false, error: 'no session' };
     const row = db.getSession(sessionId);
 
-    if (ptyId) {
-      // Escape, twice. Claude takes the first as "stop what you are doing" and
-      // the second as "and do not carry on" — one on its own can leave a turn
-      // that resumes the moment the prompt comes back.
-      ptys.write(ptyId, '\x1b');
-      await new Promise((resolve) => setTimeout(resolve, 250));
+    if (ptyId && working) {
+      /*
+       * One Escape, and only to a Claude in the middle of a turn: it stops the
+       * turn. Two in a row — as this used to send, "to be sure it does not
+       * carry on" — is Claude Code's own key for rewinding the conversation:
+       * the second opened "Restore the code and/or conversation to the point
+       * before…" over the session, and that is what the process was stopped
+       * in. Nothing carries on anyway: the process is stopped just below.
+       */
       ptys.write(ptyId, '\x1b');
       // Long enough for the interrupt to land and the last turn to be flushed
       // to the transcript, short enough that pausing still feels immediate.
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+    } else if (ptyId) {
+      // At its prompt already: nothing to interrupt, only the last turn to be flushed.
+      await new Promise((resolve) => setTimeout(resolve, 300));
     }
 
     let brief = null;

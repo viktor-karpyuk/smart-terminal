@@ -100,7 +100,7 @@ contextBridge.exposeInMainWorld('api', {
 
   session: {
     /** Interrupt it, write down where it was, and put it down. */
-    pause: (sessionId, ptyId) => ipcRenderer.invoke('session:pause', { sessionId, ptyId }),
+    pause: (sessionId, ptyId, { working = true } = {}) => ipcRenderer.invoke('session:pause', { sessionId, ptyId, working }),
   },
 
   analysis: {
