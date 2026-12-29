@@ -363,3 +363,21 @@ test('a config carrying a token is handed over as a private file, not on the com
   assert.equal(fs.existsSync(config.file), false);
   assert.equal(privateMcpConfig(null), null);
 });
+
+test('other repositories: listed, searched and read at a branch of their remote, never written', { skip }, async () => {
+  const { bus, store, w } = setup();
+  // A front end whose fix depends on the "Demo App" back end.
+  const front = store.saveRepo({ name: 'Front', provider: 'GITHUB', owner: 'me', slug: 'front', localPath: path.join(w.root, 'seed'), token: 't' });
+  const fix = bus.member(bus.openFix({ repoId: front.id, prId: 3, label: 'Fix #3' }));
+  const before = git(w.clone, 'status', '--porcelain');
+  const listed = await bus.call(fix, 'other_repos', {});
+  assert.match(listed, /- Demo App  \(default branch: main\)/);
+  assert.doesNotMatch(listed, /- Front/, 'its own repository is not "another"');
+  assert.match(await bus.call(fix, 'search_other_repo', { repo: 'demo app', pattern: 'create TABLE' }), /db\/migration\/V0010__init\.sql:1:create table x\(\);/);
+  assert.match(await bus.call(fix, 'search_other_repo', { repo: 'Demo App', pattern: 'two', branch: 'other' }), /app\.js:1:two/, 'at the branch asked for');
+  assert.match(await bus.call(fix, 'read_other_repo', { repo: 'Demo', path: 'app.js' }), /Demo App @ main: app\.js\n\none/);
+  assert.match(await bus.call(fix, 'read_other_repo', { repo: 'Demo', path: 'db/migration' }), /V0010__init\.sql/);
+  assert.match(await bus.call(fix, 'read_other_repo', { repo: 'Demo', path: '../etc/passwd' }), /inside the repository/);
+  assert.match(await bus.call(fix, 'read_other_repo', { repo: 'nobody', path: 'x' }), /No repository called/);
+  assert.equal(git(w.clone, 'status', '--porcelain'), before, 'the clone is not touched');
+});
