@@ -204,7 +204,7 @@ const REVIEW_READ = [
   'overview', 'dashboard', 'repos', 'repo', 'prs', 'pr', 'files', 'diff', 'commits', 'commitFiles', 'commitDiff',
   'guidelines', 'usage', 'activity', 'viewed', 'fileText', 'importInspect', 'models', 'depths', 'rerunCheck', 'followUpText', 'brief', 'paths', 'migrationInventory',
   'detectRemote', 'bus', 'forgejoCandidates', 'task',
-  'fixTimes', 'watchBudget', 'migrationClashes', 'previewFix',
+  'fixTimes', 'watchBudget', 'migrationClashes', 'previewFix', 'plan',
 ] as const;
 const REVIEW_WRITE = [
   'pickFolder', 'saveRepo', 'testRepo', 'moveToForgejo', 'deleteRepo', 'hideRepo', 'saveSettings', 'saveGuideline', 'deleteGuideline',
@@ -221,6 +221,7 @@ const REVIEW_WRITE = [
   'setWorkshopBrief', 'setFixDepth', 'setFixPresets', 'addWorkshopTask',
   'remind', 'sweepReminders', 'escalateNow', 'speak',
   'approve', 'unapprove', 'requestChanges', 'undoRequestChanges', 'decline', 'merge', 'cancelAutoMerge',
+  'planAdd', 'planRemove', 'planRetry', 'planSkip', 'planPause', 'planResume', 'planClear', 'planConfigure', 'planRelease',
 ] as const;
 // `terminal` opens the pull request's own session inside the panel, and `terminalAt` says which pull request the panel is showing.
 const REVIEW_APP = ['shell', 'ask', 'terminal', 'terminalAt'] as const;
@@ -1321,6 +1322,17 @@ export function needsConsent(name: string, args: Record<string, unknown>): strin
       const lines = Array.isArray(args?.summary) ? args.summary.map(String).slice(0, 20) : [];
       const comment = args?.comment === false ? '' : ' Each pull request is told in its thread.';
       return `Renumber the clashing migrations and push to ${lines.length ? 'these branches' : 'the branches that lose a number'}?\n\n${lines.join('\n')}\n\nOne commit on each branch, never forced: if a branch moved, it is left alone.${comment} Any environment that already ran an old number will see the renamed file as a new migration.`;
+    }
+    /*
+     * The plan merges with nobody pressing Merge, so this is the one moment a
+     * person says yes to that: on the way in, not at every pull request.
+     */
+    if (name === 'review.planAdd') {
+      const count = Array.isArray(args?.prs) ? args.prs.length : 0;
+      const what = args?.all ? 'every open pull request of every repository, and the ones opened later'
+        : Array.isArray(args?.repos) && args.repos.length ? `every open pull request of ${args.repos.length} repositor${args.repos.length === 1 ? 'y' : 'ies'}, and the ones opened later`
+          : `${count} pull request${count === 1 ? '' : 's'}`;
+      return `Put ${what} in the autonomous plan?\n\nThe Code Reviewer reviews each one, publishes its findings, fixes them, pushes the fixes to the branch, brings it up to date, waits for the build and merges it — in order, with nobody pressing anything. It stops and asks when a gate it cannot pass by itself stands.`;
     }
     if (name === 'review.push') {
       return `Push ${String(args?.count ?? 'the')} commit(s) to origin/${String(args?.branch ?? '?')}?\n\nEverybody who pulls the branch gets them. It is never forced: if the remote moved, git refuses.`;

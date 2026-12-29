@@ -1161,6 +1161,26 @@
   .run-strip.resolution.is-bad { border-color: var(--danger); }
   .run-strip.resolution .run-step { flex: 1; }
   .run-strip .dot.ok { background: var(--ok); }
+  /* The autonomous plan */
+  .plan-settings { display: flex; flex-wrap: wrap; gap: 10px 16px; margin: 10px 0 6px; }
+  .plan-field { display: flex; flex-direction: column; gap: 3px; font-size: 0.917rem; color: var(--text-dim); }
+  .plan-field input { width: 120px; }
+  .plan-field select { width: 170px; }
+  .plan-num { width: 64px; }
+  .plan-scope { margin: 8px 0 12px; }
+  .plan-scope summary { cursor: pointer; color: var(--text-dim); }
+  .plan-steps { display: inline-flex; gap: 2px; flex-wrap: wrap; }
+  .plan-step { font-size: 0.75rem; padding: 0 5px; border-radius: 4px; color: var(--text-faint); border: 1px solid transparent; }
+  .plan-step.done { color: var(--text-dim); background: var(--bg-elevated); }
+  .plan-step.now { color: var(--accent); border-color: var(--accent); }
+  .plan-step.next { color: var(--text); border-color: var(--border); }
+  .plan-step.stuck { color: var(--danger); border-color: var(--danger); }
+  .plan-why { margin-top: 3px; font-size: 0.917rem; }
+  .plan-log { margin-top: 3px; font-size: 0.875rem; }
+  .plan-log summary { cursor: pointer; }
+  .plan-log div { padding: 1px 0; }
+  .plan-chip { font-size: 0.833rem; }
+  .count.plan-asking { background: var(--bad-soft, var(--bg-elevated)); color: var(--danger); }
 </style>
 
 <div id="app">
@@ -1531,6 +1551,7 @@
     return call('overview').then(function (result) {
       state.overview = result;
       state.auto = result.auto;
+      if (result.plan) state.plan = result.plan;
       state.activity = {};
       (result.activity || []).forEach(function (run) { state.activity[run.key] = run; });
       // The depth list only labels the review form: without it the panel still opens.
@@ -1575,6 +1596,7 @@
     else if (view === 'settings') promise = call('guidelines', { repoId: null }).then(function (r) { state.globalGuidelines = r.guidelines; }).then(loadFixTimes);
     else if (view === 'import') promise = call('importInspect').then(function (r) { state.importInfo = r; });
     else if (view === 'bus') promise = call('bus').then(function (r) { state.bus = r; });
+    else if (view === 'plan') promise = call('plan').then(function (r) { state.plan = r.plan; });
     else if (view === 'migrations') promise = loadMigrations(false);
     else promise = Promise.resolve();
     return promise.then(draw, function (error) {
@@ -1715,7 +1737,7 @@
     var autoText = !state.overview ? '' : !(state.overview.settings && state.overview.settings.autoEnabled)
       ? 'automatic off'
       : auto && auto.running ? 'sweeping…' : auto && auto.lastRunAt ? 'last sweep ' + when(auto.lastRunAt) : 'automatic on';
-    var tabs = [['dashboard', 'Dashboard'], ['repos', 'Repositories'], ['migrations', 'Migrations'], ['bus', 'Coordination'], ['usage', 'Usage'], ['settings', 'Settings']];
+    var tabs = [['dashboard', 'Dashboard'], ['plan', planTabLabel()], ['repos', 'Repositories'], ['migrations', 'Migrations'], ['bus', 'Coordination'], ['usage', 'Usage'], ['settings', 'Settings']];
     var merged = Boolean(state.navInSidebar);
     // With its menu in the app's sidebar, its name and its tabs are already said there; the row holds the pull requests instead.
     var html = merged ? '' : '<span class="brand">Code Reviewer</span>';
@@ -1872,6 +1894,7 @@
       else if (state.view === 'settings') html = drawSettings();
       else if (state.view === 'import') html = drawImport();
       else if (state.view === 'bus') html = drawBus();
+      else if (state.view === 'plan') html = drawPlan();
       else if (state.view === 'migrations') html = drawMigrations();
       else html = '';
     } catch (error) {
@@ -2784,7 +2807,7 @@
       html += '<tr class="click' + (closed ? ' closed' : '') + '" data-act="open-pr" data-repo="' + esc(row.repoId) + '" data-pr="' + pr.id + '">' +
         '<td class="pick"><input type="checkbox" data-act-change="pick-pr" data-key="' + esc(key) + '"' + (state.chosen && state.chosen[key] ? ' checked' : '') + ' title="Choose it, to act on several at once"></td>' +
         '<td class="title-cell"><div class="t">#' + pr.id + ' ' + esc(pr.title) + '</div><div class="s">' + (withRepo ? '<span class="chip">' + esc(row.repoName) + '</span> ' : '') + esc(pr.author) + (pr.sourceBranch ? ' · <span class="mono">' + esc(pr.sourceBranch) + ' → ' + esc(pr.targetBranch) + '</span>' : '') +
-        (row.migrations ? ' ' + migChip(row) : '') +
+        (row.migrations ? ' ' + migChip(row) : '') + planChip(key) +
         (row.pendingReturn ? ' · <span class="warn">' + row.pendingReturn + ' fix(es) to hand back</span>' : '') + '</div>' + runStrip(row) + '</td>' +
         '<td class="faint" title="' + esc(pr.createdOn) + '">' + (row.ageDays != null ? row.ageDays + 'd ' : '') + '<span class="' + (row.ageDays >= 14 ? 'bad' : row.ageDays >= 7 ? 'warn' : '') + '">' + ageMark(row.ageDays) + '</span></td>' +
         '<td><div class="row">' + conflictChip(row) + foreseenChip(row) + afterChip(row) + mergeHoldChips(row) + row.flags.map(flagChip).join('') + remindCell(row) + '</div></td>' +
@@ -3228,6 +3251,7 @@
           btn('batch-fix', 'fix', 'Fix conflicts…', '', ' title="Resolve the conflicts of each one, in the merge order, and push — and merge each as it is fixed, if you say so"') +
           (waitingResolutions(picked) ? btn('batch-push', 'push', 'Accept ' + waitingResolutions(picked) + ' resolution' + (waitingResolutions(picked) === 1 ? '' : 's'), 'go', ' title="Push each resolution that is waiting for you and whose check did not fail"') : '') +
           btn('batch-merge', 'merge', 'Merge ' + n + '…', 'go') +
+          btn('plan-add', 'review', 'Add to plan', 'primary', ' title="Into the autonomous plan: reviewed, fixed, brought up to date and merged in order, with nobody pressing anything"') +
         '</div>';
       if (state.batchConfirm === 'fix') {
         var order = mergePlan(picked);
@@ -6588,6 +6612,131 @@
    * sessions talk to each other through their own tools; this is where a person
    * sees it.
    */
+  /** The tab's name, with how many pull requests are on their way and how many wait for you. */
+  function planTabLabel() {
+    var p = state.plan;
+    if (!p || !p.items || !p.items.length) return 'Plan';
+    var c = p.counts || {};
+    var going = (c.queued || 0) + (c.working || 0) + (c.waiting || 0);
+    return 'Plan' + (going ? ' <span class="count">' + going + '</span>' : '') + (c['needs-you'] ? ' <span class="count plan-asking">' + c['needs-you'] + '</span>' : '');
+  }
+
+  /** On every row of a pull request in the plan: that it is, and where it is in it. A click goes to the plan. */
+  function planChip(key) {
+    var items = state.plan && state.plan.items;
+    if (!items || !items.length) return '';
+    var item = null;
+    for (var i = 0; i < items.length; i++) if (items[i].key === key) { item = items[i]; break; }
+    if (!item) return '';
+    var st = PLAN_STATES[item.state] || [item.state, ''];
+    var step = PLAN_STEPS.filter(function (one) { return one[0] === item.step; })[0];
+    var where = item.state === 'merged' || item.state === 'closed' || item.state === 'skipped' ? st[0].toLowerCase()
+      : item.state === 'needs-you' ? 'needs you' : (step ? step[1].toLowerCase() : item.step) + (item.state === 'waiting' ? ' · waiting' : '');
+    return ' <button class="chip click plan-chip ' + st[1] + '" data-act="nav" data-view="plan" title="' + esc('In the autonomous plan' + (state.plan.status === 'paused' ? ' (paused)' : '') + ': ' + st[0] + (item.why ? ' — ' + item.why : '')) + '">' +
+      (item.busy ? '<span class="dot busy"></span>' : '') + 'In plan · ' + esc(where) + (state.plan.status === 'paused' && item.state !== 'merged' ? ' · paused' : '') + '</button>';
+  }
+
+  var PLAN_STEPS = [['review', 'Review'], ['publish', 'Publish'], ['fix', 'Fix'], ['push', 'Push'], ['verify', 'Verify'], ['order', 'Order'], ['update', 'Update'], ['build', 'Build'], ['gate', 'Gate'], ['merge', 'Merge']];
+  var PLAN_STATES = { queued: ['Queued', ''], working: ['Working', 'accent'], waiting: ['Waiting', 'warnc'], 'needs-you': ['Needs you', 'badc'], merged: ['Merged', 'okc'], closed: ['Closed', ''], skipped: ['Left out', ''] };
+
+  function planSteps(item) {
+    var at = PLAN_STEPS.findIndex(function (step) { return step[0] === item.step; });
+    var done = item.state === 'merged';
+    return '<span class="plan-steps">' + PLAN_STEPS.map(function (step, index) {
+      var cls = done || index < at ? 'done' : index === at ? (item.state === 'needs-you' ? 'stuck' : item.state === 'working' ? 'now' : 'next') : '';
+      return '<span class="plan-step ' + cls + '" title="' + step[1] + '">' + step[1] + '</span>';
+    }).join('') + '</span>';
+  }
+
+  /**
+   * The autonomous plan: what is in it, where each pull request is, why one
+   * waits or stopped, what it cost, and the few settings that decide how far it
+   * goes on its own. Settings save as they change.
+   */
+  function drawPlan() {
+    var p = state.plan;
+    if (!p) return '<div class="loading">Loading…</div>';
+    var s = p.settings || {};
+    var shownRepos = ((state.overview && state.overview.repos) || []).filter(function (repo) { return !repo.hidden; });
+    var running = p.status === 'running';
+    var html = '<div class="page plan"><div class="row"><h2 style="margin:0">Autonomous plan</h2>' +
+      '<span class="chip ' + (running ? 'accent' : p.status === 'paused' ? 'mine' : '') + '">' + (running ? 'running' : p.status === 'paused' ? 'paused' : p.items.length ? 'done' : 'empty') + '</span>' +
+      '<span class="spacer"></span><span class="faint">' + money(p.spentUsd || 0) + (s.budgetUsd ? ' of ' + money(s.budgetUsd) : '') + ' spent</span> ' +
+      (running ? '<button class="btn small" data-act="plan-pause"' + busyAttr('plan-pause') + '>Pause</button>' : p.items.length ? '<button class="btn small go" data-act="plan-resume"' + busyAttr('plan-resume') + '>Resume</button>' : '') +
+      '</div>';
+    html += '<p class="dim" style="margin-top:6px">Each pull request in the plan is reviewed, its findings published and fixed, the fixes pushed and verified, the fixes\' delta reviewed again while reviews are left, then brought up to date with its target, its build waited for, and merged — in merge order, one merge at a time per repository, through the same gate as the board. It stops and asks when that gate stands and it cannot pass it by itself; the others go on.</p>';
+
+    Object.keys(p.holds || {}).forEach(function (repoId) {
+      html += '<div class="banner bad">' + esc(p.holds[repoId]) + ' <button class="btn small" data-act="plan-release" data-repo="' + esc(repoId) + '">It is green again: go on</button></div>';
+    });
+
+    html += '<div class="plan-settings">' +
+      planField('Reviews per pull request', 'maxReviews', s.maxReviews, 1, 10, 'The first review, then one of each round of fixes while any are left. With 2: review, fix, review the delta, fix, merge.') +
+      planField('At once', 'concurrency', s.concurrency, 1, 6, 'How many pull requests move at the same time. Merges of one repository still go one by one.') +
+      planField('Build fix attempts', 'buildFixes', s.buildFixes, 0, 5, 'How many times a red build is handed to the workshop before the plan asks you.') +
+      '<label class="plan-field" title="The plan pauses when its reviews and fixes have cost this much. 0 is no limit.">Budget (USD)<input type="number" min="0" step="5" data-act-change="plan-set" data-field="budgetUsd" value="' + esc(s.budgetUsd) + '"></label>' +
+      '<label class="plan-field">Merge as<select data-act-change="plan-set" data-field="strategy">' +
+        [['', 'the last one used'], ['MERGE_COMMIT', 'merge commit'], ['SQUASH', 'squash'], ['FAST_FORWARD', 'fast-forward']].map(function (o) { return '<option value="' + o[0] + '"' + (String(s.strategy || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') +
+      '</select></label></div>';
+
+    // Which repositories feed the plan with every pull request they open, and how many reviews each gets.
+    var scoped = {};
+    (p.scope.repos || []).forEach(function (id) { scoped[id] = true; });
+    html += '<details class="plan-scope"' + (p.items.length ? '' : ' open') + '><summary>Repositories: new pull requests and reviews per repository</summary>' +
+      '<label class="row" style="gap:6px;cursor:pointer"><input type="checkbox" data-act-change="plan-set" data-field="scopeAll"' + (p.scope.all ? ' checked' : '') + '> Every repository: their open pull requests, and each new one as it is opened</label>' +
+      (shownRepos.length ? '<table class="list"><tr><th>Repository</th><th>New pull requests join</th><th>Reviews per pull request</th><th></th></tr>' : '<div class="faint">No repositories yet: add one under Repositories.</div>') +
+      shownRepos.map(function (repo) {
+        var own = s.repoReviews && s.repoReviews[repo.id];
+        return '<tr><td>' + esc(repo.name) + '</td>' +
+          '<td><input type="checkbox" data-act-change="plan-set" data-field="scopeRepo" data-repo="' + esc(repo.id) + '"' + (p.scope.all || scoped[repo.id] ? ' checked' : '') + (p.scope.all ? ' disabled' : '') + '></td>' +
+          '<td><input class="plan-num" type="number" min="1" max="10" placeholder="' + esc(s.maxReviews) + '" data-act-change="plan-set" data-field="repoReviews" data-repo="' + esc(repo.id) + '" value="' + esc(own == null ? '' : own) + '"></td>' +
+          '<td><button class="btn small" data-act="plan-repo" data-repo="' + esc(repo.id) + '" title="Its open pull requests into the plan now, and the new ones as they come">Add all of it</button></td></tr>';
+      }).join('') + (shownRepos.length ? '</table>' : '') +
+      (shownRepos.length ? '<div class="row"><span class="spacer"></span><button class="btn small" data-act="plan-all"' + busyAttr('plan-add') + '>Add every repository</button></div>' : '') + '</details>';
+
+    if (!p.items.length) {
+      return html + '<div class="empty">Nothing in the plan yet. Tick pull requests on the board or in a repository and press “Add to plan”, or add whole repositories above.</div></div>';
+    }
+    var groups = {};
+    var order = [];
+    p.items.forEach(function (item) {
+      if (!groups[item.repoId]) { groups[item.repoId] = []; order.push(item.repoId); }
+      groups[item.repoId].push(item);
+    });
+    order.forEach(function (repoId) {
+      var list = groups[repoId];
+      html += '<h3>' + esc(list[0].repoName || repoId) + '</h3><table class="list plan-items"><tr><th>Pull request</th><th>Where it is</th><th>Reviews</th><th class="num">Cost</th><th></th></tr>';
+      list.forEach(function (item) {
+        var st = PLAN_STATES[item.state] || [item.state, ''];
+        var max = (s.repoReviews && s.repoReviews[item.repoId]) || s.maxReviews;
+        var last = item.log && item.log.length ? item.log[item.log.length - 1] : null;
+        var actions = '';
+        if (item.state === 'needs-you' || item.state === 'skipped' || item.state === 'waiting') actions += '<button class="btn small" data-act="plan-retry" data-key="' + esc(item.key) + '">' + (item.state === 'waiting' ? 'Look now' : 'Retry') + '</button>';
+        if (item.state !== 'merged' && item.state !== 'skipped' && !item.busy) actions += '<button class="btn small" data-act="plan-skip" data-key="' + esc(item.key) + '" title="Leave it out of the plan, kept in the list">Leave out</button>';
+        if (!item.busy) actions += '<button class="btn small" data-act="plan-remove" data-key="' + esc(item.key) + '" title="Out of the plan; a repository in the plan will not take it in again">×</button>';
+        html += '<tr><td><button class="link" data-act="open-pr" data-repo="' + esc(item.repoId) + '" data-pr="' + item.prId + '">#' + item.prId + '</button> <span class="dim">' + esc(item.title) + '</span>' +
+            (item.author ? ' <span class="faint">' + esc(item.author) + '</span>' : '') + '</td>' +
+          '<td><div class="row" style="gap:6px"><span class="chip ' + st[1] + '">' + (item.busy ? '<span class="dot busy"></span>' : '') + st[0] + '</span>' + (item.state === 'merged' ? '' : planSteps(item)) + '</div>' +
+            (item.why ? '<div class="' + (item.state === 'needs-you' ? 'bad' : 'faint') + ' plan-why">' + esc(item.why) + '</div>' : '') +
+            (item.log && item.log.length ? '<details class="plan-log"><summary class="faint">' + esc(last.text) + ' · ' + esc(when(last.at)) + '</summary>' +
+              item.log.slice().reverse().map(function (one) { return '<div><span class="faint">' + esc(when(one.at)) + '</span> ' + esc(one.text) + '</div>'; }).join('') + '</details>' : '') + '</td>' +
+          '<td class="nowrap">' + (item.reviews || 0) + ' / ' + esc(max) + '</td>' +
+          '<td class="num faint nowrap">' + (item.spentUsd ? money(item.spentUsd) : '—') + '</td>' +
+          '<td class="nowrap">' + actions + '</td></tr>';
+      });
+      html += '</table>';
+    });
+    var finished = p.items.filter(function (item) { return item.state === 'merged' || item.state === 'closed' || item.state === 'skipped'; }).length;
+    html += '<div class="row" style="margin-top:10px"><span class="spacer"></span>' +
+      (finished ? '<button class="btn small" data-act="plan-clear"' + busyAttr('plan-clear') + '>Clear the finished ' + finished + '</button> ' : '') +
+      '<button class="btn small" data-act="plan-clear-all"' + busyAttr('plan-clear') + ' title="Empty the plan, its repositories included">Empty the plan</button></div>';
+    return html + '</div>';
+  }
+
+  function planField(label, field, value, min, max, hint) {
+    return '<label class="plan-field" title="' + esc(hint) + '">' + esc(label) + '<input type="number" min="' + min + '" max="' + max + '" data-act-change="plan-set" data-field="' + field + '" value="' + esc(value) + '"></label>';
+  }
+
   function drawBus() {
     var b = state.bus;
     if (!b) return '<div class="loading">Loading…</div>';
@@ -7185,6 +7334,26 @@
     },
     back: function () {
       if (state.backTo === 'dashboard') go('dashboard'); else go('prs', { repoId: state.repoId });
+    },
+    'plan-add': function () {
+      var prs = chosenRows().map(function (one) { return { repoId: one.repoId, prId: one.prId }; });
+      act('plan-add', function () { return call('planAdd', { prs: prs }); }, function (r) {
+        state.plan = r.plan; state.chosen = {};
+        say(r.added ? r.added + ' pull request' + (r.added === 1 ? '' : 's') + ' added to the plan.' : 'They were in the plan already.');
+      });
+    },
+    'plan-pause': function () { act('plan-pause', function () { return call('planPause'); }, function (r) { state.plan = r.plan; }); },
+    'plan-resume': function () { act('plan-resume', function () { return call('planResume'); }, function (r) { state.plan = r.plan; }); },
+    'plan-retry': function (el) { var key = el.getAttribute('data-key'); act('plan-retry-' + key, function () { return call('planRetry', { key: key }); }, function (r) { state.plan = r.plan; }); },
+    'plan-skip': function (el) { var key = el.getAttribute('data-key'); act('plan-skip-' + key, function () { return call('planSkip', { key: key }); }, function (r) { state.plan = r.plan; }); },
+    'plan-remove': function (el) { var key = el.getAttribute('data-key'); act('plan-remove-' + key, function () { return call('planRemove', { key: key }); }, function (r) { state.plan = r.plan; }); },
+    'plan-clear': function () { act('plan-clear', function () { return call('planClear', {}); }, function (r) { state.plan = r.plan; }); },
+    'plan-clear-all': function () { act('plan-clear', function () { return call('planClear', { all: true }); }, function (r) { state.plan = r.plan; }); },
+    'plan-release': function (el) { var repoId = el.getAttribute('data-repo'); act('plan-release', function () { return call('planRelease', { repoId: repoId }); }, function (r) { state.plan = r.plan; }); },
+    'plan-all': function () { act('plan-add', function () { return call('planAdd', { all: true }); }, function (r) { state.plan = r.plan; say(r.added + ' open pull request' + (r.added === 1 ? '' : 's') + ' added; new ones join on their own.'); }); },
+    'plan-repo': function (el) {
+      var repoId = el.getAttribute('data-repo');
+      act('plan-add', function () { return call('planAdd', { repos: [repoId] }); }, function (r) { state.plan = r.plan; say(r.added + ' open pull request' + (r.added === 1 ? '' : 's') + ' added; new ones join on their own.'); });
     },
     // The result goes in the top bar and the failures on their repositories, not in a toast that cuts them off.
     'refresh-all': function () { act('refresh-all', function () { return call('refreshAll'); }, function (r) { state.refreshResult = r; load(); }); },
@@ -8580,6 +8749,23 @@
       remember();
       draw();
     }
+    // A plan setting: saved as it changes, the way the repository form is not (it has no Save button to forget).
+    if (el.getAttribute('data-act-change') === 'plan-set') {
+      var field = el.getAttribute('data-field');
+      var change = {};
+      if (field === 'repoReviews') {
+        var reviews = Object.assign({}, state.plan && state.plan.settings.repoReviews || {});
+        if (el.value.trim() === '') delete reviews[el.getAttribute('data-repo')]; else reviews[el.getAttribute('data-repo')] = el.value.trim();
+        change.repoReviews = reviews;
+      } else if (field === 'scopeAll') change.scopeAll = el.checked;
+      else if (field === 'scopeRepo') {
+        var repos = (state.plan && state.plan.scope.repos || []).filter(function (id) { return id !== el.getAttribute('data-repo'); });
+        if (el.checked) repos.push(el.getAttribute('data-repo'));
+        change.scopeRepos = repos;
+      } else change[field] = el.value;
+      act('plan-set', function () { return call('planConfigure', change); }, function (r) { state.plan = r.plan; });
+      return;
+    }
     if (el.getAttribute('data-act-change') === 'pick-pr') {
       state.chosen = state.chosen || {};
       var pickKey = el.getAttribute('data-key');
@@ -8596,6 +8782,7 @@
    * ------------------------------------------------------------------ */
 
   var activityTimer = null;
+  var planTimer = null;
   host.on('review', function (event) {
     if (!event) return;
     if (event.type === 'activity') {
@@ -8616,6 +8803,13 @@
       return;
     }
     if (event.type === 'bus') { if (state.view === 'bus') scheduleReload(); return; }
+    // The plan sends itself whole and small: drawn from it, never read again.
+    if (event.type === 'plan') {
+      state.plan = event.plan;
+      // A plan saves at every step: drawn at most a few times a second, and only where it shows (the plan, and the rows' "In plan" marks).
+      if (!planTimer) planTimer = setTimeout(function () { planTimer = null; drawTop(); if (state.view === 'plan' || state.view === 'dashboard' || state.view === 'prs') drawQuietly(); }, 300);
+      return;
+    }
     if (event.type === 'auto') { state.auto = event.status; drawTop(); if (state.view === 'dashboard' && !event.status.running) scheduleReload(); return; }
     if (event.type === 'repos' || event.type === 'settings') { loadOverview().then(function () { if (state.view !== 'repoForm') scheduleReload(); else draw(); }, fail); }
   });

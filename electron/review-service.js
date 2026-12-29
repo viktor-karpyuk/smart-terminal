@@ -29,6 +29,7 @@ const { MigrationWatch, clashFor, clashSentence, foldersOf } = require('./review
 const { ConflictResolver } = require('./review-conflicts');
 const { CrossFix } = require('./review-crossfix');
 const { AfterMerge } = require('./review-aftermerge');
+const { ReviewPlan } = require('./review-plan');
 
 /**
  * Code Reviewer: the one door the panel knocks on.
@@ -206,6 +207,8 @@ class ReviewService {
       notify: notifier,
       emit: emitter,
     });
+    // The autonomous plan: chosen pull requests, or whole repositories, taken from review to merge in order.
+    this.plan = new ReviewPlan({ service: this, store: this.store, engine: this.engine, fixer: this.fixer, notify: notifier, emit: emitter });
   }
 
   /**
@@ -242,10 +245,12 @@ class ReviewService {
       /* a repair; the reviewer runs without it */
     }
     this.auto.start();
+    this.plan.start();
   }
 
   stop() {
     this.auto.stopAll();
+    this.plan.stop();
     for (const run of this.engine.activity.runs.values()) run.handle?.cancel();
   }
 
@@ -357,6 +362,8 @@ class ReviewService {
       auto: { ...this.auto.status },
       activity: this.engine.activity.list(),
       repos: this.store.repos().map((repo) => this.publicRepo(repo)),
+      // Which pull requests are in the autonomous plan, so every list can say so without asking again.
+      plan: this.plan.summary(),
       // The names our own comments were posted under: what "your name on the forge" almost certainly is.
       meSuggestions: this.store.all('SELECT author, COUNT(*) AS n FROM cr_pr_comment WHERE is_ours = 1 GROUP BY author ORDER BY n DESC LIMIT 3').map((row) => row.author),
     };
@@ -2389,6 +2396,16 @@ class ReviewService {
       },
       guidelines: (args) => ({ ok: true, guidelines: s.guidelines(args.repoId) }),
       usage: () => ({ ok: true, usage: s.store.usageSummary() }),
+      plan: () => ({ ok: true, plan: s.plan.summary() }),
+      planAdd: (args) => s.plan.add({ prs: Array.isArray(args.prs) ? args.prs : [], repos: Array.isArray(args.repos) ? args.repos : [], all: Boolean(args.all) }),
+      planRemove: (args) => s.plan.remove({ key: str(args.key, 'A pull request') }),
+      planRetry: (args) => s.plan.retry({ key: str(args.key, 'A pull request') }),
+      planSkip: (args) => s.plan.skip({ key: str(args.key, 'A pull request') }),
+      planPause: () => s.plan.pause(),
+      planResume: () => s.plan.resume(),
+      planClear: (args) => s.plan.clear({ all: Boolean(args.all) }),
+      planConfigure: (args) => s.plan.configure(args),
+      planRelease: (args) => s.plan.release({ repoId: str(args.repoId, 'A repository') }),
       bus: () => ({ ok: true, ...s.bus.overview() }),
       fileText: async (args) => ({ ok: true, ...(await s.prFileText(str(args.repoId, 'A repository'), num(args.prId), str(args.file, 'A file'))) }),
       /** An answer in any thread of the PR, from the line it hangs on: someone else's comment or one of ours. */

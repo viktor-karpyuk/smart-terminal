@@ -668,7 +668,7 @@ function reviewerHere(resume: unknown): ReviewerPlace | null {
   if (saved.view === 'pr') return { view: 'pr', repoId: saved.repoId ?? null, prId: saved.prId ?? null };
   if (saved.view === 'prs') return { view: 'prs', repoId: saved.repoId ?? null };
   if (saved.view === 'repoForm' || saved.view === 'import') return { view: 'repos' };
-  if (saved.view === 'dashboard' || saved.view === 'repos' || saved.view === 'migrations' || saved.view === 'bus' || saved.view === 'usage' || saved.view === 'settings') {
+  if (saved.view === 'dashboard' || saved.view === 'plan' || saved.view === 'repos' || saved.view === 'migrations' || saved.view === 'bus' || saved.view === 'usage' || saved.view === 'settings') {
     return { view: saved.view };
   }
   return null;
@@ -746,6 +746,7 @@ function ReviewerList({ inline = false }: { inline?: boolean }) {
     (repo.prs ?? []).filter((pr) => pr.mine).map((pr) => ({ repo, pr })),
   );
   const pages: { view: ReviewerPlace['view']; label: string }[] = [
+    { view: 'plan', label: 'Plan' },
     { view: 'migrations', label: 'Migrations' },
     { view: 'bus', label: 'Coordination' },
     { view: 'usage', label: 'Usage' },
