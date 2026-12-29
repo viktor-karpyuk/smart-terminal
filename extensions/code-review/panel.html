@@ -1187,6 +1187,7 @@
   .plan-tab.on { color: var(--text); border-bottom-color: var(--accent); }
   .plan-tab:hover { color: var(--text); }
   .plan-find { margin: 0 0 10px; }
+  .plan-done-bar { margin: 0 0 8px; gap: 10px; }
   .plan-outside tr.on td { background: var(--bg-elevated); }
   .plan-find-input { flex: 1; min-width: 0; }
   .plan-find-list { margin-top: 8px; max-height: 320px; overflow: auto; }
@@ -6768,6 +6769,11 @@
     html += '<div class="plan-tabs">' + tabBtn('active', 'In the plan', active.length) + (asking ? '<span class="count plan-asking" title="Waiting for you">' + asking + '</span>' : '') +
       tabBtn('outside', 'Not in the plan', outsideCount) + tabBtn('done', 'Merged and finished', finishedItems.length) + '</div>';
     html += drawPlanFind(tab);
+    // The finished ones are cleaned up from where they are listed: all of them here, or one by one on its row.
+    if (tab === 'done' && finishedItems.length) {
+      html += '<div class="row plan-done-bar"><span class="faint">Cleaning up deletes, from this computer, the workshop, conflict copy, Claude sessions and console of a finished pull request.</span><span class="spacer"></span>' +
+        '<button class="btn small" data-act="plan-cleanup-all" data-count="' + finishedItems.length + '"' + busyAttr('plan-cleanup') + '>Clean up all ' + finishedItems.length + ' finished</button></div>';
+    }
     var shown = (tab === 'active' ? active : tab === 'done' ? finishedItems : []).filter(matches);
     if (tab === 'outside') html += drawPlanOutside();
     else if (!shown.length) {
@@ -6814,7 +6820,7 @@
     });
     var finished = p.items.filter(function (item) { return item.state === 'merged' || item.state === 'closed' || item.state === 'skipped'; }).length;
     html += '<div class="row" style="margin-top:10px"><span class="spacer"></span>' +
-      (finished ? '<button class="btn small" data-act="plan-cleanup-all" data-count="' + finished + '"' + busyAttr('plan-cleanup') + ' title="Delete the workshops, conflict copies, Claude sessions and consoles of every finished one from this computer, and take them out of the plan">Clean up the finished ' + finished + '</button> ' : '') +
+      (finished && tab !== 'done' ? '<button class="btn small" data-act="plan-cleanup-all" data-count="' + finished + '"' + busyAttr('plan-cleanup') + ' title="Delete the workshops, conflict copies, Claude sessions and consoles of every finished one from this computer, and take them out of the plan">Clean up the finished ' + finished + '</button> ' : '') +
       '<button class="btn small" data-act="plan-consoles-clear"' + busyAttr('plan-consoles-clear') + ' title="Empty every pull request\'s console; nothing else changes">Clear all consoles</button> ' +
       '<button class="btn small" data-act="plan-clear-all"' + busyAttr('plan-clear') + ' title="Empty the plan, its repositories included">Empty the plan</button></div>';
     return html + '</div>';
