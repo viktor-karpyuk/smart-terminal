@@ -398,6 +398,7 @@ class ReviewPlan {
     if (this.running.has(item.key)) throw new Error(`PR #${item.prId} is in the middle of a step: pause the plan or wait for the step to end.`);
     this.plan.items = this.plan.items.filter((one) => one.key !== item.key);
     if (!this.plan.removed.includes(item.key)) this.plan.removed.push(item.key);
+    this.forgetConsole(item.key);
     this.releaseLane(item);
     this.save();
     return { ok: true, plan: this.summary() };
@@ -487,6 +488,65 @@ class ReviewPlan {
     }
   }
 
+  /**
+   * A console emptied: the runs it kept and the steps written so far, down to
+   * one line saying so. What the item has to know to go on — where it is, its
+   * counters, what the person told it — stays.
+   */
+  clearConsole({ key }) {
+    const item = this.item(String(key ?? ''));
+    if (!item) throw new Error('That pull request is not in the plan.');
+    this.forgetConsole(item.key);
+    item.log = [{ at: new Date(this.now()).toISOString(), text: 'Console cleared.' }];
+    this.save();
+    return { ok: true, plan: this.summary() };
+  }
+
+  /** Every console of the plan emptied at once. */
+  clearConsoles() {
+    for (const item of this.plan.items) {
+      this.forgetConsole(item.key);
+      item.log = [{ at: new Date(this.now()).toISOString(), text: 'Console cleared.' }];
+    }
+    this.save();
+    return { ok: true, plan: this.summary() };
+  }
+
+  /**
+   * A finished pull request — merged, closed or left out — cleaned off this
+   * machine (`service.cleanupPr`: its workshop, its conflict copy, its Claude
+   * sessions, its jobs) and out of the plan with its console. With `all`,
+   * every finished one. Open ones are not touched: their workshop is in use.
+   */
+  async cleanup({ key = null, all = false } = {}) {
+    const items = all ? this.plan.items.filter((item) => FINISHED.has(item.state)) : [this.item(String(key ?? ''))].filter(Boolean);
+    if (!items.length) throw new Error(all ? 'Nothing in the plan is finished yet.' : 'That pull request is not in the plan.');
+    const total = { prs: 0, workshops: 0, conflicts: 0, sessions: 0, errors: [] };
+    for (const item of items) {
+      if (!FINISHED.has(item.state)) throw new Error(`PR #${item.prId} is still in the works: leave it out first, or let it finish.`);
+      try {
+        const done = await this.service.cleanupPr(item.repoId, item.prId);
+        total.workshops += done.workshop ? 1 : 0;
+        total.conflicts += done.conflicts ? 1 : 0;
+        total.sessions += done.sessions;
+      } catch (error) {
+        // A pull request reopened meanwhile, or a run still in its workshop: said, and the rest go on.
+        total.errors.push(`#${item.prId}: ${String(error?.message ?? error).slice(0, 200)}`);
+        continue;
+      }
+      this.forgetConsole(item.key);
+      this.plan.items = this.plan.items.filter((one) => one.key !== item.key);
+      if (!this.plan.removed.includes(item.key)) this.plan.removed.push(item.key);
+      total.prs += 1;
+    }
+    this.save();
+    return { ok: total.errors.length === 0 || total.prs > 0, ...total, plan: this.summary() };
+  }
+
+  forgetConsole(key) {
+    this.store.setPref(`autopilot.runs:${key}`, null);
+  }
+
   /** What the console of one pull request shows besides its live run: the runs that ended. */
   console({ key }) {
     const item = this.item(String(key ?? ''));
@@ -518,9 +578,11 @@ class ReviewPlan {
   clear({ all = false } = {}) {
     if (all) {
       if (this.running.size) throw new Error('A step is running: pause the plan and wait for it to end, then clear it.');
+      for (const item of this.plan.items) this.forgetConsole(item.key);
       this.plan = emptyPlan();
       this.lanes.clear();
     } else {
+      for (const item of this.plan.items) if (FINISHED.has(item.state)) this.forgetConsole(item.key);
       this.plan.items = this.plan.items.filter((item) => !FINISHED.has(item.state));
     }
     this.save();

@@ -1199,6 +1199,7 @@
   .plan-row.open td { border-bottom: 0; }
   .plan-console-row td { padding-top: 0; }
   .plan-console { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow: hidden; }
+  .plan-console-head { display: flex; align-items: center; gap: 8px; padding: 4px 10px; border-bottom: 1px solid var(--border); font-size: 0.875rem; }
   .plan-lines { max-height: 260px; overflow: auto; padding: 8px 10px; font-size: 0.875rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
   .plan-line.plan-run { color: var(--accent); margin-top: 4px; }
   .plan-line.plan-run.done { color: var(--text-dim); }
@@ -6641,6 +6642,14 @@
    * sessions talk to each other through their own tools; this is where a person
    * sees it.
    */
+  function cleanupWords(r) {
+    var parts = [];
+    if (r.workshops) parts.push(r.workshops + ' workshop' + (r.workshops === 1 ? '' : 's'));
+    if (r.conflicts) parts.push(r.conflicts + ' conflict cop' + (r.conflicts === 1 ? 'y' : 'ies'));
+    if (r.sessions) parts.push(r.sessions + ' Claude session' + (r.sessions === 1 ? '' : 's'));
+    return 'Cleaned up ' + r.prs + ' pull request' + (r.prs === 1 ? '' : 's') + (parts.length ? ': ' + parts.join(', ') + ' deleted' : '') + '.' + (r.errors && r.errors.length ? ' Not: ' + r.errors.join('; ') : '');
+  }
+
   function planSay(key, verb, done) {
     var field = 'plan-say:' + key;
     var text = String(state.edits[field] || '').trim();
@@ -6782,7 +6791,9 @@
         var actions = '';
         if (item.state === 'needs-you' || item.state === 'skipped' || item.state === 'waiting') actions += '<button class="btn small" data-act="plan-retry" data-key="' + esc(item.key) + '">' + (item.state === 'waiting' ? 'Look now' : 'Retry') + '</button>';
         if (item.state !== 'merged' && item.state !== 'skipped' && !item.busy) actions += '<button class="btn small" data-act="plan-skip" data-key="' + esc(item.key) + '" title="Leave it out of the plan, kept in the list">Leave out</button>';
-        if (!item.busy) actions += '<button class="btn small" data-act="plan-remove" data-key="' + esc(item.key) + '" title="Out of the plan; a repository in the plan will not take it in again">×</button>';
+        if (item.state === 'merged' || item.state === 'closed' || item.state === 'skipped') {
+          actions += '<button class="btn small" data-act="plan-cleanup" data-key="' + esc(item.key) + '" data-pr="' + item.prId + '" data-repo-name="' + esc(item.repoName || '') + '"' + busyAttr('plan-cleanup') + ' title="Delete its workshop, its conflict copy, its Claude sessions and its console from this computer">Clean up</button>';
+        } else if (!item.busy) actions += '<button class="btn small" data-act="plan-remove" data-key="' + esc(item.key) + '" title="Out of the plan; a repository in the plan will not take it in again">×</button>';
         actions = '<button class="btn small' + (open ? ' on' : '') + '" data-act="plan-console" data-key="' + esc(item.key) + '" title="What it is doing now, and a place to tell it something">Console</button>' + actions;
         var open = planConsoleOpen(item);
         var afterText = (item.after || []).length ? 'after #' + item.after.map(function (one) { return one.prId; }).join(', #') : '';
@@ -6803,7 +6814,8 @@
     });
     var finished = p.items.filter(function (item) { return item.state === 'merged' || item.state === 'closed' || item.state === 'skipped'; }).length;
     html += '<div class="row" style="margin-top:10px"><span class="spacer"></span>' +
-      (finished ? '<button class="btn small" data-act="plan-clear"' + busyAttr('plan-clear') + '>Clear the finished ' + finished + '</button> ' : '') +
+      (finished ? '<button class="btn small" data-act="plan-cleanup-all" data-count="' + finished + '"' + busyAttr('plan-cleanup') + ' title="Delete the workshops, conflict copies, Claude sessions and consoles of every finished one from this computer, and take them out of the plan">Clean up the finished ' + finished + '</button> ' : '') +
+      '<button class="btn small" data-act="plan-consoles-clear"' + busyAttr('plan-consoles-clear') + ' title="Empty every pull request\'s console; nothing else changes">Clear all consoles</button> ' +
       '<button class="btn small" data-act="plan-clear-all"' + busyAttr('plan-clear') + ' title="Empty the plan, its repositories included">Empty the plan</button></div>';
     return html + '</div>';
   }
@@ -6843,7 +6855,10 @@
     if (!lines.length) lines.push('<div class="plan-line faint">Nothing yet.</div>');
     var say = 'plan-say:' + item.key;
     var told = (item.directives || []).map(function (one) { return '<li>' + esc(one.text) + ' <span class="faint">' + esc(when(one.at)) + '</span></li>'; }).join('');
-    return '<div class="plan-console"><div class="ws-lines plan-lines mono">' + lines.join('') + '</div>' +
+    var kept = (item.log || []).length + past.length;
+    return '<div class="plan-console"><div class="plan-console-head"><span class="faint">' + past.length + ' run' + (past.length === 1 ? '' : 's') + ' kept · ' + (item.log || []).length + ' step' + ((item.log || []).length === 1 ? '' : 's') + '</span><span class="spacer"></span>' +
+        (kept > 1 ? '<button class="btn small" data-act="plan-console-clear" data-key="' + esc(item.key) + '"' + busyAttr('plan-console-clear-' + item.key) + ' title="Empty this console. Where it is in the plan and what you told it stay.">Clear</button>' : '') + '</div>' +
+      '<div class="ws-lines plan-lines mono">' + lines.join('') + '</div>' +
       (told ? '<div class="plan-told"><span class="faint">It follows, in its fixes and conflict resolutions:</span><ul>' + told + '</ul></div>' : '') +
       (item.state === 'merged' || item.state === 'closed' ? '' :
         '<div class="plan-say"><textarea rows="2" data-edit="' + esc(say) + '" placeholder="Tell it something: how to fix things here, what not to touch — or a change to make before it merges">' + esc(state.edits[say] || '') + '</textarea>' +
@@ -7576,6 +7591,24 @@
       state.planConsole = state.planConsole || {};
       state.planConsole[key] = !(item && planConsoleOpen(item));
       draw();
+    },
+    'plan-cleanup': function (el) {
+      var key = el.getAttribute('data-key');
+      act('plan-cleanup', function () { return call('planCleanup', { key: key, prId: el.getAttribute('data-pr'), repoName: el.getAttribute('data-repo-name') }); }, function (r) { state.plan = r.plan; say(cleanupWords(r)); });
+    },
+    'plan-cleanup-all': function (el) {
+      act('plan-cleanup', function () { return call('planCleanup', { all: true, count: el.getAttribute('data-count') }); }, function (r) { state.plan = r.plan; say(cleanupWords(r), r.errors && r.errors.length && !r.prs); });
+    },
+    'plan-console-clear': function (el) {
+      var key = el.getAttribute('data-key');
+      act('plan-console-clear-' + key, function () { return call('planClearConsole', { key: key }); }, function (r) {
+        state.plan = r.plan;
+        if (state.planRuns) state.planRuns[key] = [];
+        Object.keys(state.openDetails || {}).forEach(function (id) { if (id.indexOf('plan-past:' + key + ':') === 0) delete state.openDetails[id]; });
+      });
+    },
+    'plan-consoles-clear': function () {
+      act('plan-consoles-clear', function () { return call('planClearConsole', { all: true }); }, function (r) { state.plan = r.plan; state.planRuns = {}; state.planRunsAsked = {}; say('Every console of the plan is empty.'); });
     },
     'plan-stop': function (el) {
       var key = el.getAttribute('data-run');

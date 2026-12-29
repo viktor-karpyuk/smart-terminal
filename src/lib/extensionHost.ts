@@ -221,7 +221,7 @@ const REVIEW_WRITE = [
   'setWorkshopBrief', 'setFixDepth', 'setFixPresets', 'addWorkshopTask',
   'remind', 'sweepReminders', 'escalateNow', 'speak',
   'approve', 'unapprove', 'requestChanges', 'undoRequestChanges', 'decline', 'merge', 'cancelAutoMerge',
-  'planAdd', 'planRemove', 'planRetry', 'planSkip', 'planPause', 'planResume', 'planClear', 'planConfigure', 'planRelease', 'planDirect', 'planTask',
+  'planAdd', 'planRemove', 'planRetry', 'planSkip', 'planPause', 'planResume', 'planClear', 'planConfigure', 'planRelease', 'planDirect', 'planTask', 'planClearConsole', 'planCleanup',
 ] as const;
 // `terminal` opens the pull request's own session inside the panel, and `terminalAt` says which pull request the panel is showing.
 const REVIEW_APP = ['shell', 'ask', 'terminal', 'terminalAt'] as const;
@@ -1333,6 +1333,10 @@ export function needsConsent(name: string, args: Record<string, unknown>): strin
         : Array.isArray(args?.repos) && args.repos.length ? `every open pull request of ${args.repos.length} repositor${args.repos.length === 1 ? 'y' : 'ies'}, and the ones opened later`
           : `${count} pull request${count === 1 ? '' : 's'}`;
       return `Put ${what} in the autonomous plan?\n\nThe Code Reviewer reviews each one, publishes its findings, fixes them, pushes the fixes to the branch, brings it up to date, waits for the build and merges it — in order, with nobody pressing anything. It stops and asks when a gate it cannot pass by itself stands.`;
+    }
+    if (name === 'review.planCleanup') {
+      const which = args?.all ? `every finished pull request of the plan (${String(args?.count ?? 'all')})` : `pull request${pr}${repo}`;
+      return `Clean up ${which} from this computer?\n\nIts fix workshop (the clone and its worktree), the copy its conflicts were resolved in, the Claude sessions its reviews and fixes ran as, its jobs and its console are deleted for good. What is on the forge stays, and so do its reviews and costs in the history.`;
     }
     if (name === 'review.push') {
       return `Push ${String(args?.count ?? 'the')} commit(s) to origin/${String(args?.branch ?? '?')}?\n\nEverybody who pulls the branch gets them. It is never forced: if the remote moved, git refuses.`;

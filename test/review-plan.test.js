@@ -124,6 +124,11 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
       },
     },
     updateBranch: async () => ({ message: 'updated' }),
+    cleanupPr: async (repoId, prId) => {
+      if (pr(prId)?.state === 'OPEN') throw new Error(`PR #${prId} is still open`);
+      calls.push(`cleanup ${prId}`);
+      return { workshop: true, conflicts: false, sessions: 3, jobs: 1 };
+    },
     fixBuild: async () => ({ finding: { id: 'build' } }),
     afterPush: () => {},
   };
@@ -424,4 +429,43 @@ test('the plan\'s search finds open pull requests not in it, by number, words an
   assert.deepEqual(w.plan.candidates({ q: 'luis' }).prs.map((one) => one.prId).sort(), [12, 13]);
   assert.match(w.plan.candidates({ q: 'spike' }).prs[0].skip, /DO NOT MERGE/);
   assert.equal(w.plan.candidates({ q: '' }).total, 3);
+});
+
+test('a console can be emptied, one or all, and goes with its pull request', async () => {
+  const w = world();
+  w.addPr(1);
+  w.addPr(2);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  w.plan.pause();
+  w.plan.direct({ key: 'r1#1', text: 'Keep the API.' });
+  for (const prId of [1, 2]) w.plan.onActivity({ kind: 'fix', repoId: 'r1', prId, lines: ['work'], done: true });
+  w.plan.clearConsole({ key: 'r1#1' });
+  assert.deepEqual(w.plan.console({ key: 'r1#1' }).runs, []);
+  assert.deepEqual(w.plan.item('r1#1').log.map((one) => one.text), ['Console cleared.']);
+  // What it was told stays: it is how it goes on, not what it shows.
+  assert.equal(w.plan.item('r1#1').directives.length, 1);
+  assert.equal(w.plan.console({ key: 'r1#2' }).runs.length, 1);
+  w.plan.remove({ key: 'r1#2' });
+  assert.equal(w.prefs['autopilot.runs:r1#2'], undefined);
+  w.plan.onActivity({ kind: 'fix', repoId: 'r1', prId: 1, lines: ['more'], done: true });
+  w.plan.clearConsoles();
+  assert.deepEqual(w.plan.console({ key: 'r1#1' }).runs, []);
+});
+
+test('only finished pull requests are cleaned up, and they leave the plan for good', async () => {
+  const w = world();
+  w.addPr(1);
+  w.addPr(2);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  await w.settle();
+  w.addPr(3);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 3 }] });
+  w.plan.pause();
+  await assert.rejects(() => w.plan.cleanup({ key: 'r1#3' }), /still in the works/);
+  const out = await w.plan.cleanup({ all: true });
+  assert.equal(out.prs, 2);
+  assert.equal(out.sessions, 6);
+  assert.deepEqual(w.calls.filter((call) => call.startsWith('cleanup')), ['cleanup 1', 'cleanup 2']);
+  assert.deepEqual(w.plan.plan.items.map((item) => item.prId), [3]);
+  assert.ok(w.plan.plan.removed.includes('r1#1'));
 });
