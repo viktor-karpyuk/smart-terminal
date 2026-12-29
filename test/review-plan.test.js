@@ -10,7 +10,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { ReviewPlan } = require('../electron/review-plan');
 
-function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {}, approvals = {} } = {}) {
+function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {}, approvals = {}, resolutions = {} } = {}) {
   const prefs = {};
   const repos = new Map([['r1', { id: 'r1', name: 'shop', fixMode: 'MANUAL', skipDrafts: true, skipTitles: 'DO NOT MERGE' }]]);
   const prs = new Map();
@@ -102,10 +102,26 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
   };
   const service = {
     prView: (repoId, prId) => ({ mergeGate: gate[prId] ?? null, mergeHold: null, mergeRefusal: null }),
-    fixAndMaybeMerge: async (repoId, prId) => {
-      calls.push(`resolve ${prId}`);
-      pr(prId).headSha = `${pr(prId).headSha}m`;
-      return '1 conflicting file resolved and pushed';
+    // `resolutions[pr]`: what each resolve answers in turn — 'ok', 'check' (its check fails) or 'side' (a file with no side chosen).
+    conflicts: {
+      state: () => null,
+      analyze: async () => ({ state: 'PROPOSED' }),
+      resolve: async (repoId, prId, { note = '' } = {}) => {
+        notes.push(`resolve note: ${note}`);
+        const next = (resolutions[prId] ?? []).shift() ?? 'ok';
+        calls.push(`resolve ${prId} ${next}`);
+        if (next === 'side') throw new Error('logo.png (binary) cannot be merged line by line, and no side was chosen.');
+        return next === 'check' ? { state: 'RESOLVED', sha: 's1', check: { state: 'FAILED' } } : { state: 'RESOLVED', sha: 's2', check: { state: 'PASSED' } };
+      },
+      push: async (repoId, prId) => {
+        calls.push(`push merge ${prId}`);
+        pr(prId).headSha = `${pr(prId).headSha}m`;
+      },
+      renumber: async (repoId, prId) => {
+        calls.push(`renumber ${prId}`);
+        delete gate[prId];
+        return { state: 'RESOLVED', sha: 'r1' };
+      },
     },
     updateBranch: async () => ({ message: 'updated' }),
     fixBuild: async () => ({ finding: { id: 'build' } }),
@@ -188,13 +204,13 @@ test('a person who asked for changes stops it, and the rest go on', async () => 
 });
 
 test('a gate it cannot pass by itself is said, not merged over', async () => {
-  const w = world({ gate: { 1: { source: 'migrations', message: 'V12 is taken twice.', held: true } } });
+  const w = world({ gate: { 1: { source: 'hold', message: 'Blocked by branch protection.', held: true } } });
   w.addPr(1);
   await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
   assert.ok(!w.calls.includes('merge 1'));
   assert.equal(w.plan.item('r1#1').state, 'needs-you');
-  assert.equal(w.plan.item('r1#1').why, 'V12 is taken twice.');
+  assert.equal(w.plan.item('r1#1').why, 'Blocked by branch protection.');
 });
 
 test('conflicts are resolved before the build and the merge', async () => {
@@ -202,7 +218,7 @@ test('conflicts are resolved before the build and the merge', async () => {
   w.addPr(1);
   await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
-  assert.deepEqual(w.calls, ['review 1', 'resolve 1', 'approve 1', 'merge 1']);
+  assert.deepEqual(w.calls, ['review 1', 'resolve 1 ok', 'push merge 1', 'approve 1', 'merge 1']);
 });
 
 test('a DO NOT MERGE pull request is left out, even when chosen', async () => {
@@ -359,4 +375,53 @@ test('a repository without any build is not kept waiting after a push', async ()
   await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle(3, 30 * 1000);
   assert.equal(w.plan.item('r1#1').state, 'merged');
+});
+
+test('conflicts are resolved on their own: a failing check and a file with no side are tried again', async () => {
+  const w = world({ conflicts: { 1: ['a.js', 'logo.png'] }, resolutions: { 1: ['side', 'check', 'ok'] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.deepEqual(w.calls, ['review 1', 'resolve 1 side', 'resolve 1 check', 'resolve 1 ok', 'push merge 1', 'approve 1', 'merge 1']);
+  // Each attempt is told how to choose a side, and what went wrong the time before.
+  const said = w.notes.filter((one) => one.startsWith('resolve note:'));
+  assert.ok(said.every((one) => /choose a side/.test(one)));
+  assert.match(said[1], /no side was chosen/);
+  assert.match(said[2], /check failed/);
+});
+
+test('conflicts that still fail after every attempt are left for a person, not pushed', async () => {
+  const w = world({ conflicts: { 1: ['a.js'] }, resolutions: { 1: ['check', 'check', 'check'] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.ok(!w.calls.includes('push merge 1'));
+  assert.ok(!w.calls.includes('merge 1'));
+  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+  assert.match(w.plan.item('r1#1').why, /could not be resolved in 3 attempt/);
+});
+
+test('a clashing migration number is renumbered and pushed, then it merges', async () => {
+  const w = world({ gate: { 1: { source: 'migrations', message: 'V12 is taken twice.', held: true } } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.ok(w.calls.indexOf('renumber 1') >= 0);
+  assert.ok(w.calls.indexOf('push merge 1') > w.calls.indexOf('renumber 1'));
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+});
+
+test('the plan\'s search finds open pull requests not in it, by number, words and author', async () => {
+  const w = world();
+  w.addPr(1, { title: 'Bank rules', author: 'ana' });
+  w.addPr(12, { title: 'Bank statements import', author: 'luis' });
+  w.addPr(13, { title: 'Clients list', author: 'luis' });
+  w.addPr(14, { title: 'DO NOT MERGE spike' });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.pause();
+  assert.deepEqual(w.plan.candidates({ q: 'bank' }).prs.map((one) => one.prId), [12]);
+  assert.deepEqual(w.plan.candidates({ q: '#13' }).prs.map((one) => one.prId), [13]);
+  assert.deepEqual(w.plan.candidates({ q: 'luis' }).prs.map((one) => one.prId).sort(), [12, 13]);
+  assert.match(w.plan.candidates({ q: 'spike' }).prs[0].skip, /DO NOT MERGE/);
+  assert.equal(w.plan.candidates({ q: '' }).total, 3);
 });

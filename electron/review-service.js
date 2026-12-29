@@ -2417,6 +2417,7 @@ class ReviewService {
       planDirect: (args) => s.plan.direct({ key: str(args.key, 'A pull request'), text: args.text }),
       planTask: (args) => s.plan.task({ key: str(args.key, 'A pull request'), text: args.text }),
       planConsole: (args) => s.plan.console({ key: str(args.key, 'A pull request') }),
+      planCandidates: (args) => s.plan.candidates({ q: String(args.q ?? '').slice(0, 200), limit: args.limit }),
       bus: () => ({ ok: true, ...s.bus.overview() }),
       fileText: async (args) => ({ ok: true, ...(await s.prFileText(str(args.repoId, 'A repository'), num(args.prId), str(args.file, 'A file'))) }),
       /** An answer in any thread of the PR, from the line it hangs on: someone else's comment or one of ours. */

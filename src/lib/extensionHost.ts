@@ -204,7 +204,7 @@ const REVIEW_READ = [
   'overview', 'dashboard', 'repos', 'repo', 'prs', 'pr', 'files', 'diff', 'commits', 'commitFiles', 'commitDiff',
   'guidelines', 'usage', 'activity', 'viewed', 'fileText', 'importInspect', 'models', 'depths', 'rerunCheck', 'followUpText', 'brief', 'paths', 'migrationInventory',
   'detectRemote', 'bus', 'forgejoCandidates', 'task',
-  'fixTimes', 'watchBudget', 'migrationClashes', 'previewFix', 'plan', 'planConsole',
+  'fixTimes', 'watchBudget', 'migrationClashes', 'previewFix', 'plan', 'planConsole', 'planCandidates',
 ] as const;
 const REVIEW_WRITE = [
   'pickFolder', 'saveRepo', 'testRepo', 'moveToForgejo', 'deleteRepo', 'hideRepo', 'saveSettings', 'saveGuideline', 'deleteGuideline',

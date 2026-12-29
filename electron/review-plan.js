@@ -43,7 +43,20 @@ const rules = require('./review-rules');
 const PREF = 'autopilot.plan';
 const TICK_MS = 20 * 1000;
 const LOG_KEEP = 40;
-const DEFAULTS = Object.freeze({ concurrency: 2, maxReviews: 3, budgetUsd: 30, buildFixes: 2, strategy: '' });
+const DEFAULTS = Object.freeze({ concurrency: 2, maxReviews: 3, budgetUsd: 30, buildFixes: 2, conflictTries: 3, strategy: '' });
+
+/**
+ * What a person would say in the note when a file cannot be merged line by
+ * line, said for them: the plan resolves conflicts on its own, so it chooses.
+ */
+const SIDES_RULE = [
+  'Resolve every conflict yourself; nobody is there to choose for you.',
+  'For a file that cannot be merged line by line (a binary, a submodule pointer, a file renamed differently on each side), choose a side rather than stopping:',
+  '- generated files, lock files, build output and submodule pointers: the target branch\'s version, unless this pull request exists to change exactly that file;',
+  '- a file this pull request added, or that is plainly what it is about: the branch\'s version;',
+  '- a file renamed differently on each side: the target branch\'s name, with the branch\'s changes carried into it.',
+  'Say for each such file which side you kept and why.',
+].join('\n');
 const ACTIVE = new Set(['queued', 'working', 'waiting']);
 const FINISHED = new Set(['merged', 'closed', 'skipped']);
 /** How often a repository of a plan that takes new pull requests has its list read, when nothing else reads it. */
@@ -337,6 +350,48 @@ class ReviewPlan {
     return added;
   }
 
+  /**
+   * Open pull requests that could go into the plan, for the plan's own search:
+   * every repository's, not in it yet, best matches first. `q` matches the
+   * title, the number (with or without #), the author, the branches and the
+   * repository's name; every word has to match. Read from what is stored —
+   * no call to any forge — so it can answer at every key pressed.
+   */
+  candidates({ q = '', limit = 40 } = {}) {
+    const words = String(q ?? '').toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
+    const found = [];
+    for (const repo of this.store.repos({ withHidden: false })) {
+      if (repo.movedTo) continue;
+      for (const pr of this.store.prs(repo.id, { states: ['OPEN'] })) {
+        if (this.item(keyOf(repo.id, pr.id))) continue;
+        const text = ` ${pr.id} ${pr.title ?? ''} ${pr.author ?? ''} ${pr.sourceBranch ?? ''} ${pr.targetBranch ?? ''} ${repo.name} `.toLowerCase();
+        // "#12" is the number 12, as a whole; anything else matches anywhere.
+        if (!words.every((word) => (/^#\d+$/.test(word) ? text.startsWith(` ${word.slice(1)} `) : text.includes(word)))) continue;
+        const title = String(pr.title ?? '').toLowerCase();
+        // An exact number first, then title matches, then the newest.
+        const score = (words.some((word) => word.replace(/^#/, '') === String(pr.id)) ? 100 : 0) + words.filter((word) => title.includes(word)).length * 10;
+        const after = (this.engine.orderOf?.(repo.id, pr.id) ?? []).filter((one) => one.why === 'built').map((one) => one.prId);
+        found.push({
+          key: keyOf(repo.id, pr.id),
+          repoId: repo.id,
+          repoName: repo.name,
+          prId: pr.id,
+          title: pr.title ?? '',
+          author: pr.author ?? '',
+          sourceBranch: pr.sourceBranch ?? '',
+          targetBranch: pr.targetBranch ?? '',
+          createdOn: pr.createdOn ?? null,
+          skip: rules.skipReason(repo, pr),
+          builtOn: after,
+          score,
+        });
+      }
+    }
+    found.sort((a, b) => b.score - a.score || String(b.createdOn ?? '').localeCompare(String(a.createdOn ?? '')) || b.prId - a.prId);
+    const most = Math.min(100, Math.max(1, Number(limit) || 40));
+    return { ok: true, total: found.length, prs: found.slice(0, most).map(({ score, ...one }) => one) };
+  }
+
   remove({ key }) {
     const item = this.item(String(key ?? ''));
     if (!item) throw new Error('That pull request is not in the plan.');
@@ -477,6 +532,7 @@ class ReviewPlan {
     if (input.concurrency !== undefined) s.concurrency = clampInt(input.concurrency, 1, 6, DEFAULTS.concurrency);
     if (input.maxReviews !== undefined) s.maxReviews = clampInt(input.maxReviews, 1, 10, DEFAULTS.maxReviews);
     if (input.buildFixes !== undefined) s.buildFixes = clampInt(input.buildFixes, 0, 5, DEFAULTS.buildFixes);
+    if (input.conflictTries !== undefined) s.conflictTries = clampInt(input.conflictTries, 1, 5, DEFAULTS.conflictTries);
     if (input.budgetUsd !== undefined) {
       const usd = Number(input.budgetUsd);
       s.budgetUsd = Number.isFinite(usd) && usd >= 0 ? Math.round(usd * 100) / 100 : DEFAULTS.budgetUsd;
@@ -880,10 +936,10 @@ class ReviewPlan {
     const paths = await this.engine.checkConflicts(item.repoId, item.prId, { fetch: true }).catch(() => null);
     if (paths === null) return { wait: 60 * 1000, why: 'Its conflicts could not be checked (the fetch failed); trying again in a minute.' };
     if (paths.length) {
-      const done = await this.service.fixAndMaybeMerge(item.repoId, item.prId, { merge: false, note: this.noteFor(item) });
+      const done = await this.resolveConflicts(item, paths.length);
       await this.engine.loadPr(item.repoId, item.prId).catch(() => null);
       this.ownHead(item);
-      return { next: 'build', said: `Conflicts: ${done}.` };
+      return { next: 'build', said: done };
     }
     const hold = this.engine.mergeHold(item.repoId, item.prId);
     if (hold?.reason === 'behind') {
@@ -939,7 +995,7 @@ class ReviewPlan {
       case 'forge-conflicts':
         return { next: 'update' };
       case 'migrations':
-        return { stop: gate.message };
+        return this.renumber(item, gate.message);
       case 'hold':
         if (reason === 'checks-pending' || reason === 'checks-failed') return { next: 'build' };
         if (reason === 'behind') return { next: 'update' };
@@ -966,6 +1022,66 @@ class ReviewPlan {
       default:
         return { stop: gate.message };
     }
+  }
+
+  /**
+   * Its conflicts, resolved and pushed with nobody asked: read afresh, resolved
+   * by Claude in a copy, the repository's check run, and resolved again with
+   * what the check said, up to `conflictTries` times. A file that cannot be
+   * merged line by line (a binary, a submodule, one renamed differently on
+   * each side) gets its side from the rule below, the way a person's note
+   * would give it. Nothing is pushed that the check refuses.
+   */
+  async resolveConflicts(item, count) {
+    const c = this.service.conflicts;
+    const tries = clampInt(this.plan.settings.conflictTries, 1, 5, DEFAULTS.conflictTries);
+    const pr = this.engine.prOrThrow(item.repoId, item.prId);
+    let job = c.state(item.repoId, item.prId);
+    const current = job && ['PROPOSED', 'RESOLVED'].includes(job.state) && job.head === pr.headSha;
+    if (!current) job = await c.analyze(item.repoId, item.prId);
+    if (job?.state === 'CLEAN') return 'Its conflicts went away: it merges cleanly now.';
+    const failing = (one) => one?.check && ['FAILED', 'TIMEOUT'].includes(one.check.state);
+    let last = null;
+    for (let attempt = 1; attempt <= tries; attempt += 1) {
+      if (job?.state === 'RESOLVED' && !failing(job)) break;
+      const note = [this.noteFor(item), SIDES_RULE, last ? `The previous attempt did not get through: ${last}` : ''].filter(Boolean).join('\n\n');
+      try {
+        job = await c.resolve(item.repoId, item.prId, { note });
+        last = failing(job) ? `the repository's check ${job.check.state === 'TIMEOUT' ? 'timed out' : 'failed'} on the resolution` : null;
+      } catch (error) {
+        last = String(error?.message ?? error).slice(0, 600);
+        if (/cancel/i.test(last)) throw error;
+      }
+      this.log(item, `Resolving ${count} conflicting file(s), attempt ${attempt} of ${tries}${last ? `: ${last.slice(0, 160)}` : ': done.'}`);
+      this.save();
+    }
+    if (job?.state !== 'RESOLVED' || failing(job)) {
+      throw new Error(`Its conflicts could not be resolved in ${tries} attempt(s)${last ? `: ${last}` : ''}. The last resolution waits on the pull request, not pushed; tell it how, or resolve it there.`);
+    }
+    await c.push(item.repoId, item.prId, { sha: job.sha });
+    return `Resolved ${count} conflicting file(s) and pushed the merge.`;
+  }
+
+  /**
+   * A migration number another branch or the target took first: renumbered on
+   * this branch with the repository's own plan, checked and pushed, as
+   * "Renumber" does by hand. Once; a second clash is a person's.
+   */
+  async renumber(item, said) {
+    if (item.renumbered) return { stop: said };
+    item.renumbered = true;
+    const c = this.service.conflicts;
+    let job;
+    try {
+      job = await c.renumber(item.repoId, item.prId);
+    } catch (error) {
+      return { stop: `${said} Renumbering it failed: ${String(error?.message ?? error).slice(0, 300)}` };
+    }
+    if (job?.state !== 'RESOLVED' || !job.sha) return { stop: `${said} Renumbering it did not finish${job?.error ? `: ${String(job.error).slice(0, 300)}` : '.'}` };
+    await c.push(item.repoId, item.prId, { sha: job.sha });
+    await this.engine.loadPr(item.repoId, item.prId).catch(() => null);
+    this.ownHead(item);
+    return { next: 'build', said: 'A migration number clashed: renumbered on the branch and pushed.' };
   }
 
   /** The branch's head as one of the plan's own pushes left it: commits nobody else wrote. */
