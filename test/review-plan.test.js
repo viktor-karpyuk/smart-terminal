@@ -830,3 +830,34 @@ test('stuck: a session that says it needs a person, or never finishes, hands it 
   assert.equal(w.plan.item('r1#2').state, 'needs-you');
   assert.match(w.plan.item('r1#2').why, /did not finish/);
 });
+
+test('stuck: comments the session finds already settled are closed on its word, not handed to a person', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-resolve-'));
+  fs.mkdirSync(path.join(dir, '.git'));
+  const gate = { 1: { source: 'review', message: 'No new commits since the review.', held: false } };
+  const w = world({ gate });
+  w.plan.emit = () => {};
+  w.plan.fixer.dirFor = () => dir;
+  w.plan.fixer.autoSkip = () => 'tried twice';
+  w.addPr(1);
+  w.findings.push({ id: 'f77', prId: 1, publishedId: 'c77', title: 'SUM(d.amount) counts the whole sale' }, { id: 'f78', prId: 2, publishedId: 'c78', title: 'another PR' });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(4);
+  assert.equal(w.plan.item('r1#1').state, 'waiting');
+  const brief = w.plan.claimResolve({ key: 'r1#1' }).brief;
+  assert.match(brief, /\[f77\]/, 'the brief names each comment by id');
+  assert.match(brief, /"settled"/);
+  fs.writeFileSync(path.join(dir, '.git', 'plan-resolved.json'), JSON.stringify({ done: true, summary: 'Already fixed by 27dae02.', settled: [{ id: 'f77', fixed: true, commit: '27dae0233', why: 'Each use takes its amount from AppliedPromotion.of.' }, { id: 'f78', fixed: true }] }));
+  w.plan.tendResolvers();
+  assert.equal(w.findings[0].resolution, 'RESOLVED');
+  assert.match(w.findings[0].resolutionNote, /AppliedPromotion\.of/);
+  assert.equal(w.findings[1].resolution, undefined, 'another pull request is not touched');
+  assert.equal(w.plan.item('r1#1').state, 'queued');
+  assert.match(w.plan.item('r1#1').log.at(-1).text, /1 comment\(s\) closed on its word/);
+  delete gate[1];
+  await w.settle(6);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+});
