@@ -1167,6 +1167,7 @@
   .plan-field input { width: 120px; }
   .plan-field select { width: 170px; }
   .plan-num { width: 64px; }
+  .plan-unlimited { display: inline-block; width: 120px; padding: 4px 0; color: var(--text); }
   .plan-scope { margin: 8px 0 12px; }
   .plan-scope summary { cursor: pointer; color: var(--text-dim); }
   .plan-steps { display: inline-flex; gap: 2px; flex-wrap: wrap; }
@@ -6683,7 +6684,7 @@
     var running = p.status === 'running';
     var html = '<div class="page plan"><div class="row"><h2 style="margin:0">Autonomous plan</h2>' +
       '<span class="chip ' + (running ? 'accent' : p.status === 'paused' ? 'mine' : '') + '">' + (running ? 'running' : p.status === 'paused' ? 'paused' : p.items.length ? 'done' : 'empty') + '</span>' +
-      '<span class="spacer"></span><span class="faint">' + money(p.spentUsd || 0) + (s.budgetUsd ? ' of ' + money(s.budgetUsd) : '') + ' spent</span> ' +
+      '<span class="spacer"></span><span class="faint">' + money(p.spentUsd || 0) + (s.budgetUsd ? ' of ' + money(s.budgetUsd) : '') + ' spent' + (s.budgetUsd ? '' : ' · no limit') + '</span> ' +
       (running ? '<button class="btn small" data-act="plan-pause"' + busyAttr('plan-pause') + '>Pause</button>' : p.items.length ? '<button class="btn small go" data-act="plan-resume"' + busyAttr('plan-resume') + '>Resume</button>' : '') +
       '</div>';
     html += '<p class="dim" style="margin-top:6px">Each pull request in the plan is reviewed, its findings published and fixed, the fixes pushed and verified, the fixes\' delta reviewed again while reviews are left, then brought up to date with its target, its build waited for, and merged — in merge order, one merge at a time per repository, through the same gate as the board. It stops and asks when that gate stands and it cannot pass it by itself; the others go on.</p>';
@@ -6696,7 +6697,11 @@
       planField('Reviews per pull request', 'maxReviews', s.maxReviews, 1, 10, 'The first review, then one of each round of fixes while any are left. With 2: review, fix, review the delta, fix, merge.') +
       planField('At once', 'concurrency', s.concurrency, 1, 6, 'How many pull requests move at the same time. Merges of one repository still go one by one.') +
       planField('Build fix attempts', 'buildFixes', s.buildFixes, 0, 5, 'How many times a red build is handed to the workshop before the plan asks you.') +
-      '<label class="plan-field" title="The plan pauses when its reviews and fixes have cost this much. 0 is no limit.">Budget (USD)<input type="number" min="0" step="5" data-act-change="plan-set" data-field="budgetUsd" value="' + esc(s.budgetUsd) + '"></label>' +
+      '<div class="plan-field" title="The plan pauses when its reviews and fixes have cost this much. Without a limit it never pauses for money.">Budget (USD)' +
+        '<span class="row" style="gap:8px">' +
+          (s.budgetUsd ? '<input type="number" min="1" step="5" data-act-change="plan-set" data-field="budgetUsd" value="' + esc(s.budgetUsd) + '">' : '<span class="plan-unlimited">no limit</span>') +
+          '<label class="row" style="gap:4px;cursor:pointer;color:var(--text-dim)"><input type="checkbox" data-act-change="plan-set" data-field="budgetNone"' + (s.budgetUsd ? '' : ' checked') + '> No limit</label>' +
+        '</span></div>' +
       '<label class="plan-field">Merge as<select data-act-change="plan-set" data-field="strategy">' +
         [['', 'the last one used'], ['MERGE_COMMIT', 'merge commit'], ['SQUASH', 'squash'], ['FAST_FORWARD', 'fast-forward']].map(function (o) { return '<option value="' + o[0] + '"' + (String(s.strategy || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('') +
       '</select></label></div>';
@@ -8834,6 +8839,11 @@
         if (el.value.trim() === '') delete reviews[el.getAttribute('data-repo')]; else reviews[el.getAttribute('data-repo')] = el.value.trim();
         change.repoReviews = reviews;
       } else if (field === 'scopeAll') change.scopeAll = el.checked;
+      // Unticked, it comes back with the last limit it had, or the usual thirty.
+      else if (field === 'budgetNone') {
+        if (el.checked) { state.planBudgetWas = state.plan && state.plan.settings.budgetUsd || state.planBudgetWas; change.budgetUsd = 0; }
+        else change.budgetUsd = state.planBudgetWas || 30;
+      }
       else if (field === 'scopeRepo') {
         var repos = (state.plan && state.plan.scope.repos || []).filter(function (id) { return id !== el.getAttribute('data-repo'); });
         if (el.checked) repos.push(el.getAttribute('data-repo'));

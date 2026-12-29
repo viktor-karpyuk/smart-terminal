@@ -314,3 +314,14 @@ test('a task written into the plan is fixed and pushed before the merge', async 
   assert.ok(fix < w.calls.indexOf('push 1'));
   assert.ok(w.calls.indexOf('push 1') < w.calls.indexOf('merge 1'));
 });
+
+test('without a budget the plan never pauses for money', async () => {
+  const w = world({ found: { 1: [3] } });
+  w.addPr(1);
+  w.plan.configure({ budgetUsd: 0 });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.equal(w.plan.plan.settings.budgetUsd, 0);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+  assert.ok(!w.notes.some((note) => /budget/.test(note)));
+});
