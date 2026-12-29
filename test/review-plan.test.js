@@ -674,7 +674,8 @@ test('a repository in the plan without a migrations folder gets the ones its tar
     run: async (dir, args) => (args[0] === 'remote' ? { ok: true, stdout: 'origin\n' } : {
       ok: true,
       stdout: ['app/src/main/resources/db/migration/V0001__init.sql', 'app/src/main/resources/db/migration/V0002__more.sql',
-        'app/src/test/resources/db/migration/V0001__fixture.sql', 'app/src/test/resources/db/migration/V0002__fixture.sql', 'README.md'].join('\n'),
+        'app/src/test/resources/db/migration/V0001__fixture.sql', 'app/src/test/resources/db/migration/V0002__fixture.sql',
+        'app/src/main/resources/db/testMigrations/V0001__t.sql', 'app/src/main/resources/db/testMigrations/V0002__t.sql', 'README.md'].join('\n'),
     }),
   };
   let checked = 0;

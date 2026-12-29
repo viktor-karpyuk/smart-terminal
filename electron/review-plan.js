@@ -674,7 +674,8 @@ class ReviewPlan {
       if (folder) counts.set(folder, (counts.get(folder) ?? 0) + 1);
     }
     // Folders of test fixtures or samples are not where the application's migrations live.
-    const folders = [...counts].filter(([folder, n]) => n >= 2 && !/(^|\/)(test|tests|fixtures?|samples?|examples?)(\/|$)/i.test(folder)).map(([folder]) => folder).sort();
+    // Folders of tests, fixtures or samples (`src/test/…`, `db/testMigrations`) are not where the application's migrations live.
+    const folders = [...counts].filter(([folder, n]) => n >= 2 && !/(^|\/)[^/]*(test|fixture|sample|example)[^/]*(\/|$)/i.test(folder)).map(([folder]) => folder).sort();
     if (!folders.length) return null;
     this.store.run('UPDATE cr_repo SET migrations_path = ? WHERE id = ?', folders.join('\n'), repoId);
     for (const item of this.plan.items) if (item.repoId === repoId && !FINISHED.has(item.state)) this.log(item, `Migrations found in ${folders.join(', ')}: their numbers are watched, and set at each turn.`);
