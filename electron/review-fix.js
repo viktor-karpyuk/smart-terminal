@@ -1339,7 +1339,7 @@ class FixEngine {
    * Told apart from a fix that ran and failed by whether it got a row.
    * `before(findingId)` may answer a reason not to go on (automatic mode's limits).
    */
-  async fixAll(findingIds, { automatic = false, before = null } = {}) {
+  async fixAll(findingIds, { automatic = false, before = null, note = '' } = {}) {
     let committed = 0;
     let tried = 0;
     const errors = [];
@@ -1353,7 +1353,7 @@ class FixEngine {
       }
       const rows = this.store.fixesForFinding(findingId).length;
       try {
-        const row = await this.fix(findingId, { automatic });
+        const row = await this.fix(findingId, { automatic, ...(note ? { note } : {}) });
         if (row) tried++;
         if (row?.sha) committed++;
         done.push(findingId);

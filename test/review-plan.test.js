@@ -1,0 +1,499 @@
+'use strict';
+
+/**
+ * The autonomous plan, against a forge, a workshop and a reviewer that are all
+ * a few maps: what is checked is the order of the steps, how many reviews a
+ * pull request gets, and where the plan stops and asks.
+ */
+
+const test = require('node:test');
+const assert = require('node:assert');
+const { ReviewPlan } = require('../electron/review-plan');
+
+function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {}, approvals = {}, resolutions = {} } = {}) {
+  const prefs = {};
+  const repos = new Map([['r1', { id: 'r1', name: 'shop', fixMode: 'MANUAL', skipDrafts: true, skipTitles: 'DO NOT MERGE' }]]);
+  const prs = new Map();
+  const reviews = [];
+  const findings = [];
+  const fixes = [];
+  const calls = [];
+  let seq = 0;
+  let clock = Date.parse('2026-12-29T10:00:00Z');
+  const iso = () => new Date(clock).toISOString();
+  const key = (repoId, prId) => `${repoId}#${Number(prId)}`;
+  const addPr = (prId, extra = {}) => prs.set(key('r1', prId), { id: prId, repoId: 'r1', state: 'OPEN', headSha: `h${prId}a`, title: `PR ${prId}`, sourceBranch: `b${prId}`, targetBranch: 'develop', author: 'ana', ...extra });
+  const pr = (prId) => prs.get(key('r1', prId));
+
+  const store = {
+    pref: (k, fallback) => (k in prefs ? prefs[k] : fallback),
+    setPref: (k, v) => { prefs[k] = v; },
+    repo: (id) => repos.get(id) ?? null,
+    repos: () => [...repos.values()],
+    pr: (repoId, prId) => prs.get(key(repoId, prId)) ?? null,
+    prs: (repoId) => [...prs.values()].filter((one) => one.repoId === repoId),
+    reviewsFor: (repoId, prId) => reviews.filter((one) => one.prId === Number(prId)),
+    fixesForPr: (repoId, prId) => fixes.filter((one) => one.prId === Number(prId)),
+    doneForHead: (repoId, prId, head) => reviews.find((one) => one.prId === Number(prId) && one.headSha === head) ?? null,
+    latestDone: (repoId, prId) => reviews.filter((one) => one.prId === Number(prId)).at(-1) ?? null,
+    findingsForReview: (id) => findings.filter((one) => one.reviewId === id),
+    findingsForPr: (repoId, prId) => findings.filter((one) => one.prId === Number(prId)),
+    pendingReturn: (repoId, prId) => fixes.filter((one) => one.prId === Number(prId) && !one.returnedAt),
+    approvals: (repoId, prId) => approvals[prId] ?? [],
+  };
+  const engine = {
+    requireRepo: (id) => repos.get(id),
+    prOrThrow: (repoId, prId) => pr(prId),
+    loadPr: async () => null,
+    refreshPrs: async () => null,
+    review: async (repoId, prId) => {
+      calls.push(`review ${prId}`);
+      const id = `rv${++seq}`;
+      reviews.push({ id, prId: Number(prId), headSha: pr(prId).headSha, status: 'DONE', costUsd: 0.5, createdAt: iso() });
+      const n = (found[prId] ?? []).shift() ?? 0;
+      for (let i = 0; i < n; i += 1) findings.push({ id: `f${++seq}`, reviewId: id, prId: Number(prId), title: `thing ${i}` });
+      return { ok: true, review: { id } };
+    },
+    publishAll: async (repoId, prId) => {
+      let published = 0;
+      for (const one of findings) if (one.prId === Number(prId) && !one.publishedId) { one.publishedId = `c${one.id}`; published += 1; }
+      if (published) calls.push(`publish ${prId} ${published}`);
+      return { ok: true, published, errors: [] };
+    },
+    verify: async () => { throw new Error('Nothing left to verify: the published comments already have a verdict or are closed.'); },
+    // `order[pr]`: the ones it goes after, as numbers (same lines) or as { prId, why: 'built' } (its branch was cut from that one).
+    orderOf: (repoId, prId) => (order[prId] ?? []).map((other) => (typeof other === 'object' ? other : { prId: other, why: 'clash' }))
+      .filter((other) => pr(other.prId)?.state === 'OPEN').map((other) => ({ prId: other.prId, title: '', why: other.why })),
+    checkConflicts: async (repoId, prId) => (conflicts[prId] ? conflicts[prId].splice(0) : []),
+    mergeHold: () => null,
+    readChecks: async (repoId, prId) => ({ state: (checks[prId] ?? []).shift() ?? 'SUCCESS', failed: [] }),
+    stance: async (repoId, prId) => { calls.push(`approve ${prId}`); },
+    merge: async (repoId, prId) => {
+      calls.push(`merge ${prId}`);
+      pr(prId).state = 'MERGED';
+      return { ok: true };
+    },
+  };
+  const fixer = {
+    running: () => [],
+    autoSkip: () => null,
+    fixAll: async (ids, { note = '' } = {}) => {
+      calls.push(`fix ${ids.length}${note ? ` (${note.split('\n').pop()})` : ''}`);
+      for (const id of ids) {
+        const one = findings.find((f) => f.id === id);
+        one.resolution = 'RESOLVED';
+        one.closedAt = iso();
+        fixes.push({ id: `x${++seq}`, findingId: id, prId: one.prId, costUsd: 0.25, createdAt: iso() });
+      }
+      return { committed: ids.length, tried: ids.length, errors: [], stopped: null, done: ids };
+    },
+    giveBack: async (repoId, prId) => {
+      calls.push(`push ${prId}`);
+      for (const one of fixes) if (one.prId === Number(prId)) one.returnedAt = iso();
+      pr(prId).headSha = `${pr(prId).headSha}+`;
+      return { ok: true };
+    },
+    fix: async () => null,
+    addTask: (repoId, prId, { text }) => {
+      const one = { id: `t${++seq}`, reviewId: null, prId: Number(prId), title: text, askedBy: 'you' };
+      findings.push(one);
+      return one;
+    },
+  };
+  const service = {
+    prView: (repoId, prId) => ({ mergeGate: gate[prId] ?? null, mergeHold: null, mergeRefusal: null }),
+    // `resolutions[pr]`: what each resolve answers in turn — 'ok', 'check' (its check fails) or 'side' (a file with no side chosen).
+    conflicts: {
+      state: () => null,
+      analyze: async () => ({ state: 'PROPOSED' }),
+      resolve: async (repoId, prId, { note = '' } = {}) => {
+        notes.push(`resolve note: ${note}`);
+        const next = (resolutions[prId] ?? []).shift() ?? 'ok';
+        calls.push(`resolve ${prId} ${next}`);
+        if (next === 'side') throw new Error('logo.png (binary) cannot be merged line by line, and no side was chosen.');
+        return next === 'check' ? { state: 'RESOLVED', sha: 's1', check: { state: 'FAILED' } } : { state: 'RESOLVED', sha: 's2', check: { state: 'PASSED' } };
+      },
+      push: async (repoId, prId) => {
+        calls.push(`push merge ${prId}`);
+        pr(prId).headSha = `${pr(prId).headSha}m`;
+      },
+      renumber: async (repoId, prId) => {
+        calls.push(`renumber ${prId}`);
+        delete gate[prId];
+        return { state: 'RESOLVED', sha: 'r1' };
+      },
+    },
+    updateBranch: async () => ({ message: 'updated' }),
+    cleanupPr: async (repoId, prId) => {
+      if (pr(prId)?.state === 'OPEN') throw new Error(`PR #${prId} is still open`);
+      calls.push(`cleanup ${prId}`);
+      return { workshop: true, conflicts: false, sessions: 3, jobs: 1 };
+    },
+    fixBuild: async () => ({ finding: { id: 'build' } }),
+    afterPush: () => {},
+  };
+  const notes = [];
+  const plan = new ReviewPlan({ service, store, engine, fixer, notify: (title, body) => notes.push(`${title}: ${body}`), setTimer: () => null, clearTimer: () => {}, now: () => clock });
+  /** Ticks, finishing every step started, ten minutes apart, until nothing moves any more. */
+  const settle = async (rounds = 40, every = 10 * 60 * 1000) => {
+    for (let i = 0; i < rounds; i += 1) {
+      await plan.tick();
+      for (let spin = 0; spin < 50 && plan.running.size; spin += 1) await new Promise((resolve) => setImmediate(resolve));
+      clock += every;
+    }
+  };
+  return { plan, store, prs, pr, addPr, calls, notes, settle, checks, findings, prefs, repos, reload: () => new ReviewPlan({ service, store, engine, fixer, setTimer: () => null, clearTimer: () => {}, now: () => clock }) };
+}
+
+test('two reviews per pull request: review, fix, review the delta, fix, then merge', async () => {
+  const w = world({ found: { 1: [5, 2, 9] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.configure({ maxReviews: 2 });
+  await w.settle();
+  assert.deepEqual(w.calls, ['review 1', 'publish 1 5', 'fix 5', 'push 1', 'review 1', 'publish 1 2', 'fix 2', 'push 1', 'approve 1', 'merge 1']);
+  const item = w.plan.item('r1#1');
+  assert.equal(item.state, 'merged');
+  assert.equal(item.reviews, 2);
+  // Two reviews at $0.50 and seven fixes at $0.25.
+  assert.equal(w.plan.summary().spentUsd, 2.75);
+});
+
+test('one review per pull request: the fixes go to the merge unreviewed', async () => {
+  const w = world({ found: { 1: [3, 4] } });
+  w.addPr(1);
+  w.plan.configure({ maxReviews: 1 });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.deepEqual(w.calls.filter((call) => call.startsWith('review')), ['review 1']);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+});
+
+test('a repository can have a number of reviews of its own', async () => {
+  const w = world({ found: { 1: [1, 1, 1, 1] } });
+  w.addPr(1);
+  w.plan.configure({ maxReviews: 1, repoReviews: { r1: 3 } });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.equal(w.calls.filter((call) => call.startsWith('review')).length, 3);
+});
+
+test('a review that finds nothing goes straight on to the merge', async () => {
+  const w = world({ found: { 1: [0] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.deepEqual(w.calls, ['review 1', 'approve 1', 'merge 1']);
+});
+
+test('merged in order: one that merges after another waits for it', async () => {
+  const w = world({ order: { 1: [2] } });
+  w.addPr(1);
+  w.addPr(2);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  await w.settle();
+  const merges = w.calls.filter((call) => call.startsWith('merge'));
+  assert.deepEqual(merges, ['merge 2', 'merge 1']);
+});
+
+test('a person who asked for changes stops it, and the rest go on', async () => {
+  const w = world({ approvals: { 1: [{ who: 'bob', byUs: false, state: 'CHANGES_REQUESTED' }] } });
+  w.addPr(1);
+  w.addPr(2);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  await w.settle();
+  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+  assert.match(w.plan.item('r1#1').why, /bob asked for changes/);
+  assert.equal(w.plan.item('r1#2').state, 'merged');
+  assert.ok(w.notes.some((note) => /PR #1 needs you/.test(note)));
+});
+
+test('a gate it cannot pass by itself is said, not merged over', async () => {
+  const w = world({ gate: { 1: { source: 'hold', message: 'Blocked by branch protection.', held: true } } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.ok(!w.calls.includes('merge 1'));
+  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+  assert.equal(w.plan.item('r1#1').why, 'Blocked by branch protection.');
+});
+
+test('conflicts are resolved before the build and the merge', async () => {
+  const w = world({ conflicts: { 1: ['a.js'] }, checks: { 1: ['PENDING', 'SUCCESS'] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.deepEqual(w.calls, ['review 1', 'resolve 1 ok', 'push merge 1', 'approve 1', 'merge 1']);
+});
+
+test('a DO NOT MERGE pull request is left out, even when chosen', async () => {
+  const w = world();
+  w.addPr(1, { title: 'DO NOT MERGE: spike' });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.equal(w.plan.item('r1#1').state, 'skipped');
+  assert.ok(!w.calls.some((call) => call.startsWith('merge')));
+});
+
+test('a repository in the plan brings its new pull requests in, but not one a person took out', async () => {
+  const w = world();
+  w.addPr(1);
+  await w.plan.add({ repos: ['r1'] });
+  w.plan.pause();
+  w.plan.remove({ key: 'r1#1' });
+  w.addPr(2);
+  w.plan.resume();
+  await w.settle(3);
+  assert.equal(w.plan.item('r1#1'), null);
+  assert.ok(w.plan.item('r1#2'));
+});
+
+test('commits that are not the plan\'s are reviewed even after its reviews are used up', async () => {
+  const w = world({ found: { 1: [0, 0] } });
+  w.addPr(1);
+  w.plan.configure({ maxReviews: 1 });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  // Held at the gate so a person can push before the merge.
+  w.plan.configure({});
+  w.plan.plan.status = 'paused';
+  const item = w.plan.item('r1#1');
+  Object.assign(item, { step: 'review', reviews: 1, ownHeads: [] });
+  w.pr(1).headSha = 'somebody-else';
+  w.plan.plan.status = 'running';
+  await w.settle();
+  assert.deepEqual(w.calls.filter((call) => call.startsWith('review')), ['review 1']);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+});
+
+test('a restart takes up the step that was running', async () => {
+  const w = world();
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  const saved = JSON.parse(w.prefs['autopilot.plan']);
+  saved.items[0].state = 'working';
+  saved.items[0].step = 'gate';
+  w.prefs['autopilot.plan'] = JSON.stringify(saved);
+  const again = w.reload();
+  again.start();
+  again.stop();
+  assert.equal(again.item('r1#1').state, 'queued');
+  assert.equal(again.item('r1#1').step, 'gate');
+});
+
+test('the plan pauses when its budget is spent', async () => {
+  const w = world({ found: { 1: [2] } });
+  w.addPr(1);
+  w.plan.configure({ budgetUsd: 0.4 });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.equal(w.plan.plan.status, 'paused');
+  assert.ok(!w.calls.includes('merge 1'));
+  assert.ok(w.notes.some((note) => /budget/.test(note)));
+});
+
+test('a pull request built on another brings that one into the plan, and merges after it', async () => {
+  const w = world({ order: { 2: [{ prId: 1, why: 'built' }] } });
+  w.addPr(1);
+  w.addPr(2);
+  const out = await w.plan.add({ prs: [{ repoId: 'r1', prId: 2 }] });
+  assert.equal(out.pulled, 1);
+  assert.equal(w.plan.item('r1#1').pulledBy, 2);
+  assert.deepEqual(w.plan.summary().items.map((item) => [item.prId, item.order]), [[1, 1], [2, 2]]);
+  await w.settle();
+  assert.deepEqual(w.calls.filter((call) => call.startsWith('merge')), ['merge 1', 'merge 2']);
+});
+
+test('the merge order is worked out before the start, chains included', async () => {
+  const w = world({ order: { 3: [2], 2: [{ prId: 1, why: 'built' }] } });
+  w.addPr(1);
+  w.addPr(2);
+  w.addPr(3);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 3 }, { repoId: 'r1', prId: 2 }] });
+  const items = w.plan.summary().items;
+  assert.deepEqual(items.map((item) => item.prId), [1, 2, 3]);
+  assert.deepEqual(items.find((item) => item.prId === 3).after, [{ prId: 2, why: 'clash' }]);
+});
+
+test('what the person says goes to the next fixes', async () => {
+  const w = world({ found: { 1: [2] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.direct({ key: 'r1#1', text: 'Keep the public API as it is.' });
+  await w.settle();
+  assert.ok(w.calls.includes('fix 2 (Keep the public API as it is.)'));
+  assert.ok(w.plan.item('r1#1').log.some((one) => one.text === 'You: Keep the public API as it is.'));
+});
+
+test('a task written into the plan is fixed and pushed before the merge', async () => {
+  const w = world({ found: { 1: [0] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.task({ key: 'r1#1', text: 'Rename total to amount' });
+  await w.settle();
+  const fix = w.calls.indexOf('fix 1');
+  assert.ok(fix >= 0, w.calls.join(', '));
+  assert.ok(fix < w.calls.indexOf('push 1'));
+  assert.ok(w.calls.indexOf('push 1') < w.calls.indexOf('merge 1'));
+});
+
+test('without a budget the plan never pauses for money', async () => {
+  const w = world({ found: { 1: [3] } });
+  w.addPr(1);
+  w.plan.configure({ budgetUsd: 0 });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.equal(w.plan.plan.settings.budgetUsd, 0);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+  assert.ok(!w.notes.some((note) => /budget/.test(note)));
+});
+
+test('a run that ends on a pull request of the plan stays in its console', async () => {
+  const w = world();
+  w.addPr(1);
+  w.addPr(9);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.onActivity({ key: 'fix:x', kind: 'fix', repoId: 'r1', prId: 1, startedAt: Date.now(), lines: ['Reading the finding…', 'Committed abc1234'], done: true });
+  // Not in the plan: not kept.
+  w.plan.onActivity({ key: 'fix:y', kind: 'fix', repoId: 'r1', prId: 9, lines: ['other'], done: true });
+  const out = w.plan.console({ key: 'r1#1' });
+  assert.equal(out.runs.length, 1);
+  assert.deepEqual(out.runs[0].lines, ['Reading the finding…', 'Committed abc1234']);
+  assert.equal(w.prefs['autopilot.runs:r1#9'], undefined);
+  // The plan itself does not carry them: it is sent whole at every step.
+  assert.ok(!JSON.stringify(w.plan.summary()).includes('Committed abc1234'));
+});
+
+test('after its own push, a pull request that had a build waits for the new one to show up', async () => {
+  const w = world({ conflicts: { 1: ['a.js'] }, checks: { 1: ['NONE', 'NONE', 'PENDING', 'SUCCESS'] } });
+  w.addPr(1, { checks: { state: 'SUCCESS' } });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  // A look every 30 seconds: the build of the resolution shows up a minute after the push, and passes.
+  await w.settle(40, 30 * 1000);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+  // Every answer was read before the merge: two "no checks yet", one "running", one "passed".
+  assert.deepEqual(w.checks[1], []);
+});
+
+test('a repository without any build is not kept waiting after a push', async () => {
+  const w = world({ conflicts: { 1: ['a.js'] }, checks: { 1: ['NONE'] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(3, 30 * 1000);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+});
+
+test('conflicts are resolved on their own: a failing check and a file with no side are tried again', async () => {
+  const w = world({ conflicts: { 1: ['a.js', 'logo.png'] }, resolutions: { 1: ['side', 'check', 'ok'] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.deepEqual(w.calls, ['review 1', 'resolve 1 side', 'resolve 1 check', 'resolve 1 ok', 'push merge 1', 'approve 1', 'merge 1']);
+  // Each attempt is told how to choose a side, and what went wrong the time before.
+  const said = w.notes.filter((one) => one.startsWith('resolve note:'));
+  assert.ok(said.every((one) => /choose a side/.test(one)));
+  assert.match(said[1], /no side was chosen/);
+  assert.match(said[2], /check failed/);
+});
+
+test('conflicts that still fail after every attempt are left for a person, not pushed', async () => {
+  const w = world({ conflicts: { 1: ['a.js'] }, resolutions: { 1: ['check', 'check', 'check'] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.ok(!w.calls.includes('push merge 1'));
+  assert.ok(!w.calls.includes('merge 1'));
+  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+  assert.match(w.plan.item('r1#1').why, /could not be resolved in 3 attempt/);
+});
+
+test('a clashing migration number is renumbered and pushed, then it merges', async () => {
+  const w = world({ gate: { 1: { source: 'migrations', message: 'V12 is taken twice.', held: true } } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.ok(w.calls.indexOf('renumber 1') >= 0);
+  assert.ok(w.calls.indexOf('push merge 1') > w.calls.indexOf('renumber 1'));
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+});
+
+test('the plan\'s search finds open pull requests not in it, by number, words and author', async () => {
+  const w = world();
+  w.addPr(1, { title: 'Bank rules', author: 'ana' });
+  w.addPr(12, { title: 'Bank statements import', author: 'luis' });
+  w.addPr(13, { title: 'Clients list', author: 'luis' });
+  w.addPr(14, { title: 'DO NOT MERGE spike' });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.pause();
+  assert.deepEqual(w.plan.candidates({ q: 'bank' }).prs.map((one) => one.prId), [12]);
+  assert.deepEqual(w.plan.candidates({ q: '#13' }).prs.map((one) => one.prId), [13]);
+  assert.deepEqual(w.plan.candidates({ q: 'luis' }).prs.map((one) => one.prId).sort(), [12, 13]);
+  assert.match(w.plan.candidates({ q: 'spike' }).prs[0].skip, /DO NOT MERGE/);
+  assert.equal(w.plan.candidates({ q: '' }).total, 3);
+});
+
+test('a console can be emptied, one or all, and goes with its pull request', async () => {
+  const w = world();
+  w.addPr(1);
+  w.addPr(2);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  w.plan.pause();
+  w.plan.direct({ key: 'r1#1', text: 'Keep the API.' });
+  for (const prId of [1, 2]) w.plan.onActivity({ kind: 'fix', repoId: 'r1', prId, lines: ['work'], done: true });
+  w.plan.clearConsole({ key: 'r1#1' });
+  assert.deepEqual(w.plan.console({ key: 'r1#1' }).runs, []);
+  assert.deepEqual(w.plan.item('r1#1').log.map((one) => one.text), ['Console cleared.']);
+  // What it was told stays: it is how it goes on, not what it shows.
+  assert.equal(w.plan.item('r1#1').directives.length, 1);
+  assert.equal(w.plan.console({ key: 'r1#2' }).runs.length, 1);
+  w.plan.remove({ key: 'r1#2' });
+  assert.equal(w.prefs['autopilot.runs:r1#2'], undefined);
+  w.plan.onActivity({ kind: 'fix', repoId: 'r1', prId: 1, lines: ['more'], done: true });
+  w.plan.clearConsoles();
+  assert.deepEqual(w.plan.console({ key: 'r1#1' }).runs, []);
+});
+
+test('only finished pull requests are cleaned up, and they leave the plan for good', async () => {
+  const w = world();
+  w.addPr(1);
+  w.addPr(2);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  await w.settle();
+  w.addPr(3);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 3 }] });
+  w.plan.pause();
+  await assert.rejects(() => w.plan.cleanup({ key: 'r1#3' }), /still in the works/);
+  const out = await w.plan.cleanup({ all: true });
+  assert.equal(out.prs, 2);
+  assert.equal(out.sessions, 6);
+  assert.deepEqual(w.calls.filter((call) => call.startsWith('cleanup')), ['cleanup 1', 'cleanup 2']);
+  assert.deepEqual(w.plan.plan.items.map((item) => item.prId), [3]);
+  assert.ok(w.plan.plan.removed.includes('r1#1'));
+});
+
+test('the order an author wrote in the title is followed, and brings the earlier ones in', async () => {
+  const w = world();
+  w.addPr(117);
+  w.addPr(118, { title: 'POS-616: vender por peso (mergear después de #117)' });
+  w.addPr(119, { title: 'POS-648: carnicería (mergear después de #118)' });
+  const out = await w.plan.add({ prs: [{ repoId: 'r1', prId: 119 }] });
+  assert.equal(out.pulled, 2);
+  assert.deepEqual(w.plan.summary().items.map((item) => item.prId), [117, 118, 119]);
+  await w.settle();
+  assert.deepEqual(w.calls.filter((call) => call.startsWith('merge')), ['merge 117', 'merge 118', 'merge 119']);
+});
+
+test('exclude: several out at once, a whole repository, or one kept from being brought in', async () => {
+  const w = world();
+  for (const id of [1, 2, 3, 4]) w.addPr(id);
+  await w.plan.add({ prs: [1, 2, 3].map((prId) => ({ repoId: 'r1', prId })) });
+  w.plan.pause();
+  assert.equal(w.plan.exclude({ keys: ['r1#1', 'r1#2'] }).removed, 2);
+  assert.deepEqual(w.plan.plan.items.map((item) => item.prId), [3]);
+  w.plan.exclude({ keys: ['r1#4'] });
+  assert.ok(w.plan.candidates({ q: '#4' }).prs[0].excluded);
+  await w.plan.add({ repos: ['r1'] });
+  assert.ok(!w.plan.item('r1#4'), 'an excluded one is not brought in by its repository');
+  w.plan.exclude({ repoId: 'r1' });
+  assert.equal(w.plan.plan.items.length, 0);
+  assert.deepEqual(w.plan.plan.scope.repos, []);
+});

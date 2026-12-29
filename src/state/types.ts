@@ -824,7 +824,7 @@ export interface SessionAnalysis {
  * terminal registry) into every compile of src/lib.
  */
 export interface ReviewerPlace {
-  view: 'dashboard' | 'repos' | 'prs' | 'pr' | 'migrations' | 'bus' | 'usage' | 'settings';
+  view: 'dashboard' | 'plan' | 'repos' | 'prs' | 'pr' | 'migrations' | 'bus' | 'usage' | 'settings';
   repoId?: string | null;
   /** With `pr`: which pull request, opened in a tab of its own. */
   prId?: number | null;

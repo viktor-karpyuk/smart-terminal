@@ -29,6 +29,7 @@ const { MigrationWatch, clashFor, clashSentence, foldersOf } = require('./review
 const { ConflictResolver } = require('./review-conflicts');
 const { CrossFix } = require('./review-crossfix');
 const { AfterMerge } = require('./review-aftermerge');
+const { ReviewPlan } = require('./review-plan');
 
 /**
  * Code Reviewer: the one door the panel knocks on.
@@ -92,6 +93,14 @@ class ReviewService {
     const emitter = (event) => {
       if (event?.type === 'activity' && event.run?.kind === 'review' && event.run.repoId && event.run.prId) {
         void this.announceReview(event.run.repoId, event.run.prId, { kind: 'started' }).catch(() => {});
+      }
+      // A run of a pull request in the plan, ended: kept for its console.
+      if (event?.type === 'activity' && event.run?.done) {
+        try {
+          this.plan?.onActivity(event.run);
+        } catch {
+          /* the console's record; the run itself is done either way */
+        }
       }
       this.emitRaw(event);
     };
@@ -206,6 +215,72 @@ class ReviewService {
       notify: notifier,
       emit: emitter,
     });
+    // The autonomous plan: chosen pull requests, or whole repositories, taken from review to merge in order.
+    this.plan = new ReviewPlan({ service: this, store: this.store, engine: this.engine, fixer: this.fixer, notify: notifier, emit: emitter });
+  }
+
+  /**
+   * Everything a finished pull request left on this machine, gone: its fix
+   * workshop (the clone and its worktree), the copy its conflicts were resolved
+   * in, the Claude sessions its reviews, verifications and fixes ran as, and
+   * the jobs kept for it here. What it is on the forge — its comments, the
+   * merge — and what it cost (the reviews and their findings, which Usage and
+   * the history count) are not this machine's to throw away, and stay.
+   *
+   * Only for one that is not open: a workshop under a pull request still in
+   * the works is where its next fix would go. A fix not handed back by then
+   * was never going anywhere, so it goes with the workshop.
+   */
+  async cleanupPr(repoId, prId) {
+    const repo = this.engine.requireRepo(repoId);
+    const pr = this.store.pr(repoId, prId);
+    if (pr && pr.state === 'OPEN') throw new Error(`PR #${prId} is still open: its workshop is where its next fix goes.`);
+    const done = { workshop: false, conflicts: false, sessions: 0, jobs: 0 };
+    const workshop = this.fixer.dirFor(repo, prId);
+    const copy = this.conflicts.dirFor(repo, prId);
+    if (fs.existsSync(workshop)) {
+      await this.fixer.discard(repoId, prId, { force: true });
+      done.workshop = true;
+    }
+    if (fs.existsSync(copy) || this.conflicts.state(repoId, prId)) {
+      this.conflicts.discard(repoId, prId);
+      done.conflicts = true;
+    }
+    // Claude's own record of each run: by session, wherever its account keeps them; and whole, for the folders only these runs worked in.
+    const ids = new Set([
+      ...this.store.reviewsFor(repoId, prId).map((review) => review.sessionId),
+      ...this.store.fixesForPr(repoId, prId).map((fix) => fix.sessionId),
+    ].filter((id) => /^[0-9a-f-]{20,64}$/i.test(String(id ?? ''))));
+    const roots = [...new Set([...this.profiles.list().map((profile) => profile.configDir).filter(Boolean), path.join(require('node:os').homedir(), '.claude')])]
+      .map((dir) => path.join(dir, 'projects'))
+      .filter((dir) => fs.existsSync(dir));
+    const ownFolders = new Set([workshop, copy].map((dir) => dir.replace(/[^a-zA-Z0-9]/g, '-')));
+    for (const root of roots) {
+      for (const folder of fs.readdirSync(root)) {
+        const where = path.join(root, folder);
+        if (ownFolders.has(folder)) {
+          const count = fs.readdirSync(where).filter((name) => name.endsWith('.jsonl')).length;
+          fs.rmSync(where, { recursive: true, force: true });
+          done.sessions += count;
+          continue;
+        }
+        for (const id of ids) {
+          const file = path.join(where, `${id}.jsonl`);
+          if (!fs.existsSync(file)) continue;
+          fs.rmSync(file, { force: true });
+          fs.rmSync(path.join(where, id), { recursive: true, force: true });
+          done.sessions += 1;
+        }
+      }
+    }
+    for (const key of [`conflicts:${repoId}#${Number(prId)}`, `auto-fix:${repoId}#${Number(prId)}`]) {
+      if (this.store.pref(key, null) !== null) {
+        this.store.setPref(key, null);
+        done.jobs += 1;
+      }
+    }
+    this.engine.changed(repoId, prId);
+    return done;
   }
 
   /**
@@ -242,10 +317,12 @@ class ReviewService {
       /* a repair; the reviewer runs without it */
     }
     this.auto.start();
+    this.plan.start();
   }
 
   stop() {
     this.auto.stopAll();
+    this.plan.stop();
     for (const run of this.engine.activity.runs.values()) run.handle?.cancel();
   }
 
@@ -357,6 +434,8 @@ class ReviewService {
       auto: { ...this.auto.status },
       activity: this.engine.activity.list(),
       repos: this.store.repos().map((repo) => this.publicRepo(repo)),
+      // Which pull requests are in the autonomous plan, so every list can say so without asking again.
+      plan: this.plan.summary(),
       // The names our own comments were posted under: what "your name on the forge" almost certainly is.
       meSuggestions: this.store.all('SELECT author, COUNT(*) AS n FROM cr_pr_comment WHERE is_ours = 1 GROUP BY author ORDER BY n DESC LIMIT 3').map((row) => row.author),
     };
@@ -1352,7 +1431,7 @@ class ReviewService {
     return { ...slim, busy, moved };
   }
 
-  async fixAndMaybeMerge(repoId, prId, { merge = false, strategy = 'MERGE_COMMIT', waitMs = 30 * 60 * 1000, everyMs = 30 * 1000 } = {}) {
+  async fixAndMaybeMerge(repoId, prId, { merge = false, strategy = 'MERGE_COMMIT', waitMs = 30 * 60 * 1000, everyMs = 30 * 1000, note = '' } = {}) {
     const e = this.engine;
     const c = this.conflicts;
     const done = [];
@@ -1365,10 +1444,10 @@ class ReviewService {
       const current = job && ['PROPOSED', 'RESOLVED'].includes(job.state) && job.head === pr.headSha;
       if (!current) job = await c.analyze(repoId, prId);
       if (job?.state !== 'CLEAN') {
-        if (job?.state !== 'RESOLVED') job = await c.resolve(repoId, prId);
+        if (job?.state !== 'RESOLVED') job = await c.resolve(repoId, prId, note ? { note } : {});
         const failing = (one) => one?.check && ['FAILED', 'TIMEOUT'].includes(one.check.state);
         // Told what the check said, once: resolve carries the failure into its note.
-        if (failing(job)) job = await c.resolve(repoId, prId);
+        if (failing(job)) job = await c.resolve(repoId, prId, note ? { note } : {});
         if (failing(job)) throw new Error(`its conflicts were resolved, but the repository's check still fails (${job.check.state}): the resolution is waiting on the pull request for you, not pushed`);
         await c.push(repoId, prId, { sha: job.sha });
         done.push(`${paths.length} conflicting file${paths.length === 1 ? '' : 's'} resolved and pushed`);
@@ -2389,6 +2468,23 @@ class ReviewService {
       },
       guidelines: (args) => ({ ok: true, guidelines: s.guidelines(args.repoId) }),
       usage: () => ({ ok: true, usage: s.store.usageSummary() }),
+      plan: () => ({ ok: true, plan: s.plan.summary() }),
+      planAdd: (args) => s.plan.add({ prs: Array.isArray(args.prs) ? args.prs : [], repos: Array.isArray(args.repos) ? args.repos : [], all: Boolean(args.all), ...(typeof args.query === 'string' ? { query: args.query.slice(0, 200), queryRepo: args.queryRepo ? String(args.queryRepo) : null } : {}) }),
+      planRemove: (args) => s.plan.remove({ key: str(args.key, 'A pull request') }),
+      planExclude: (args) => s.plan.exclude({ keys: Array.isArray(args.keys) ? args.keys.map(String).slice(0, 500) : [], repoId: args.repoId ? String(args.repoId) : null }),
+      planRetry: (args) => s.plan.retry({ key: str(args.key, 'A pull request') }),
+      planSkip: (args) => s.plan.skip({ key: str(args.key, 'A pull request') }),
+      planPause: () => s.plan.pause(),
+      planResume: () => s.plan.resume(),
+      planClear: (args) => s.plan.clear({ all: Boolean(args.all) }),
+      planConfigure: (args) => s.plan.configure(args),
+      planRelease: (args) => s.plan.release({ repoId: str(args.repoId, 'A repository') }),
+      planDirect: (args) => s.plan.direct({ key: str(args.key, 'A pull request'), text: args.text }),
+      planTask: (args) => s.plan.task({ key: str(args.key, 'A pull request'), text: args.text }),
+      planConsole: (args) => s.plan.console({ key: str(args.key, 'A pull request') }),
+      planCleanup: (args) => s.plan.cleanup(args.all ? { all: true } : { key: str(args.key, 'A pull request') }),
+      planClearConsole: (args) => (args.all ? s.plan.clearConsoles() : s.plan.clearConsole({ key: str(args.key, 'A pull request') })),
+      planCandidates: (args) => s.plan.candidates({ q: String(args.q ?? '').slice(0, 200), limit: args.limit }),
       bus: () => ({ ok: true, ...s.bus.overview() }),
       fileText: async (args) => ({ ok: true, ...(await s.prFileText(str(args.repoId, 'A repository'), num(args.prId), str(args.file, 'A file'))) }),
       /** An answer in any thread of the PR, from the line it hangs on: someone else's comment or one of ours. */
