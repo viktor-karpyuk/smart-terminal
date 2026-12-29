@@ -1262,7 +1262,13 @@ function removeScratch(dir, guard) {
   if (!dir || !fs.existsSync(dir)) return;
   const why = refuseToDelete(dir, guard);
   if (why) throw new Error(why);
-  fs.rmSync(dir, { recursive: true, force: true });
+  /*
+   * Retried: a copy just used can still be written to for a moment (a check's
+   * last output, git's own lock files, the system indexing it), and one pass
+   * then fails with "Directory not empty" — the renumbering said ENOTEMPTY and
+   * stopped after its work was done.
+   */
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
 
 module.exports = { refuseToDelete, removeScratch, personKey, ReviewGit, LOG_FORMAT, commitId, headRefspec, pickRemote, forgeRemoteOf, liveRemote, liveForgeRemote, knownForgeRemote, forgetForgeRemote, configStamp, liveRemoteOfClone, openPrFrom, unpushBranch };

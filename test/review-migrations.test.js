@@ -496,3 +496,19 @@ test('resolving refuses to force: a branch that moved since it was read is left 
   git(w.seed, 'fetch', '-q', 'origin');
   assert.match(git(w.seed, 'ls-tree', '-r', '--name-only', 'origin/invoices', '--', 'db'), /V003__invoices\.sql/);
 });
+
+test('stacked branches: a migration carried from the branch they were cut from is renumbered there only, once', () => {
+  // #116 adds V0996–V0998; #118 is cut from it and adds V0999; #119 is cut from #118. develop already has a V0996.
+  const prs = [
+    pr(116, ['db/V0996__sku.sql', 'db/V0997__line.sql', 'db/V0998__remito.sql'], { opened: '2026-12-01' }),
+    pr(118, ['db/V0996__sku.sql', 'db/V0997__line.sql', 'db/V0998__remito.sql', 'db/V0999__label.sql'], { opened: '2026-12-02' }),
+    pr(119, ['db/V0996__sku.sql', 'db/V0997__line.sql', 'db/V0998__remito.sql', 'db/V0999__label.sql'], { opened: '2026-12-03' }),
+  ];
+  const targets = new Map([['develop', ['db/V0995__a.sql', 'db/V0996__promotions.sql', 'db/V1018__bank.sql']]]);
+  const clashes = findClashes({ prs, targets });
+  const plan = renumberPlan({ clashes, prs, targets });
+  // Only #116 is renumbered — its three, once each — and its later migrations keep their order.
+  assert.deepEqual(plan.steps.map((step) => [step.prId, step.renames.map((one) => [one.from, one.to])]), [
+    [116, [['db/V0996__sku.sql', 'db/V1019__sku.sql'], ['db/V0997__line.sql', 'db/V1020__line.sql'], ['db/V0998__remito.sql', 'db/V1021__remito.sql']]],
+  ]);
+});
