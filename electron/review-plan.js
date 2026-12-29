@@ -258,6 +258,7 @@ class ReviewPlan {
    */
   async analyze() {
     const repos = [...new Set(this.plan.items.filter((item) => !FINISHED.has(item.state)).map((item) => item.repoId))];
+    for (const repoId of repos) await this.findMigrationFolders(repoId).catch(() => null);
     for (const repoId of repos) {
       // What foresee works out is what orderOf answers; read now rather than at the next list read.
       if (typeof this.engine.foresee === 'function') await this.engine.foresee(repoId).catch(() => null);
@@ -635,6 +636,128 @@ class ReviewPlan {
     const item = this.item(String(key ?? ''));
     if (!item) throw new Error('That pull request is not in the plan.');
     return { ok: true, runs: this.runsOf(item.key) };
+  }
+
+  /**
+   * A repository in the plan that names no migrations folder, given the ones
+   * its target has: every folder holding Flyway-numbered files
+   * (`V<number>__…sql`), read from the target branch in the clone. Saved as
+   * the repository's setting, so the reviewer watches their numbers from now
+   * on — and the plan can number them at each turn. Once per repository and
+   * run; a repository with no such folder is left as it is.
+   */
+  async findMigrationFolders(repoId) {
+    this.lookedForMigrations ??= new Set();
+    if (this.lookedForMigrations.has(repoId)) return null;
+    this.lookedForMigrations.add(repoId);
+    const repo = this.store.repo(repoId);
+    if (!repo?.localPath || String(repo.migrationsPath ?? '').trim()) return null;
+    const git = this.service.git;
+    if (!git?.run) return null;
+    const target = this.store.prs(repoId, { states: ['OPEN'] }).find((pr) => pr.targetBranch)?.targetBranch;
+    if (!target) return null;
+    const remotes = (await git.run(repo.localPath, ['remote'])).stdout.split('\n').map((one) => one.trim()).filter(Boolean);
+    let listed = null;
+    for (const remote of [...new Set([...remotes.filter((one) => one !== 'origin'), 'origin'])]) {
+      const out = await git.run(repo.localPath, ['ls-tree', '-r', '--name-only', `${remote}/${target}`]);
+      if (out.ok && out.stdout.trim()) {
+        listed = out.stdout;
+        break;
+      }
+    }
+    if (!listed) return null;
+    const counts = new Map();
+    for (const line of listed.split('\n')) {
+      const file = line.trim();
+      if (!/(^|\/)[Vv]\d+__[^/]*\.sql$/.test(file)) continue;
+      const folder = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '';
+      if (folder) counts.set(folder, (counts.get(folder) ?? 0) + 1);
+    }
+    // Folders of test fixtures or samples are not where the application's migrations live.
+    const folders = [...counts].filter(([folder, n]) => n >= 2 && !/(^|\/)(test|tests|fixtures?|samples?|examples?)(\/|$)/i.test(folder)).map(([folder]) => folder).sort();
+    if (!folders.length) return null;
+    this.store.run('UPDATE cr_repo SET migrations_path = ? WHERE id = ?', folders.join('\n'), repoId);
+    for (const item of this.plan.items) if (item.repoId === repoId && !FINISHED.has(item.state)) this.log(item, `Migrations found in ${folders.join(', ')}: their numbers are watched, and set at each turn.`);
+    await Promise.resolve(this.service.migrations?.check?.(repoId)).catch(() => null);
+    this.emit({ type: 'repos' });
+    return folders;
+  }
+
+  /**
+   * Every migration of the repositories in the plan, and what the plan will
+   * do with each: the target's highest number, then the plan's pull requests
+   * in merge order with the number each migration has now and the number it
+   * will have at that pull request's turn — the same rule `followTarget`
+   * applies (right after the target, past numbers other open pull requests
+   * use) — and the open pull requests outside the plan, whose numbers count.
+   * Read from what the migrations watch keeps and the target's file list.
+   */
+  async migrations() {
+    const watch = this.service.migrations;
+    if (!watch) return { ok: true, repos: [] };
+    for (const repoId of new Set(this.plan.items.map((item) => item.repoId))) await this.findMigrationFolders(repoId).catch(() => null);
+    const plainOf = (file) => {
+      const name = String(file ?? '').split('/').pop();
+      const m = /^[Vv](\d+)__/.exec(name) ?? /^(\d+)(?=[_\-.])/.exec(name);
+      return m ? Number(m[1]) : null;
+    };
+    const repos = [];
+    for (const repoId of [...new Set(this.plan.items.map((item) => item.repoId))]) {
+      const repo = this.store.repo(repoId);
+      if (!repo) continue;
+      let inv = watch.inventory?.(repoId) ?? null;
+      if (!inv) {
+        await Promise.resolve(watch.check?.(repoId)).catch(() => null);
+        inv = watch.inventory?.(repoId) ?? null;
+      }
+      if (!inv?.folders?.length) continue;
+      const open = new Map();
+      for (const one of inv.prs ?? []) {
+        const files = (one.files ?? []).map((file) => file.path ?? file.file ?? String(file)).filter((file) => plainOf(file) !== null);
+        if (files.length) open.set(Number(one.prId), [...(open.get(Number(one.prId)) ?? []), ...files]);
+      }
+      const target = this.store.prs(repoId, { states: ['OPEN'] }).find((pr) => pr.targetBranch)?.targetBranch ?? 'develop';
+      let highest = 0;
+      let latest = null;
+      for (const folder of inv.folders) {
+        const listed = (await Promise.resolve(watch.onTarget?.(repo, target, folder)).catch(() => null)) ?? [];
+        for (const file of listed) {
+          const n = plainOf(file);
+          if (n !== null && n >= highest) {
+            highest = n;
+            latest = String(file).split('/').pop();
+          }
+        }
+      }
+      const mine = this.plan.items.filter((item) => item.repoId === repoId && !FINISHED.has(item.state))
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      const inPlan = new Set(mine.map((item) => item.prId));
+      let next = highest;
+      const turns = [];
+      const placed = new Set();
+      // A migration belongs to the first pull request in the order that adds it: one built on it carries the same file, and it moves with that one.
+      const owner = new Map();
+      for (const item of mine) {
+        const all = (open.get(item.prId) ?? []).slice().sort((a, b) => plainOf(a) - plainOf(b) || a.localeCompare(b));
+        const inherited = all.filter((file) => owner.has(file)).map((file) => ({ file: file.split('/').pop(), now: plainOf(file), from: owner.get(file) }));
+        const files = all.filter((file) => !owner.has(file));
+        for (const file of files) owner.set(file, item.prId);
+        // Numbers the others still open at this one's turn use: the ones after it in the plan, and those outside it.
+        const others = new Set();
+        for (const [prId, list] of open) if (prId !== item.prId && !placed.has(prId)) for (const file of list) if (!all.includes(file)) others.add(plainOf(file));
+        const rows = files.map((file) => {
+          do next += 1; while (others.has(next));
+          return { file: file.split('/').pop(), now: plainOf(file), atTurn: next };
+        });
+        placed.add(item.prId);
+        turns.push({ prId: item.prId, title: item.title, order: item.order ?? null, state: item.state, step: item.step, files: rows, inherited });
+      }
+      const outside = [...open].filter(([prId]) => !inPlan.has(prId) && this.store.pr(repoId, prId)?.state === 'OPEN')
+        .map(([prId, files]) => ({ prId, title: this.store.pr(repoId, prId)?.title ?? '', files: files.map((file) => ({ file: file.split('/').pop(), now: plainOf(file) })) }));
+      const clashes = (this.store.migrationClashes(repoId) ?? []).map((one) => ({ number: one.number, prs: (one.members ?? []).map((member) => member.prId).filter(Boolean) }));
+      repos.push({ repoId, repoName: repo.name, folders: inv.folders, target, highest, latest, turns, outside, clashes, checkedAt: inv.checkedAt ?? null });
+    }
+    return { ok: true, repos };
   }
 
   /**

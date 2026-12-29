@@ -1181,6 +1181,40 @@
   .plan-log summary { cursor: pointer; }
   .plan-log div { padding: 1px 0; }
   .plan-chip { font-size: 0.833rem; }
+  .mg-repo { gap: 10px; }
+  .mg-head { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; }
+  .mg-head-main { flex: 1 1 220px; display: flex; flex-direction: column; justify-content: center; gap: 3px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--bg-elevated); min-width: 0; }
+  .mg-repo-name { font-size: 1.167rem; font-weight: 650; }
+  .mg-stat { flex: 0 1 170px; display: flex; flex-direction: column; gap: 2px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: var(--bg-elevated); min-width: 140px; }
+  .mg-big { font-size: 1.5rem; font-weight: 650; line-height: 1.15; font-variant-numeric: tabular-nums; }
+  .mg-big.is-warn { color: var(--warn); }
+  .mg-big.is-ok { color: var(--ok); }
+  .mg-big.is-bad { color: var(--danger); }
+  .mg-latest { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mg-empty { padding: 20px; }
+  .mg-line { list-style: none; margin: 0; padding: 0 0 0 6px; position: relative; display: flex; flex-direction: column; gap: 8px; }
+  .mg-line::before { content: ''; position: absolute; left: 18px; top: 14px; bottom: 14px; width: 2px; background: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+  .mg-turn { display: flex; align-items: flex-start; gap: 12px; position: relative; }
+  .mg-dot { margin-top: 12px; position: relative; z-index: 1; background: var(--bg-elevated); border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); color: var(--text); }
+  .mg-card { flex: 1; min-width: 0; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .mg-card-top { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .mg-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mg-where { flex: none; font-size: 0.875rem; }
+  .mg-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+  .mg-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); font-size: 0.875rem; max-width: 100%; }
+  .mg-pill .mg-from, .mg-pill .mg-to { font-family: ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums; }
+  .mg-pill .mg-from { color: var(--text-dim); }
+  .mg-pill .mg-name { color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 26ch; }
+  .mg-pill .mg-same { color: var(--ok); font-size: 0.833rem; }
+  .mg-pill.is-down { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+  .mg-pill.is-down .mg-to, .mg-pill.is-down .mg-arrow { color: var(--accent); font-weight: 600; }
+  .mg-pill.is-up { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+  .mg-pill.is-up .mg-to, .mg-pill.is-up .mg-arrow { color: var(--warn); font-weight: 600; }
+  .mg-pill.is-stays { border-color: color-mix(in srgb, var(--ok) 35%, var(--border)); }
+  .mg-pill.is-carried { border-style: dashed; }
+  .mg-pill.is-carried .mg-same { color: var(--text-faint); }
+  .mg-outside { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 10px 14px; border-radius: 12px; border: 1px dashed var(--border); }
+  .mg-out { padding: 1px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-elevated); color: var(--text-dim); font-size: 0.875rem; font-family: ui-monospace, Menlo, monospace; }
   .plan-tabs { display: flex; align-items: center; gap: 2px; margin: 14px 0 8px; border-bottom: 1px solid var(--border); }
   .plan-tab { font: inherit; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--text-dim); padding: 6px 12px; cursor: pointer; }
   .plan-tab.on { color: var(--text); border-bottom-color: var(--accent); }
@@ -7074,7 +7108,7 @@
       return '<button class="pl-seg' + (tab === key ? ' on' : '') + '" data-act="plan-tab" data-tab="' + key + '">' + label +
         (n == null ? '' : '<span class="pl-seg-n">' + n + '</span>') + (alert ? '<span class="pl-seg-alert" title="Waiting for you">' + alert + '</span>' : '') + '</button>';
     };
-    html += '<div class="pl-toolbar"><div class="pl-segs">' + seg('active', 'In the plan', active.length, asking) + seg('outside', 'Not in the plan', outsideCount) + seg('done', 'Finished', finishedItems.length) + '</div>' +
+    html += '<div class="pl-toolbar"><div class="pl-segs">' + seg('active', 'In the plan', active.length, asking) + seg('outside', 'Not in the plan', outsideCount) + seg('done', 'Finished', finishedItems.length) + seg('migrations', 'Migrations', null) + '</div>' +
       drawPlanFind(tab) + '</div>';
 
     var shown = (tab === 'active' ? active : tab === 'done' ? finishedItems : []).filter(matches);
@@ -7098,7 +7132,8 @@
       }
     }
 
-    if (tab === 'outside') html += drawPlanOutside();
+    if (tab === 'migrations') html += drawPlanMigrations();
+    else if (tab === 'outside') html += drawPlanOutside();
     else if (!shown.length) {
       html += '<div class="pl-empty"><div class="pl-empty-title">' + (q ? 'Nothing matches “' + esc(q) + '”' : tab === 'done' ? 'Nothing finished yet' : 'Nothing in the plan' + (finishedItems.length ? ' still to do' : ' yet')) + '</div>' +
         (q ? '' : tab === 'done' ? '<div>Merged, closed and left-out pull requests show up here.</div>'
@@ -7246,6 +7281,79 @@
    * with a click, ticked together, all at once, or a repository at a time. What
    * the plan would leave out and what one depends on are said before.
    */
+  function loadPlanMigrations() {
+    act('plan-migrations', function () { return call('planMigrations'); }, function (r) { state.planMigrations = r.repos || []; });
+  }
+
+  /**
+   * Every migration of the plan's repositories, and what becomes of it: the
+   * target's highest, then the plan's pull requests in merge order with each
+   * migration's number now and at its turn — renumbered by the plan right
+   * after what merged before it — and the open pull requests outside the plan,
+   * whose numbers the plan steps around.
+   */
+  function drawPlanMigrations() {
+    var repos = state.planMigrations;
+    if (!repos) return '<div class="loading">Reading the migrations…</div>';
+    var q = String(state.edits['plan-find'] || '').trim().toLowerCase();
+    var html = '<div class="pl-quick"><span class="pl-faint">At each pull request\'s turn the plan numbers its migrations right after the highest on the target, stepping past numbers other open pull requests use — so they run in merge order everywhere.</span>' +
+      '<button class="btn small" data-act="plan-migrations-refresh"' + busyAttr('plan-migrations') + '>Read again</button></div>';
+    if (!repos.length) return html + '<div class="pl-empty"><div class="pl-empty-title">No repository in the plan has a migrations folder</div><div>Name one in a repository\'s settings, under Migration numbers.</div></div>';
+    // What a branch built on another carries, by the pull request each one belongs to.
+    var carried = function (list) {
+      var by = {};
+      var order = [];
+      list.forEach(function (f) { if (!by[f.from]) { by[f.from] = []; order.push(f.from); } by[f.from].push(f); });
+      return order.map(function (from) {
+        return '<span class="mg-pill is-carried" title="Its branch was cut from #' + from + ': these are that one\'s, and are renumbered with it">' +
+          '<span class="mg-same">comes with #' + from + '</span><span class="mg-from">' + by[from].map(function (f) { return 'V' + f.now; }).join(' · ') + '</span></span>';
+      }).join('');
+    };
+    var pill = function (f) {
+      var dir = f.atTurn === f.now ? 'stays' : f.atTurn < f.now ? 'down' : 'up';
+      return '<span class="mg-pill is-' + dir + '" title="' + esc(f.file) + '">' +
+        '<span class="mg-from">V' + f.now + '</span>' +
+        (dir === 'stays' ? '<span class="mg-same">stays</span>' : '<span class="mg-arrow">' + (dir === 'down' ? '↘' : '↗') + '</span><span class="mg-to">V' + f.atTurn + '</span>') +
+        '<span class="mg-name">' + esc(f.file.replace(/^[Vv]?\d+__?/, '').replace(/\.sql$/, '')) + '</span></span>';
+    };
+    repos.forEach(function (repo) {
+      var turns = repo.turns.filter(function (turn) { return (turn.files.length || (turn.inherited || []).length) && (!q || ('#' + turn.prId + ' ' + turn.title + ' ' + turn.files.map(function (f) { return f.file; }).join(' ')).toLowerCase().indexOf(q) >= 0); });
+      var all = 0, moving = 0;
+      repo.turns.forEach(function (turn) { turn.files.forEach(function (f) { all += 1; if (f.now !== f.atTurn) moving += 1; }); });
+      html += '<section class="pl-group mg-repo">' +
+        '<div class="mg-head">' +
+          '<div class="mg-head-main"><div class="mg-repo-name">' + esc(repo.repoName) + '</div><div class="pl-faint mono">' + esc(repo.folders.join(' · ')) + '</div></div>' +
+          '<div class="mg-stat"><span class="pl-card-label">Highest on ' + esc(repo.target) + '</span><span class="mg-big">' + (repo.highest ? 'V' + repo.highest : '—') + '</span>' + (repo.latest ? '<span class="pl-faint mono mg-latest">' + esc(repo.latest) + '</span>' : '') + '</div>' +
+          '<div class="mg-stat"><span class="pl-card-label">In the plan</span><span class="mg-big">' + all + '</span><span class="pl-faint">migration' + (all === 1 ? '' : 's') + '</span></div>' +
+          '<div class="mg-stat"><span class="pl-card-label">At their turn</span>' + (moving ? '<span class="mg-big is-warn">' + moving + '</span><span class="pl-faint">renumbered</span>' : '<span class="mg-big is-ok">✓</span><span class="pl-faint">all in order</span>') + '</div>' +
+          (repo.clashes.length ? '<div class="mg-stat"><span class="pl-card-label">Taken twice now</span><span class="mg-big is-bad">' + repo.clashes.length + '</span><span class="pl-faint">settled at the turn</span></div>' : '') +
+        '</div>';
+      if (!turns.length) html += '<div class="pl-empty mg-empty">' + (q ? 'Nothing here matches “' + esc(q) + '”.' : 'No pull request of the plan adds a migration here.') + '</div>';
+      else {
+        html += '<ol class="mg-line">' + turns.map(function (turn) {
+          var clash = repo.clashes.some(function (c) { return c.prs.indexOf(turn.prId) >= 0; });
+          return '<li class="mg-turn">' +
+            '<span class="pl-order mg-dot">' + (turn.order || '·') + '</span>' +
+            '<div class="pl-item mg-card"><div class="mg-card-top">' +
+              '<button class="link pl-num" data-act="open-pr" data-repo="' + esc(repo.repoId) + '" data-pr="' + turn.prId + '">#' + turn.prId + '</button>' +
+              '<span class="mg-title">' + esc(turn.title) + '</span>' +
+              (clash ? '<span class="pl-state badc">taken twice</span>' : '') +
+              '<span class="pl-faint mg-where">' + esc((PLAN_STATES[turn.state] || [turn.state])[0]) + (turn.step && turn.state !== 'merged' ? ' · ' + esc(turn.step) : '') + '</span></div>' +
+              '<div class="mg-pills">' + turn.files.map(pill).join('') +
+                carried(turn.inherited || []) +
+              '</div></div></li>';
+        }).join('') + '</ol>';
+      }
+      if (repo.outside.length) {
+        html += '<div class="mg-outside"><span class="pl-quick-label">Outside the plan</span>' + repo.outside.map(function (one) {
+          return '<span class="mg-out" title="' + esc(one.title) + '"><button class="link" data-act="open-pr" data-repo="' + esc(repo.repoId) + '" data-pr="' + one.prId + '">#' + one.prId + '</button> ' + one.files.map(function (f) { return 'V' + f.now; }).join(', ') + '</span>';
+        }).join('') + '<span class="pl-faint">— their numbers are stepped around</span></div>';
+      }
+      html += '</section>';
+    });
+    return html;
+  }
+
   function drawPlanOutside() {
     var found = state.planFound;
     if (!found) return '<div class="loading">Loading…</div>';
@@ -7955,7 +8063,8 @@
         return { repoId: key.slice(0, cut), prId: Number(key.slice(cut + 1)) };
       }));
     },
-    'plan-tab': function (el) { state.planTab = el.getAttribute('data-tab'); state.planPick = {}; if (state.planTab === 'outside') findForPlan(); draw(); },
+    'plan-tab': function (el) { state.planTab = el.getAttribute('data-tab'); state.planPick = {}; if (state.planTab === 'outside') findForPlan(); if (state.planTab === 'migrations') loadPlanMigrations(); draw(); },
+    'plan-migrations-refresh': function () { loadPlanMigrations(); },
     'plan-console': function (el) {
       var key = el.getAttribute('data-key');
       var item = (state.plan && state.plan.items || []).filter(function (one) { return one.key === key; })[0];

@@ -2482,6 +2482,7 @@ class ReviewService {
       planDirect: (args) => s.plan.direct({ key: str(args.key, 'A pull request'), text: args.text }),
       planTask: (args) => s.plan.task({ key: str(args.key, 'A pull request'), text: args.text }),
       planConsole: (args) => s.plan.console({ key: str(args.key, 'A pull request') }),
+      planMigrations: () => s.plan.migrations(),
       planCleanup: (args) => s.plan.cleanup(args.all ? { all: true } : { key: str(args.key, 'A pull request') }),
       planClearConsole: (args) => (args.all ? s.plan.clearConsoles() : s.plan.clearConsole({ key: str(args.key, 'A pull request') })),
       planCandidates: (args) => s.plan.candidates({ q: String(args.q ?? '').slice(0, 200), limit: args.limit }),

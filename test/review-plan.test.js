@@ -634,3 +634,76 @@ test('a merge that turns the target red: the plan opens a fix, puts it first, an
   assert.equal(w.plan.plan.holds.r1, undefined, 'released once green');
   assert.equal(w.plan.item('r1#2').state, 'merged');
 });
+
+test('the migrations view: each pull request\'s numbers now and at its turn, in merge order, past numbers outside the plan', async () => {
+  const w = world({ order: { 2: [1] } });
+  w.addPr(1);
+  w.addPr(2);
+  w.addPr(9);
+  w.store.migrationClashes = () => [];
+  w.plan.service.migrations = {
+    inventory: () => ({ folders: ['db'], checkedAt: 'now', prs: [
+      { prId: 1, files: [{ path: 'db/V1010__lines.sql' }] },
+      { prId: 2, files: [{ path: 'db/V0987__vat.sql' }, { path: 'db/V0988__vat_idx.sql' }] },
+      { prId: 9, files: [{ path: 'db/V0988__other.sql' }] },
+    ] }),
+    onTarget: async () => ['db/V0985__a.sql', 'db/V0986__b.sql'],
+  };
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  w.plan.pause();
+  const { repos } = await w.plan.migrations();
+  const [repo] = repos;
+  assert.equal(repo.highest, 986);
+  assert.equal(repo.latest, 'V0986__b.sql');
+  // #1 goes first: V1010 comes down to V0987 — not V0988, which #9 (outside the plan) uses, nor #2's V0987? #2 is still open at #1's turn.
+  assert.deepEqual(repo.turns.map((turn) => [turn.prId, turn.files.map((f) => [f.now, f.atTurn])]), [
+    [1, [[1010, 989]]],
+    [2, [[987, 990], [988, 991]]],
+  ]);
+  assert.deepEqual(repo.outside.map((one) => one.prId), [9]);
+});
+
+test('a repository in the plan without a migrations folder gets the ones its target has', async () => {
+  const w = world();
+  w.addPr(1);
+  const repo = w.repos.get('r1');
+  repo.localPath = '/src/shop';
+  let saved = null;
+  w.store.run = (sql, value, id) => { if (/migrations_path/.test(sql) && id === 'r1') { saved = value; repo.migrationsPath = value; } };
+  w.plan.service.git = {
+    run: async (dir, args) => (args[0] === 'remote' ? { ok: true, stdout: 'origin\n' } : {
+      ok: true,
+      stdout: ['app/src/main/resources/db/migration/V0001__init.sql', 'app/src/main/resources/db/migration/V0002__more.sql',
+        'app/src/test/resources/db/migration/V0001__fixture.sql', 'app/src/test/resources/db/migration/V0002__fixture.sql', 'README.md'].join('\n'),
+    }),
+  };
+  let checked = 0;
+  w.plan.service.migrations = { check: async () => { checked += 1; }, inventory: () => null };
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  assert.equal(saved, 'app/src/main/resources/db/migration');
+  assert.equal(checked, 1);
+  // Named once, it is left alone after.
+  await w.plan.findMigrationFolders('r1');
+  assert.equal(checked, 1);
+});
+
+test('the migrations view: a branch built on another carries its migrations, counted once, with the first', async () => {
+  const w = world({ order: { 2: [{ prId: 1, why: 'built' }] } });
+  w.addPr(1);
+  w.addPr(2);
+  w.store.migrationClashes = () => [];
+  w.plan.service.migrations = {
+    inventory: () => ({ folders: ['db'], prs: [
+      { prId: 1, files: [{ path: 'db/V0996__sku.sql' }] },
+      { prId: 2, files: [{ path: 'db/V0996__sku.sql' }, { path: 'db/V0999__label.sql' }] },
+    ] }),
+    onTarget: async () => ['db/V1018__bank.sql'],
+  };
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 2 }, { repoId: 'r1', prId: 1 }] });
+  w.plan.pause();
+  const [repo] = (await w.plan.migrations()).repos;
+  assert.deepEqual(repo.turns.map((turn) => [turn.prId, turn.files.map((f) => [f.now, f.atTurn]), turn.inherited.map((f) => [f.now, f.from])]), [
+    [1, [[996, 1019]], []],
+    [2, [[999, 1020]], [[996, 1]]],
+  ]);
+});
