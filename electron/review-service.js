@@ -94,6 +94,14 @@ class ReviewService {
       if (event?.type === 'activity' && event.run?.kind === 'review' && event.run.repoId && event.run.prId) {
         void this.announceReview(event.run.repoId, event.run.prId, { kind: 'started' }).catch(() => {});
       }
+      // A run of a pull request in the plan, ended: kept for its console.
+      if (event?.type === 'activity' && event.run?.done) {
+        try {
+          this.plan?.onActivity(event.run);
+        } catch {
+          /* the console's record; the run itself is done either way */
+        }
+      }
       this.emitRaw(event);
     };
     // `place`, when given, is where a click on it goes: `{ view: 'pr', repoId, prId }`.
@@ -2408,6 +2416,7 @@ class ReviewService {
       planRelease: (args) => s.plan.release({ repoId: str(args.repoId, 'A repository') }),
       planDirect: (args) => s.plan.direct({ key: str(args.key, 'A pull request'), text: args.text }),
       planTask: (args) => s.plan.task({ key: str(args.key, 'A pull request'), text: args.text }),
+      planConsole: (args) => s.plan.console({ key: str(args.key, 'A pull request') }),
       bus: () => ({ ok: true, ...s.bus.overview() }),
       fileText: async (args) => ({ ok: true, ...(await s.prFileText(str(args.repoId, 'A repository'), num(args.prId), str(args.file, 'A file'))) }),
       /** An answer in any thread of the PR, from the line it hangs on: someone else's comment or one of ours. */

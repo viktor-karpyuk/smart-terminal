@@ -1188,6 +1188,10 @@
   .plan-console { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow: hidden; }
   .plan-lines { max-height: 260px; overflow: auto; padding: 8px 10px; font-size: 0.875rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
   .plan-line.plan-run { color: var(--accent); margin-top: 4px; }
+  .plan-line.plan-run.done { color: var(--text-dim); }
+  .plan-past summary { cursor: pointer; list-style: none; }
+  .plan-past summary::-webkit-details-marker { display: none; }
+  .plan-stop { margin-left: 8px; padding: 0 6px; font-size: 0.833rem; }
   .plan-told { padding: 6px 10px; border-top: 1px solid var(--border); font-size: 0.917rem; }
   .plan-told ul { margin: 4px 0 0 18px; padding: 0; }
   .plan-say { padding: 8px 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
@@ -6781,11 +6785,22 @@
    */
   function planConsole(item) {
     var runs = runningList().filter(function (run) { return run.repoId === item.repoId && Number(run.prId) === Number(item.prId); });
+    loadPlanRuns(item.key);
+    var past = (state.planRuns && state.planRuns[item.key]) || [];
     var lines = [];
-    (item.log || []).slice(-12).forEach(function (one) { lines.push('<div class="plan-line"><span class="faint">' + esc(clock(one.at)) + '</span> ' + esc(one.text) + '</div>'); });
+    // The work as it went: the plan's steps and each run that ended, in time order, then what runs now.
+    var entries = (item.log || []).map(function (one) { return { at: one.at, html: '<div class="plan-line"><span class="faint">' + esc(clock(one.at)) + '</span> ' + esc(one.text) + '</div>' }; });
+    past.forEach(function (run, index) {
+      var head = '<span class="faint">' + esc(clock(run.startedAt || run.endedAt)) + '</span> ' + esc(runLabel(run)) + (run.cancelled ? ' · stopped' : '') + ' <span class="faint">· ' + (run.lines || []).length + ' lines</span>';
+      entries.push({ at: run.startedAt || run.endedAt, html: '<details class="plan-past"' + (index === past.length - 1 && !runs.length ? ' open' : '') + '><summary class="plan-line plan-run done">■ ' + head + '</summary>' +
+        (run.lines || []).map(function (text) { return '<div class="plan-line">' + esc(text) + '</div>'; }).join('') + '</details>' });
+    });
+    entries.sort(function (a, b) { return String(a.at).localeCompare(String(b.at)); });
+    entries.forEach(function (one) { lines.push(one.html); });
     runs.forEach(function (run) {
-      lines.push('<div class="plan-line plan-run">▶ ' + esc(runLabel(run)) + (run.startedAt ? ' <span class="faint">· ' + esc(when(new Date(run.startedAt).toISOString())) + '</span>' : '') + '</div>');
-      (run.lines || []).slice(-40).forEach(function (text) { lines.push('<div class="plan-line">' + esc(text) + '</div>'); });
+      lines.push('<div class="plan-line plan-run">▶ ' + esc(runLabel(run)) + (run.startedAt ? ' <span class="faint">· started ' + esc(when(new Date(run.startedAt).toISOString())) + '</span>' : '') +
+        ' <button class="btn small plan-stop" data-act="plan-stop" data-run="' + esc(run.key) + '" title="Stop what it is doing now. The pull request waits for you; tell it what to do differently and it goes on">Stop this run</button></div>');
+      (run.lines || []).forEach(function (text) { lines.push('<div class="plan-line">' + esc(text) + '</div>'); });
     });
     if (!lines.length) lines.push('<div class="plan-line faint">Nothing yet.</div>');
     var say = 'plan-say:' + item.key;
@@ -6798,6 +6813,15 @@
         '<button class="btn small" data-act="plan-task" data-key="' + esc(item.key) + '"' + busyAttr('plan-say-' + item.key) + ' title="Written as a task in its workshop: fixed, pushed, and only then merged">Add as a task</button> ' +
         '<button class="btn small primary" data-act="plan-direct" data-key="' + esc(item.key) + '"' + busyAttr('plan-say-' + item.key) + '>Tell it</button></div></div>') +
       '</div>';
+  }
+
+  /** The runs that ended on a pull request, asked for once when its console opens and again when one more ends. */
+  function loadPlanRuns(key) {
+    state.planRuns = state.planRuns || {};
+    state.planRunsAsked = state.planRunsAsked || {};
+    if (state.planRunsAsked[key]) return;
+    state.planRunsAsked[key] = true;
+    call('planConsole', { key: key }).then(function (r) { state.planRuns[key] = r.runs || []; if (state.view === 'plan') drawQuietly(); }, function () { state.planRunsAsked[key] = false; });
   }
 
   function clock(iso) {
@@ -7420,6 +7444,10 @@
       state.planConsole = state.planConsole || {};
       state.planConsole[key] = !(item && planConsoleOpen(item));
       draw();
+    },
+    'plan-stop': function (el) {
+      var key = el.getAttribute('data-run');
+      act('plan-stop-' + key, function () { return call('cancelRun', { key: key }); }, function () { say('Stopping it. Tell it what to do differently, and it goes on from there.'); });
     },
     'plan-direct': function (el) { planSay(el.getAttribute('data-key'), 'planDirect', 'It will follow that from its next step.'); },
     'plan-task': function (el) { planSay(el.getAttribute('data-key'), 'planTask', 'Written as a task: it is fixed before the merge.'); },
@@ -8890,6 +8918,7 @@
     }
     if (event.type === 'bus') { if (state.view === 'bus') scheduleReload(); return; }
     // The plan sends itself whole and small: drawn from it, never read again.
+    if (event.type === 'plan-runs') { if (state.planRunsAsked) delete state.planRunsAsked[event.key]; if (state.view === 'plan') drawQuietly(); return; }
     if (event.type === 'plan') {
       state.plan = event.plan;
       // A plan saves at every step: drawn at most a few times a second, and only where it shows (the plan, and the rows' "In plan" marks).

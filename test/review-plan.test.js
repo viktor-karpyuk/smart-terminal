@@ -325,3 +325,19 @@ test('without a budget the plan never pauses for money', async () => {
   assert.equal(w.plan.item('r1#1').state, 'merged');
   assert.ok(!w.notes.some((note) => /budget/.test(note)));
 });
+
+test('a run that ends on a pull request of the plan stays in its console', async () => {
+  const w = world();
+  w.addPr(1);
+  w.addPr(9);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.onActivity({ key: 'fix:x', kind: 'fix', repoId: 'r1', prId: 1, startedAt: Date.now(), lines: ['Reading the finding…', 'Committed abc1234'], done: true });
+  // Not in the plan: not kept.
+  w.plan.onActivity({ key: 'fix:y', kind: 'fix', repoId: 'r1', prId: 9, lines: ['other'], done: true });
+  const out = w.plan.console({ key: 'r1#1' });
+  assert.equal(out.runs.length, 1);
+  assert.deepEqual(out.runs[0].lines, ['Reading the finding…', 'Committed abc1234']);
+  assert.equal(w.prefs['autopilot.runs:r1#9'], undefined);
+  // The plan itself does not carry them: it is sent whole at every step.
+  assert.ok(!JSON.stringify(w.plan.summary()).includes('Committed abc1234'));
+});

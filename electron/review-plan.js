@@ -405,6 +405,38 @@ class ReviewPlan {
     return { ok: true, plan: this.summary() };
   }
 
+  /**
+   * A run that ended on a pull request of the plan — its review, a fix, its
+   * conflicts — kept with its last lines, so its console still shows the work
+   * once the run is over. Kept apart from the plan, which is sent whole at
+   * every step: the console asks for these when it is opened.
+   */
+  onActivity(run) {
+    if (!run?.done || !run.repoId || !run.prId) return;
+    const key = keyOf(run.repoId, run.prId);
+    if (!this.item(key)) return;
+    const kept = this.runsOf(key);
+    kept.push({ kind: run.kind, startedAt: run.startedAt ? new Date(run.startedAt).toISOString() : null, endedAt: new Date(this.now()).toISOString(), cancelled: Boolean(run.cancelled), lines: (run.lines ?? []).slice(-80).map((line) => String(line).slice(0, 600)) });
+    this.store.setPref(`autopilot.runs:${key}`, JSON.stringify(kept.slice(-8)));
+    this.emit({ type: 'plan-runs', key });
+  }
+
+  runsOf(key) {
+    try {
+      const value = JSON.parse(this.store.pref(`autopilot.runs:${key}`, '') || '[]');
+      return Array.isArray(value) ? value : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** What the console of one pull request shows besides its live run: the runs that ended. */
+  console({ key }) {
+    const item = this.item(String(key ?? ''));
+    if (!item) throw new Error('That pull request is not in the plan.');
+    return { ok: true, runs: this.runsOf(item.key) };
+  }
+
   /** What the person told this pull request, as one note for a fix or a resolution. */
   noteFor(item) {
     const said = (item.directives ?? []).map((one) => one.text).join('\n\n');
