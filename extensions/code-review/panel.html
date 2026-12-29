@@ -1180,6 +1180,17 @@
   .plan-log summary { cursor: pointer; }
   .plan-log div { padding: 1px 0; }
   .plan-chip { font-size: 0.833rem; }
+  .plan-order { display: inline-block; min-width: 18px; margin-right: 6px; color: var(--text-faint); font-variant-numeric: tabular-nums; }
+  .plan-dep { margin: 2px 0 0 24px; font-size: 0.875rem; }
+  .plan-row.open td { border-bottom: 0; }
+  .plan-console-row td { padding-top: 0; }
+  .plan-console { border: 1px solid var(--border); border-radius: 8px; background: var(--bg); overflow: hidden; }
+  .plan-lines { max-height: 260px; overflow: auto; padding: 8px 10px; font-size: 0.875rem; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+  .plan-line.plan-run { color: var(--accent); margin-top: 4px; }
+  .plan-told { padding: 6px 10px; border-top: 1px solid var(--border); font-size: 0.917rem; }
+  .plan-told ul { margin: 4px 0 0 18px; padding: 0; }
+  .plan-say { padding: 8px 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+  .plan-say textarea { width: 100%; box-sizing: border-box; resize: vertical; font: inherit; }
   .count.plan-asking { background: var(--bad-soft, var(--bg-elevated)); color: var(--danger); }
 </style>
 
@@ -6612,6 +6623,17 @@
    * sessions talk to each other through their own tools; this is where a person
    * sees it.
    */
+  function planSay(key, verb, done) {
+    var field = 'plan-say:' + key;
+    var text = String(state.edits[field] || '').trim();
+    if (!text) { say('Write what it should do first.', true); return; }
+    act('plan-say-' + key, function () { return call(verb, { key: key, text: text }); }, function (r) {
+      state.plan = r.plan;
+      delete state.edits[field];
+      say(done);
+    });
+  }
+
   /** The tab's name, with how many pull requests are on their way and how many wait for you. */
   function planTabLabel() {
     var p = state.plan;
@@ -6714,8 +6736,13 @@
         if (item.state === 'needs-you' || item.state === 'skipped' || item.state === 'waiting') actions += '<button class="btn small" data-act="plan-retry" data-key="' + esc(item.key) + '">' + (item.state === 'waiting' ? 'Look now' : 'Retry') + '</button>';
         if (item.state !== 'merged' && item.state !== 'skipped' && !item.busy) actions += '<button class="btn small" data-act="plan-skip" data-key="' + esc(item.key) + '" title="Leave it out of the plan, kept in the list">Leave out</button>';
         if (!item.busy) actions += '<button class="btn small" data-act="plan-remove" data-key="' + esc(item.key) + '" title="Out of the plan; a repository in the plan will not take it in again">×</button>';
-        html += '<tr><td><button class="link" data-act="open-pr" data-repo="' + esc(item.repoId) + '" data-pr="' + item.prId + '">#' + item.prId + '</button> <span class="dim">' + esc(item.title) + '</span>' +
-            (item.author ? ' <span class="faint">' + esc(item.author) + '</span>' : '') + '</td>' +
+        actions = '<button class="btn small' + (open ? ' on' : '') + '" data-act="plan-console" data-key="' + esc(item.key) + '" title="What it is doing now, and a place to tell it something">Console</button>' + actions;
+        var open = planConsoleOpen(item);
+        var afterText = (item.after || []).length ? 'after #' + item.after.map(function (one) { return one.prId; }).join(', #') : '';
+        html += '<tr class="plan-row' + (open ? ' open' : '') + '"><td><span class="plan-order" title="Its place in this repository\'s merge order">' + (item.order || '·') + '</span>' +
+            '<button class="link" data-act="open-pr" data-repo="' + esc(item.repoId) + '" data-pr="' + item.prId + '">#' + item.prId + '</button> <span class="dim">' + esc(item.title) + '</span>' +
+            (item.author ? ' <span class="faint">' + esc(item.author) + '</span>' : '') +
+            (afterText || item.pulledBy ? '<div class="faint plan-dep">' + esc(afterText) + (afterText && item.pulledBy ? ' · ' : '') + (item.pulledBy ? 'brought in: #' + item.pulledBy + ' is built on it' : '') + '</div>' : '') + '</td>' +
           '<td><div class="row" style="gap:6px"><span class="chip ' + st[1] + '">' + (item.busy ? '<span class="dot busy"></span>' : '') + st[0] + '</span>' + (item.state === 'merged' ? '' : planSteps(item)) + '</div>' +
             (item.why ? '<div class="' + (item.state === 'needs-you' ? 'bad' : 'faint') + ' plan-why">' + esc(item.why) + '</div>' : '') +
             (item.log && item.log.length ? '<details class="plan-log"><summary class="faint">' + esc(last.text) + ' · ' + esc(when(last.at)) + '</summary>' +
@@ -6723,6 +6750,7 @@
           '<td class="nowrap">' + (item.reviews || 0) + ' / ' + esc(max) + '</td>' +
           '<td class="num faint nowrap">' + (item.spentUsd ? money(item.spentUsd) : '—') + '</td>' +
           '<td class="nowrap">' + actions + '</td></tr>';
+        if (open) html += '<tr class="plan-console-row"><td colspan="5">' + planConsole(item) + '</td></tr>';
       });
       html += '</table>';
     });
@@ -6731,6 +6759,45 @@
       (finished ? '<button class="btn small" data-act="plan-clear"' + busyAttr('plan-clear') + '>Clear the finished ' + finished + '</button> ' : '') +
       '<button class="btn small" data-act="plan-clear-all"' + busyAttr('plan-clear') + ' title="Empty the plan, its repositories included">Empty the plan</button></div>';
     return html + '</div>';
+  }
+
+  /** Open when somebody opened it, or by itself while it works or waits for you — until somebody closes it. */
+  function planConsoleOpen(item) {
+    var choice = state.planConsole && state.planConsole[item.key];
+    if (choice === true || choice === false) return choice;
+    return Boolean(item.busy) || item.state === 'needs-you';
+  }
+
+  /**
+   * A pull request's console: what Claude is doing for it right now, line by
+   * line as the run reports it, then the plan's own steps — and where to tell
+   * it something: guidance its next fixes and conflict resolutions follow, or
+   * a task it fixes before it merges.
+   */
+  function planConsole(item) {
+    var runs = runningList().filter(function (run) { return run.repoId === item.repoId && Number(run.prId) === Number(item.prId); });
+    var lines = [];
+    (item.log || []).slice(-12).forEach(function (one) { lines.push('<div class="plan-line"><span class="faint">' + esc(clock(one.at)) + '</span> ' + esc(one.text) + '</div>'); });
+    runs.forEach(function (run) {
+      lines.push('<div class="plan-line plan-run">▶ ' + esc(runLabel(run)) + (run.startedAt ? ' <span class="faint">· ' + esc(when(new Date(run.startedAt).toISOString())) + '</span>' : '') + '</div>');
+      (run.lines || []).slice(-40).forEach(function (text) { lines.push('<div class="plan-line">' + esc(text) + '</div>'); });
+    });
+    if (!lines.length) lines.push('<div class="plan-line faint">Nothing yet.</div>');
+    var say = 'plan-say:' + item.key;
+    var told = (item.directives || []).map(function (one) { return '<li>' + esc(one.text) + ' <span class="faint">' + esc(when(one.at)) + '</span></li>'; }).join('');
+    return '<div class="plan-console"><div class="ws-lines plan-lines mono">' + lines.join('') + '</div>' +
+      (told ? '<div class="plan-told"><span class="faint">It follows, in its fixes and conflict resolutions:</span><ul>' + told + '</ul></div>' : '') +
+      (item.state === 'merged' || item.state === 'closed' ? '' :
+        '<div class="plan-say"><textarea rows="2" data-edit="' + esc(say) + '" placeholder="Tell it something: how to fix things here, what not to touch — or a change to make before it merges">' + esc(state.edits[say] || '') + '</textarea>' +
+        '<div class="row"><span class="faint">' + (item.state === 'needs-you' ? 'Saying something sends it on from where it stopped.' : 'Guidance applies from its next fix on.') + '</span><span class="spacer"></span>' +
+        '<button class="btn small" data-act="plan-task" data-key="' + esc(item.key) + '"' + busyAttr('plan-say-' + item.key) + ' title="Written as a task in its workshop: fixed, pushed, and only then merged">Add as a task</button> ' +
+        '<button class="btn small primary" data-act="plan-direct" data-key="' + esc(item.key) + '"' + busyAttr('plan-say-' + item.key) + '>Tell it</button></div></div>') +
+      '</div>';
+  }
+
+  function clock(iso) {
+    var d = new Date(iso);
+    return isNaN(d) ? '' : String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0');
   }
 
   function planField(label, field, value, min, max, hint) {
@@ -7342,6 +7409,15 @@
         say(r.added ? r.added + ' pull request' + (r.added === 1 ? '' : 's') + ' added to the plan.' : 'They were in the plan already.');
       });
     },
+    'plan-console': function (el) {
+      var key = el.getAttribute('data-key');
+      var item = (state.plan && state.plan.items || []).filter(function (one) { return one.key === key; })[0];
+      state.planConsole = state.planConsole || {};
+      state.planConsole[key] = !(item && planConsoleOpen(item));
+      draw();
+    },
+    'plan-direct': function (el) { planSay(el.getAttribute('data-key'), 'planDirect', 'It will follow that from its next step.'); },
+    'plan-task': function (el) { planSay(el.getAttribute('data-key'), 'planTask', 'Written as a task: it is fixed before the merge.'); },
     'plan-pause': function () { act('plan-pause', function () { return call('planPause'); }, function (r) { state.plan = r.plan; }); },
     'plan-resume': function () { act('plan-resume', function () { return call('planResume'); }, function (r) { state.plan = r.plan; }); },
     'plan-retry': function (el) { var key = el.getAttribute('data-key'); act('plan-retry-' + key, function () { return call('planRetry', { key: key }); }, function (r) { state.plan = r.plan; }); },

@@ -61,7 +61,9 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
       return { ok: true, published, errors: [] };
     },
     verify: async () => { throw new Error('Nothing left to verify: the published comments already have a verdict or are closed.'); },
-    orderOf: (repoId, prId) => (order[prId] ?? []).filter((other) => pr(other)?.state === 'OPEN').map((other) => ({ prId: other, title: '', why: 'clash' })),
+    // `order[pr]`: the ones it goes after, as numbers (same lines) or as { prId, why: 'built' } (its branch was cut from that one).
+    orderOf: (repoId, prId) => (order[prId] ?? []).map((other) => (typeof other === 'object' ? other : { prId: other, why: 'clash' }))
+      .filter((other) => pr(other.prId)?.state === 'OPEN').map((other) => ({ prId: other.prId, title: '', why: other.why })),
     checkConflicts: async (repoId, prId) => (conflicts[prId] ? conflicts[prId].splice(0) : []),
     mergeHold: () => null,
     readChecks: async (repoId, prId) => ({ state: (checks[prId] ?? []).shift() ?? 'SUCCESS', failed: [] }),
@@ -75,8 +77,8 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
   const fixer = {
     running: () => [],
     autoSkip: () => null,
-    fixAll: async (ids) => {
-      calls.push(`fix ${ids.length}`);
+    fixAll: async (ids, { note = '' } = {}) => {
+      calls.push(`fix ${ids.length}${note ? ` (${note.split('\n').pop()})` : ''}`);
       for (const id of ids) {
         const one = findings.find((f) => f.id === id);
         one.resolution = 'RESOLVED';
@@ -92,6 +94,11 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
       return { ok: true };
     },
     fix: async () => null,
+    addTask: (repoId, prId, { text }) => {
+      const one = { id: `t${++seq}`, reviewId: null, prId: Number(prId), title: text, askedBy: 'you' };
+      findings.push(one);
+      return one;
+    },
   };
   const service = {
     prView: (repoId, prId) => ({ mergeGate: gate[prId] ?? null, mergeHold: null, mergeRefusal: null }),
@@ -120,7 +127,7 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
 test('two reviews per pull request: review, fix, review the delta, fix, then merge', async () => {
   const w = world({ found: { 1: [5, 2, 9] } });
   w.addPr(1);
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   w.plan.configure({ maxReviews: 2 });
   await w.settle();
   assert.deepEqual(w.calls, ['review 1', 'publish 1 5', 'fix 5', 'push 1', 'review 1', 'publish 1 2', 'fix 2', 'push 1', 'approve 1', 'merge 1']);
@@ -135,7 +142,7 @@ test('one review per pull request: the fixes go to the merge unreviewed', async 
   const w = world({ found: { 1: [3, 4] } });
   w.addPr(1);
   w.plan.configure({ maxReviews: 1 });
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
   assert.deepEqual(w.calls.filter((call) => call.startsWith('review')), ['review 1']);
   assert.equal(w.plan.item('r1#1').state, 'merged');
@@ -145,7 +152,7 @@ test('a repository can have a number of reviews of its own', async () => {
   const w = world({ found: { 1: [1, 1, 1, 1] } });
   w.addPr(1);
   w.plan.configure({ maxReviews: 1, repoReviews: { r1: 3 } });
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
   assert.equal(w.calls.filter((call) => call.startsWith('review')).length, 3);
 });
@@ -153,7 +160,7 @@ test('a repository can have a number of reviews of its own', async () => {
 test('a review that finds nothing goes straight on to the merge', async () => {
   const w = world({ found: { 1: [0] } });
   w.addPr(1);
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
   assert.deepEqual(w.calls, ['review 1', 'approve 1', 'merge 1']);
 });
@@ -162,7 +169,7 @@ test('merged in order: one that merges after another waits for it', async () => 
   const w = world({ order: { 1: [2] } });
   w.addPr(1);
   w.addPr(2);
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
   await w.settle();
   const merges = w.calls.filter((call) => call.startsWith('merge'));
   assert.deepEqual(merges, ['merge 2', 'merge 1']);
@@ -172,7 +179,7 @@ test('a person who asked for changes stops it, and the rest go on', async () => 
   const w = world({ approvals: { 1: [{ who: 'bob', byUs: false, state: 'CHANGES_REQUESTED' }] } });
   w.addPr(1);
   w.addPr(2);
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
   await w.settle();
   assert.equal(w.plan.item('r1#1').state, 'needs-you');
   assert.match(w.plan.item('r1#1').why, /bob asked for changes/);
@@ -183,7 +190,7 @@ test('a person who asked for changes stops it, and the rest go on', async () => 
 test('a gate it cannot pass by itself is said, not merged over', async () => {
   const w = world({ gate: { 1: { source: 'migrations', message: 'V12 is taken twice.', held: true } } });
   w.addPr(1);
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
   assert.ok(!w.calls.includes('merge 1'));
   assert.equal(w.plan.item('r1#1').state, 'needs-you');
@@ -193,7 +200,7 @@ test('a gate it cannot pass by itself is said, not merged over', async () => {
 test('conflicts are resolved before the build and the merge', async () => {
   const w = world({ conflicts: { 1: ['a.js'] }, checks: { 1: ['PENDING', 'SUCCESS'] } });
   w.addPr(1);
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
   assert.deepEqual(w.calls, ['review 1', 'resolve 1', 'approve 1', 'merge 1']);
 });
@@ -201,7 +208,7 @@ test('conflicts are resolved before the build and the merge', async () => {
 test('a DO NOT MERGE pull request is left out, even when chosen', async () => {
   const w = world();
   w.addPr(1, { title: 'DO NOT MERGE: spike' });
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
   assert.equal(w.plan.item('r1#1').state, 'skipped');
   assert.ok(!w.calls.some((call) => call.startsWith('merge')));
@@ -210,7 +217,7 @@ test('a DO NOT MERGE pull request is left out, even when chosen', async () => {
 test('a repository in the plan brings its new pull requests in, but not one a person took out', async () => {
   const w = world();
   w.addPr(1);
-  w.plan.add({ repos: ['r1'] });
+  await w.plan.add({ repos: ['r1'] });
   w.plan.pause();
   w.plan.remove({ key: 'r1#1' });
   w.addPr(2);
@@ -224,7 +231,7 @@ test('commits that are not the plan\'s are reviewed even after its reviews are u
   const w = world({ found: { 1: [0, 0] } });
   w.addPr(1);
   w.plan.configure({ maxReviews: 1 });
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   // Held at the gate so a person can push before the merge.
   w.plan.configure({});
   w.plan.plan.status = 'paused';
@@ -240,7 +247,7 @@ test('commits that are not the plan\'s are reviewed even after its reviews are u
 test('a restart takes up the step that was running', async () => {
   const w = world();
   w.addPr(1);
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   const saved = JSON.parse(w.prefs['autopilot.plan']);
   saved.items[0].state = 'working';
   saved.items[0].step = 'gate';
@@ -256,9 +263,54 @@ test('the plan pauses when its budget is spent', async () => {
   const w = world({ found: { 1: [2] } });
   w.addPr(1);
   w.plan.configure({ budgetUsd: 0.4 });
-  w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
   assert.equal(w.plan.plan.status, 'paused');
   assert.ok(!w.calls.includes('merge 1'));
   assert.ok(w.notes.some((note) => /budget/.test(note)));
+});
+
+test('a pull request built on another brings that one into the plan, and merges after it', async () => {
+  const w = world({ order: { 2: [{ prId: 1, why: 'built' }] } });
+  w.addPr(1);
+  w.addPr(2);
+  const out = await w.plan.add({ prs: [{ repoId: 'r1', prId: 2 }] });
+  assert.equal(out.pulled, 1);
+  assert.equal(w.plan.item('r1#1').pulledBy, 2);
+  assert.deepEqual(w.plan.summary().items.map((item) => [item.prId, item.order]), [[1, 1], [2, 2]]);
+  await w.settle();
+  assert.deepEqual(w.calls.filter((call) => call.startsWith('merge')), ['merge 1', 'merge 2']);
+});
+
+test('the merge order is worked out before the start, chains included', async () => {
+  const w = world({ order: { 3: [2], 2: [{ prId: 1, why: 'built' }] } });
+  w.addPr(1);
+  w.addPr(2);
+  w.addPr(3);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 3 }, { repoId: 'r1', prId: 2 }] });
+  const items = w.plan.summary().items;
+  assert.deepEqual(items.map((item) => item.prId), [1, 2, 3]);
+  assert.deepEqual(items.find((item) => item.prId === 3).after, [{ prId: 2, why: 'clash' }]);
+});
+
+test('what the person says goes to the next fixes', async () => {
+  const w = world({ found: { 1: [2] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.direct({ key: 'r1#1', text: 'Keep the public API as it is.' });
+  await w.settle();
+  assert.ok(w.calls.includes('fix 2 (Keep the public API as it is.)'));
+  assert.ok(w.plan.item('r1#1').log.some((one) => one.text === 'You: Keep the public API as it is.'));
+});
+
+test('a task written into the plan is fixed and pushed before the merge', async () => {
+  const w = world({ found: { 1: [0] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.task({ key: 'r1#1', text: 'Rename total to amount' });
+  await w.settle();
+  const fix = w.calls.indexOf('fix 1');
+  assert.ok(fix >= 0, w.calls.join(', '));
+  assert.ok(fix < w.calls.indexOf('push 1'));
+  assert.ok(w.calls.indexOf('push 1') < w.calls.indexOf('merge 1'));
 });

@@ -59,9 +59,17 @@ function emptyPlan() {
   return { status: 'idle', createdAt: null, settings: { ...DEFAULTS, repoReviews: {} }, scope: { all: false, repos: [] }, removed: [], items: [], holds: {}, announcedDone: false };
 }
 
-/** A finding the plan still has to fix: ours, published, alive, and not settled by a fix or a verdict. */
+/** Who a task typed into the workshop is asked by (review-store's TASK_ASKER). */
+const TASK_ASKER = 'you';
+
+/**
+ * A finding the plan still has to fix, not settled by a fix or a verdict: one of
+ * the review's, once published, or a task a person (or the plan, for a red
+ * build) wrote into the workshop.
+ */
 function wantsFix(finding) {
-  return !finding.askedBy && Boolean(finding.publishedId) && !finding.dismissedAt && !rules.closed(finding) &&
+  const ours = finding.askedBy === TASK_ASKER || (!finding.askedBy && Boolean(finding.publishedId));
+  return ours && !finding.dismissedAt && !rules.closed(finding) && !finding.closedAt &&
     finding.resolution !== 'RESOLVED' && finding.resolution !== 'WONT_FIX';
 }
 
@@ -183,7 +191,7 @@ class ReviewPlan {
    * of these repositories (`repos`), or of all of them (`all`). A repository or
    * all of them is a scope: pull requests opened later join on their own.
    */
-  add({ prs = [], repos = [], all = false } = {}) {
+  async add({ prs = [], repos = [], all = false } = {}) {
     const plan = this.plan;
     plan.createdAt ??= new Date(this.now()).toISOString();
     if (all) plan.scope.all = true;
@@ -201,14 +209,78 @@ class ReviewPlan {
       if (this.addOne(repoId, prId, { chosen: true })) added += 1;
     }
     added += this.absorbScope();
+    const pulled = await this.analyze();
     if (plan.status === 'idle') plan.status = 'running';
     plan.announcedDone = false;
     this.save();
     this.wake();
-    return { ok: true, added, plan: this.summary() };
+    return { ok: true, added: added + pulled, pulled, plan: this.summary() };
   }
 
-  addOne(repoId, prId, { chosen = false } = {}) {
+  /**
+   * The look before the start: which pull requests merge after which, read
+   * afresh for every repository in the plan, and the ones a pull request in it
+   * was built on brought in too — merging a branch cut from another takes that
+   * other's commits with it, so both go in, in their order. Then each
+   * repository's merge order, numbered. Answers how many were brought in.
+   */
+  async analyze() {
+    const repos = [...new Set(this.plan.items.filter((item) => !FINISHED.has(item.state)).map((item) => item.repoId))];
+    for (const repoId of repos) {
+      // What foresee works out is what orderOf answers; read now rather than at the next list read.
+      if (typeof this.engine.foresee === 'function') await this.engine.foresee(repoId).catch(() => null);
+    }
+    let pulled = 0;
+    for (let pass = 0; pass < 10; pass += 1) {
+      let more = 0;
+      for (const item of [...this.plan.items]) {
+        if (FINISHED.has(item.state)) continue;
+        for (const one of this.engine.orderOf?.(item.repoId, item.prId) ?? []) {
+          if (one.why !== 'built') continue;
+          const key = keyOf(item.repoId, one.prId);
+          if (this.item(key)) continue;
+          if (this.addOne(item.repoId, one.prId, { pulledBy: item.prId })) more += 1;
+        }
+      }
+      pulled += more;
+      if (!more) break;
+    }
+    this.number();
+    return pulled;
+  }
+
+  /**
+   * Each repository's pull requests in the order they merge in: one after the
+   * ones of the plan it goes after (`orderOf`), the oldest first among equals.
+   * A circle — two that each say the other goes first — is broken by age.
+   */
+  number() {
+    const byRepo = new Map();
+    for (const item of this.plan.items) {
+      if (!byRepo.has(item.repoId)) byRepo.set(item.repoId, []);
+      byRepo.get(item.repoId).push(item);
+    }
+    for (const [repoId, items] of byRepo) {
+      const inPlan = new Map(items.map((item) => [item.prId, item]));
+      const after = new Map(items.map((item) => [item.prId, (this.engine.orderOf?.(repoId, item.prId) ?? []).filter((one) => inPlan.has(one.prId)).map((one) => ({ prId: one.prId, why: one.why }))]));
+      const placed = [];
+      const done = new Set();
+      const left = [...items].sort((a, b) => a.prId - b.prId);
+      while (left.length) {
+        let index = left.findIndex((item) => after.get(item.prId).every((one) => done.has(one.prId) || FINISHED.has(inPlan.get(one.prId)?.state)));
+        if (index < 0) index = 0;
+        const [next] = left.splice(index, 1);
+        placed.push(next);
+        done.add(next.prId);
+      }
+      placed.forEach((item, index) => {
+        item.order = index + 1;
+        item.after = after.get(item.prId);
+      });
+    }
+  }
+
+  addOne(repoId, prId, { chosen = false, pulledBy = null } = {}) {
     const key = keyOf(repoId, prId);
     const there = this.item(key);
     if (there) {
@@ -237,7 +309,9 @@ class ReviewPlan {
       updates: 0,
       order: 0,
       nextAt: 0,
-      log: [{ at: new Date(this.now()).toISOString(), text: chosen ? 'Added to the plan.' : 'Joined the plan: a new pull request of a repository in it.' }],
+      directives: [],
+      pulledBy,
+      log: [{ at: new Date(this.now()).toISOString(), text: pulledBy ? `Brought into the plan: PR #${pulledBy} was built on it, so it merges first.` : chosen ? 'Added to the plan.' : 'Joined the plan: a new pull request of a repository in it.' }],
     });
     return true;
   }
@@ -291,6 +365,50 @@ class ReviewPlan {
     this.releaseLane(item);
     this.set(item, { state: 'skipped', why: 'Left out by you.' }, 'Left out by you.');
     return { ok: true, plan: this.summary() };
+  }
+
+  /**
+   * A word from the person to this pull request's next steps: kept, said in its
+   * console, and handed to every fix and conflict resolution from now on — the
+   * way a note is handed to one fix by hand. One that was waiting for a person
+   * goes on from where it stopped.
+   */
+  direct({ key, text }) {
+    const item = this.item(String(key ?? ''));
+    if (!item) throw new Error('That pull request is not in the plan.');
+    const said = String(text ?? '').trim().slice(0, 4000);
+    if (!said) throw new Error('Say what it should do.');
+    item.directives = [...(item.directives ?? []), { at: new Date(this.now()).toISOString(), text: said }].slice(-20);
+    this.log(item, `You: ${said}`);
+    if (item.state === 'needs-you') Object.assign(item, { state: 'queued', why: null, nextAt: 0, gateLoops: 0 });
+    this.save();
+    this.wake();
+    return { ok: true, plan: this.summary() };
+  }
+
+  /**
+   * Something to change before it merges, written as a task in its workshop:
+   * the plan fixes it like a finding, pushes it, and only then merges.
+   */
+  task({ key, text }) {
+    const item = this.item(String(key ?? ''));
+    if (!item) throw new Error('That pull request is not in the plan.');
+    const said = String(text ?? '').trim().slice(0, 8000);
+    if (!said) throw new Error('Say what to change.');
+    if (item.state === 'merged') throw new Error(`PR #${item.prId} is merged already.`);
+    this.fixer.addTask(item.repoId, item.prId, { text: said, title: said.split('\n')[0].slice(0, 120) });
+    this.log(item, `Task from you: ${said.split('\n')[0].slice(0, 200)}`);
+    // Not yet past the merge: back to fixing at once, unless a step is running (the gate sends it there before merging).
+    if (!this.running.has(item.key)) Object.assign(item, { state: 'queued', step: 'fix', why: null, nextAt: 0, gateLoops: 0 });
+    this.save();
+    this.wake();
+    return { ok: true, plan: this.summary() };
+  }
+
+  /** What the person told this pull request, as one note for a fix or a resolution. */
+  noteFor(item) {
+    const said = (item.directives ?? []).map((one) => one.text).join('\n\n');
+    return said ? `What the person running the plan asked for, to follow in this pull request:\n${said}` : '';
   }
 
   pause() {
@@ -387,7 +505,8 @@ class ReviewPlan {
     this.ticking = true;
     try {
       await this.readScope();
-      if (this.absorbScope()) this.save();
+      if (this.absorbScope()) await this.analyze();
+      this.number();
       this.settleOutside();
       this.watchMerged();
       if (this.overBudget()) return;
@@ -647,7 +766,7 @@ class ReviewPlan {
     if (!eligible.length) return { next: 'push' };
     const budget = Number(this.plan.settings.budgetUsd) || 0;
     const before = () => (budget > 0 && this.spent() >= budget ? `the plan has spent its $${budget.toFixed(2)} budget` : null);
-    const result = await this.fixer.fixAll(eligible.map((finding) => finding.id), { automatic: true, before });
+    const result = await this.fixer.fixAll(eligible.map((finding) => finding.id), { automatic: true, before, note: this.noteFor(item) });
     if (result.stopped) return { stop: `Fixing stopped: ${result.stopped.reason}` };
     return { next: 'push', said: `Fixed ${result.committed} of ${eligible.length} finding(s) in the workshop${result.errors.length ? `; ${result.errors.length} could not be` : ''}.` };
   }
@@ -693,8 +812,11 @@ class ReviewPlan {
       if (other && !FINISHED.has(other.state)) {
         return { wait: 60 * 1000, why: `It merges after PR #${one.prId} (${one.why === 'built' ? 'its branch was cut from it' : 'both change the same lines'}).` };
       }
-      // Cut from a branch nobody is merging: merging this one would take that one's commits in with it.
-      if (!other && one.why === 'built') return { stop: `Its branch was cut from PR #${one.prId}, which is not in the plan: add that one too, or merge it first.` };
+      // Cut from a branch the plan does not have: merging this one would take that one's commits in with it, so that one comes in first.
+      if (!other && one.why === 'built' && this.addOne(item.repoId, one.prId, { pulledBy: item.prId })) {
+        this.number();
+        return { wait: 30 * 1000, why: `Its branch was cut from PR #${one.prId}: that one was brought into the plan, and merges first.` };
+      }
     }
     return { next: 'update' };
   }
@@ -723,7 +845,7 @@ class ReviewPlan {
     const paths = await this.engine.checkConflicts(item.repoId, item.prId, { fetch: true }).catch(() => null);
     if (paths === null) return { wait: 60 * 1000, why: 'Its conflicts could not be checked (the fetch failed); trying again in a minute.' };
     if (paths.length) {
-      const done = await this.service.fixAndMaybeMerge(item.repoId, item.prId, { merge: false });
+      const done = await this.service.fixAndMaybeMerge(item.repoId, item.prId, { merge: false, note: this.noteFor(item) });
       await this.engine.loadPr(item.repoId, item.prId).catch(() => null);
       this.ownHead(item);
       return { next: 'build', said: `Conflicts: ${done}.` };
@@ -750,12 +872,15 @@ class ReviewPlan {
     this.releaseLane(item);
     const task = await this.service.fixBuild(item.repoId, item.prId);
     if (!task?.finding?.id) return { stop: 'The failed build could not be turned into a fix.' };
-    await this.fixer.fix(task.finding.id, { automatic: true });
+    await this.fixer.fix(task.finding.id, { automatic: true, note: this.noteFor(item) });
     return { next: 'push', said: `The build failed: fix attempt ${item.buildFixes} of ${limit}.` };
   }
 
   /** The board's gate, and what the plan does about each reason it gives. */
   async stepGate(item) {
+    // A task written while it went on: fixed before anything merges.
+    const fixes = this.store.fixesForPr(item.repoId, item.prId);
+    if (this.store.findingsForPr(item.repoId, item.prId).some((finding) => finding.askedBy === TASK_ASKER && wantsFix(finding) && !this.fixer.autoSkip(finding, fixes))) return { next: 'fix' };
     const view = this.service.prView(item.repoId, item.prId);
     const gate = view.mergeGate;
     item.gateLoops += 1;
@@ -787,7 +912,6 @@ class ReviewPlan {
         if (/not published or dismissed/.test(gate.message)) return { next: 'publish' };
         if (/not verified/.test(gate.message)) return { next: 'verify' };
         if (/not resolved/.test(gate.message)) {
-          const fixes = this.store.fixesForPr(item.repoId, item.prId);
           const left = this.store.findingsForPr(item.repoId, item.prId).filter(wantsFix);
           if (left.some((finding) => !this.fixer.autoSkip(finding, fixes))) return { next: 'fix' };
           return { stop: `${gate.message} Automatic fixing will not try them again: ${left.map((finding) => `"${finding.title}" (${this.fixer.autoSkip(finding, fixes)})`).slice(0, 3).join('; ')}.` };

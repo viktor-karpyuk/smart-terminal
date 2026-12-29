@@ -1359,7 +1359,7 @@ class ReviewService {
     return { ...slim, busy, moved };
   }
 
-  async fixAndMaybeMerge(repoId, prId, { merge = false, strategy = 'MERGE_COMMIT', waitMs = 30 * 60 * 1000, everyMs = 30 * 1000 } = {}) {
+  async fixAndMaybeMerge(repoId, prId, { merge = false, strategy = 'MERGE_COMMIT', waitMs = 30 * 60 * 1000, everyMs = 30 * 1000, note = '' } = {}) {
     const e = this.engine;
     const c = this.conflicts;
     const done = [];
@@ -1372,10 +1372,10 @@ class ReviewService {
       const current = job && ['PROPOSED', 'RESOLVED'].includes(job.state) && job.head === pr.headSha;
       if (!current) job = await c.analyze(repoId, prId);
       if (job?.state !== 'CLEAN') {
-        if (job?.state !== 'RESOLVED') job = await c.resolve(repoId, prId);
+        if (job?.state !== 'RESOLVED') job = await c.resolve(repoId, prId, note ? { note } : {});
         const failing = (one) => one?.check && ['FAILED', 'TIMEOUT'].includes(one.check.state);
         // Told what the check said, once: resolve carries the failure into its note.
-        if (failing(job)) job = await c.resolve(repoId, prId);
+        if (failing(job)) job = await c.resolve(repoId, prId, note ? { note } : {});
         if (failing(job)) throw new Error(`its conflicts were resolved, but the repository's check still fails (${job.check.state}): the resolution is waiting on the pull request for you, not pushed`);
         await c.push(repoId, prId, { sha: job.sha });
         done.push(`${paths.length} conflicting file${paths.length === 1 ? '' : 's'} resolved and pushed`);
@@ -2406,6 +2406,8 @@ class ReviewService {
       planClear: (args) => s.plan.clear({ all: Boolean(args.all) }),
       planConfigure: (args) => s.plan.configure(args),
       planRelease: (args) => s.plan.release({ repoId: str(args.repoId, 'A repository') }),
+      planDirect: (args) => s.plan.direct({ key: str(args.key, 'A pull request'), text: args.text }),
+      planTask: (args) => s.plan.task({ key: str(args.key, 'A pull request'), text: args.text }),
       bus: () => ({ ok: true, ...s.bus.overview() }),
       fileText: async (args) => ({ ok: true, ...(await s.prFileText(str(args.repoId, 'A repository'), num(args.prId), str(args.file, 'A file'))) }),
       /** An answer in any thread of the PR, from the line it hangs on: someone else's comment or one of ours. */
