@@ -489,7 +489,7 @@ class ReviewPlan {
     const item = this.item(String(key ?? ''));
     if (!item) throw new Error('That pull request is not in the plan.');
     if (!['needs-you', 'skipped', 'waiting'].includes(item.state)) return { ok: true, plan: this.summary() };
-    this.set(item, { state: 'queued', why: null, nextAt: 0, gateLoops: 0 }, 'Tried again.');
+    this.set(item, { state: 'queued', why: null, nextAt: 0, gateLoops: 0, verifiedAtGate: null }, 'Tried again.');
     if (this.plan.status === 'idle') this.plan.status = 'running';
     this.save();
     this.wake();
@@ -1159,6 +1159,24 @@ class ReviewPlan {
           return { stop: `${gate.message} Automatic fixing will not try them again: ${left.map((finding) => `"${finding.title}" (${this.fixer.autoSkip(finding, fixes)})`).slice(0, 3).join('; ')}.` };
         }
         if (/not been reviewed/.test(gate.message)) return { next: 'review' };
+        /*
+         * Comments of ours are still open and nothing came after the review:
+         * the board will not merge that. Most often the code already does what
+         * they asked (fixed before the plan took it): a verification at this
+         * head says so and closes them. What is left and can still be fixed is
+         * fixed; only what automatic fixing will not try again is a person's.
+         */
+        if (/No new commits since the review/.test(gate.message)) {
+          const head = this.store.pr(item.repoId, item.prId)?.headSha;
+          if (item.verifiedAtGate !== head) {
+            item.verifiedAtGate = head;
+            return { next: 'verify', said: 'Comments are still open and nothing came after the review: checking whether the code already settles them.' };
+          }
+          const fixes = this.store.fixesForPr(item.repoId, item.prId);
+          const left = this.store.findingsForPr(item.repoId, item.prId).filter(wantsFix);
+          if (left.some((finding) => !this.fixer.autoSkip(finding, fixes)) && this.store.repo(item.repoId)?.fixMode !== 'OFF') return { next: 'fix' };
+          return { stop: `${gate.message} ${left.length ? `Still open, and automatic fixing will not try again: ${left.map((finding) => `"${finding.title}" (${this.fixer.autoSkip(finding, fixes) ?? 'fixes are off'})`).slice(0, 3).join('; ')}.` : 'Its open comments are not ones the plan can fix.'} Answer or close them on the pull request, or tell it what to do.` };
+        }
         return { stop: gate.message };
       }
       default:
@@ -1184,6 +1202,7 @@ class ReviewPlan {
     if (job?.state === 'CLEAN') return 'Its conflicts went away: it merges cleanly now.';
     const failing = (one) => one?.check && ['FAILED', 'TIMEOUT'].includes(one.check.state);
     let last = null;
+    let reread = 0;
     for (let attempt = 1; attempt <= tries; attempt += 1) {
       if (job?.state === 'RESOLVED' && !failing(job)) break;
       const note = [this.noteFor(item), SIDES_RULE, last ? `The previous attempt did not get through: ${last}` : ''].filter(Boolean).join('\n\n');
@@ -1193,6 +1212,21 @@ class ReviewPlan {
       } catch (error) {
         last = String(error?.message ?? error).slice(0, 600);
         if (/cancel/i.test(last)) throw error;
+        /*
+         * The target moved since the analysis, or there is no proposal left to
+         * carry out: not an attempt that failed, a reading that is stale. Read
+         * again and try again — the three attempts went by in one second before,
+         * each refused for the same stale proposal.
+         */
+        if (/analy[sz]e (again|the conflicts first)|no proposal|moved since the analysis/i.test(last) && reread < 3) {
+          reread += 1;
+          this.log(item, `The conflicts' analysis was out of date (${last.slice(0, 120)}): read again.`);
+          job = await c.analyze(item.repoId, item.prId);
+          if (job?.state === 'CLEAN') return 'Its conflicts went away once read again: it merges cleanly now.';
+          last = null;
+          attempt -= 1;
+          continue;
+        }
       }
       this.log(item, `Resolving ${count} conflicting file(s), attempt ${attempt} of ${tries}${last ? `: ${last.slice(0, 160)}` : ': done.'}`);
       this.save();

@@ -10,7 +10,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { ReviewPlan } = require('../electron/review-plan');
 
-function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {}, approvals = {}, resolutions = {} } = {}) {
+function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {}, approvals = {}, resolutions = {}, verdicts = {} } = {}) {
   const prefs = {};
   const repos = new Map([['r1', { id: 'r1', name: 'shop', fixMode: 'MANUAL', skipDrafts: true, skipTitles: 'DO NOT MERGE' }]]);
   const prs = new Map();
@@ -60,7 +60,14 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
       if (published) calls.push(`publish ${prId} ${published}`);
       return { ok: true, published, errors: [] };
     },
-    verify: async () => { throw new Error('Nothing left to verify: the published comments already have a verdict or are closed.'); },
+    verify: async (repoId, prId) => {
+      if (verdicts[prId]) {
+        calls.push(`verify ${prId}`);
+        verdicts[prId]();
+        return { ok: true };
+      }
+      throw new Error('Nothing left to verify: the published comments already have a verdict or are closed.');
+    },
     // `order[pr]`: the ones it goes after, as numbers (same lines) or as { prId, why: 'built' } (its branch was cut from that one).
     orderOf: (repoId, prId) => (order[prId] ?? []).map((other) => (typeof other === 'object' ? other : { prId: other, why: 'clash' }))
       .filter((other) => pr(other.prId)?.state === 'OPEN').map((other) => ({ prId: other.prId, title: '', why: other.why })),
@@ -105,12 +112,17 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
     // `resolutions[pr]`: what each resolve answers in turn — 'ok', 'check' (its check fails) or 'side' (a file with no side chosen).
     conflicts: {
       state: () => null,
-      analyze: async () => ({ state: 'PROPOSED' }),
+      analyze: async () => {
+        calls.push('analyze');
+        return { state: 'PROPOSED' };
+      },
       resolve: async (repoId, prId, { note = '' } = {}) => {
         notes.push(`resolve note: ${note}`);
         const next = (resolutions[prId] ?? []).shift() ?? 'ok';
         calls.push(`resolve ${prId} ${next}`);
         if (next === 'side') throw new Error('logo.png (binary) cannot be merged line by line, and no side was chosen.');
+        if (next === 'stale') throw new Error('develop moved since the analysis. Analyze again.');
+        if (next === 'none') throw new Error('There is no proposal to carry out. Analyze the conflicts first.');
         return next === 'check' ? { state: 'RESOLVED', sha: 's1', check: { state: 'FAILED' } } : { state: 'RESOLVED', sha: 's2', check: { state: 'PASSED' } };
       },
       push: async (repoId, prId) => {
@@ -223,7 +235,7 @@ test('conflicts are resolved before the build and the merge', async () => {
   w.addPr(1);
   await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
-  assert.deepEqual(w.calls, ['review 1', 'resolve 1 ok', 'push merge 1', 'approve 1', 'merge 1']);
+  assert.deepEqual(w.calls, ['review 1', 'analyze', 'resolve 1 ok', 'push merge 1', 'approve 1', 'merge 1']);
 });
 
 test('a DO NOT MERGE pull request is left out, even when chosen', async () => {
@@ -387,7 +399,7 @@ test('conflicts are resolved on their own: a failing check and a file with no si
   w.addPr(1);
   await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
   await w.settle();
-  assert.deepEqual(w.calls, ['review 1', 'resolve 1 side', 'resolve 1 check', 'resolve 1 ok', 'push merge 1', 'approve 1', 'merge 1']);
+  assert.deepEqual(w.calls, ['review 1', 'analyze', 'resolve 1 side', 'resolve 1 check', 'resolve 1 ok', 'push merge 1', 'approve 1', 'merge 1']);
   // Each attempt is told how to choose a side, and what went wrong the time before.
   const said = w.notes.filter((one) => one.startsWith('resolve note:'));
   assert.ok(said.every((one) => /choose a side/.test(one)));
@@ -496,4 +508,35 @@ test('exclude: several out at once, a whole repository, or one kept from being b
   w.plan.exclude({ repoId: 'r1' });
   assert.equal(w.plan.plan.items.length, 0);
   assert.deepEqual(w.plan.plan.scope.repos, []);
+});
+
+test('a stale analysis of conflicts is read again, not counted as a failed attempt', async () => {
+  const w = world({ conflicts: { 1: ['a.js'] }, resolutions: { 1: ['stale', 'none', 'ok'] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+  assert.deepEqual(w.calls.filter((call) => /^(analyze|resolve)/.test(call)), ['analyze', 'resolve 1 stale', 'analyze', 'resolve 1 none', 'analyze', 'resolve 1 ok']);
+});
+
+test('open comments and nothing new since the review: verified at this head first, and merged once settled', async () => {
+  const gate = { 1: { source: 'review', message: 'No new commits since the review.', held: false } };
+  // One published comment its review left, which automatic fixing will not try again — and which the code already settles.
+  const w = world({ found: { 1: [1] }, gate, verdicts: { 1: () => { delete gate[1]; } } });
+  w.plan.fixer.autoSkip = () => 'its last attempt failed';
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.ok(w.calls.includes('verify 1'));
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+});
+
+test('open comments the plan cannot fix and nothing new: said with what is left, after one verification', async () => {
+  const w = world({ gate: { 1: { source: 'review', message: 'No new commits since the review.', held: false } } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+  assert.match(w.plan.item('r1#1').why, /No new commits since the review\. .*Answer or close them/);
+  assert.ok(!w.calls.includes('merge 1'));
 });
