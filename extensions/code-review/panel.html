@@ -2216,31 +2216,37 @@
    * `data-scroll-key` when it has one, otherwise by its class and its place
    * among the boxes like it.
    */
-  var SCROLLERS = '[data-scroll-key], .ws-lines, .plan-lines, .pl-repo-list, .runs-body, .fold-body, .dash-recent, .plan-find-list';
-  /** The ones that follow what is written last, the way a terminal does — unless somebody scrolled up to read. */
-  function followsEnd(el) { return el.classList.contains('ws-lines') || el.classList.contains('plan-lines'); }
-  function scrollerKey(el, counts) {
-    var named = el.getAttribute('data-scroll-key');
-    if (named) return named;
-    var kind = el.className;
-    counts[kind] = (counts[kind] || 0) + 1;
-    return kind + '#' + counts[kind];
-  }
+  /*
+   * Each on its own (a test lifts them out of the page one by one): the keyed
+   * ones first, by their key; then the boxes that scroll without one, by their
+   * class and their place among the boxes like them. A console follows what is
+   * written last, the way a terminal does — unless somebody scrolled up to read.
+   */
   function keptPlaces(root) {
     var places = {};
     var counts = {};
-    Array.prototype.forEach.call(root.querySelectorAll(SCROLLERS), function (el) {
-      places[scrollerKey(el, counts)] = { top: el.scrollTop, atEnd: el.scrollTop + el.clientHeight >= el.scrollHeight - 4 };
+    var note = function (key, el) { places[key] = { top: el.scrollTop, atEnd: el.scrollTop + (el.clientHeight || 0) >= (el.scrollHeight || 0) - 4 }; };
+    Array.prototype.forEach.call(root.querySelectorAll('[data-scroll-key]'), function (el) { note(el.getAttribute('data-scroll-key'), el); });
+    Array.prototype.forEach.call(root.querySelectorAll('.ws-lines, .plan-lines, .pl-repo-list, .runs-body, .fold-body, .dash-recent, .plan-find-list'), function (el) {
+      if (el.getAttribute('data-scroll-key')) return;
+      counts[el.className] = (counts[el.className] || 0) + 1;
+      note(el.className + '#' + counts[el.className], el);
     });
     return places;
   }
   /** Each scroller back where the same one was; a new one at its top, or at its end if it follows what is written. */
   function putPlacesBack(root, places) {
     var counts = {};
-    Array.prototype.forEach.call(root.querySelectorAll(SCROLLERS), function (el) {
-      var kept = places[scrollerKey(el, counts)];
-      if (followsEnd(el) && (!kept || kept.atEnd)) el.scrollTop = el.scrollHeight;
-      else if (kept) el.scrollTop = kept.top;
+    var put = function (kept, el) {
+      var follows = Boolean(el.classList && (el.classList.contains('ws-lines') || el.classList.contains('plan-lines')));
+      if (follows && (!kept || kept.atEnd)) el.scrollTop = el.scrollHeight;
+      else if (kept) el.scrollTop = typeof kept === 'number' ? kept : kept.top;
+    };
+    Array.prototype.forEach.call(root.querySelectorAll('[data-scroll-key]'), function (el) { put(places[el.getAttribute('data-scroll-key')], el); });
+    Array.prototype.forEach.call(root.querySelectorAll('.ws-lines, .plan-lines, .pl-repo-list, .runs-body, .fold-body, .dash-recent, .plan-find-list'), function (el) {
+      if (el.getAttribute('data-scroll-key')) return;
+      counts[el.className] = (counts[el.className] || 0) + 1;
+      put(places[el.className + '#' + counts[el.className]], el);
     });
   }
 
