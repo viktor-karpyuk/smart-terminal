@@ -1148,6 +1148,8 @@ class ReviewPlan {
       return { ok: true, take: true };
     }
     if (resolver.claimed) return { ok: true, take: false };
+    // Nobody is there to answer "Trust this folder?": the workshop, the app's own copy, is trusted for it.
+    try { this.service?.trustWorkshop?.(resolver.dir); } catch (error) { this.log(item, `Could not mark its workshop trusted for Claude: ${String(error?.message ?? error).slice(0, 200)}`); }
     resolver.claimed = true;
     resolver.claimedAt = this.now();
     this.save();

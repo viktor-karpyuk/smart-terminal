@@ -1,5 +1,7 @@
 'use strict';
 
+const { trustFolder } = require('./claude-trust');
+
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -3233,6 +3235,11 @@ class ReviewService {
    * The app writes this, from what is stored; the panel only names the thing.
    * What other people wrote is fenced as data, not instructions.
    */
+  /** A workshop of the Code Reviewer's, marked trusted in every account's Claude, so a session opened there starts without asking. */
+  trustWorkshop(dir) {
+    return trustFolder(dir, { root: this.fixer.root, profiles: this.profiles.list() });
+  }
+
   brief(args) {
     const repo = this.engine.requireRepo(String(args.repoId ?? ''));
     if (args.about === 'migrations') return this.migrationBrief(repo, args);
