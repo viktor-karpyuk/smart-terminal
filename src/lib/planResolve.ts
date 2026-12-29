@@ -16,7 +16,7 @@ function signedInProfile(): string | undefined {
   return profiles.find((profile) => authByProfile[profile.id]?.loggedIn)?.id ?? usual?.id;
 }
 
-async function open(key: string): Promise<void> {
+export async function openPlanResolver(key: string): Promise<void> {
   const claim = await window.api.review.call('planResolveClaim', { key });
   if (!claim.ok || !claim.take || !claim.brief || !claim.cwd) return;
   const store = useStore.getState();
@@ -35,7 +35,7 @@ async function open(key: string): Promise<void> {
 export function watchPlanResolvers(): () => void {
   return window.api.review.onEvent((event) => {
     if (event.type === 'plan-resolve' && typeof event.key === 'string') {
-      void open(event.key).catch(() => undefined);
+      void openPlanResolver(event.key).catch(() => undefined);
     } else if (event.type === 'plan-resolve-close' && typeof event.sessionId === 'string') {
       const id = event.sessionId;
       if (useStore.getState().sessions[id]) void window.api.sessions.stop(id).catch(() => undefined);
