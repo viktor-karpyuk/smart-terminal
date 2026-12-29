@@ -114,14 +114,14 @@ function world({ found = {}, gate = {}, order = {}, checks = {}, conflicts = {},
   const notes = [];
   const plan = new ReviewPlan({ service, store, engine, fixer, notify: (title, body) => notes.push(`${title}: ${body}`), setTimer: () => null, clearTimer: () => {}, now: () => clock });
   /** Ticks, finishing every step started, ten minutes apart, until nothing moves any more. */
-  const settle = async (rounds = 40) => {
+  const settle = async (rounds = 40, every = 10 * 60 * 1000) => {
     for (let i = 0; i < rounds; i += 1) {
       await plan.tick();
       for (let spin = 0; spin < 50 && plan.running.size; spin += 1) await new Promise((resolve) => setImmediate(resolve));
-      clock += 10 * 60 * 1000;
+      clock += every;
     }
   };
-  return { plan, store, prs, pr, addPr, calls, notes, settle, findings, prefs, repos, reload: () => new ReviewPlan({ service, store, engine, fixer, setTimer: () => null, clearTimer: () => {}, now: () => clock }) };
+  return { plan, store, prs, pr, addPr, calls, notes, settle, checks, findings, prefs, repos, reload: () => new ReviewPlan({ service, store, engine, fixer, setTimer: () => null, clearTimer: () => {}, now: () => clock }) };
 }
 
 test('two reviews per pull request: review, fix, review the delta, fix, then merge', async () => {
@@ -340,4 +340,23 @@ test('a run that ends on a pull request of the plan stays in its console', async
   assert.equal(w.prefs['autopilot.runs:r1#9'], undefined);
   // The plan itself does not carry them: it is sent whole at every step.
   assert.ok(!JSON.stringify(w.plan.summary()).includes('Committed abc1234'));
+});
+
+test('after its own push, a pull request that had a build waits for the new one to show up', async () => {
+  const w = world({ conflicts: { 1: ['a.js'] }, checks: { 1: ['NONE', 'NONE', 'PENDING', 'SUCCESS'] } });
+  w.addPr(1, { checks: { state: 'SUCCESS' } });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  // A look every 30 seconds: the build of the resolution shows up a minute after the push, and passes.
+  await w.settle(40, 30 * 1000);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+  // Every answer was read before the merge: two "no checks yet", one "running", one "passed".
+  assert.deepEqual(w.checks[1], []);
+});
+
+test('a repository without any build is not kept waiting after a push', async () => {
+  const w = world({ conflicts: { 1: ['a.js'] }, checks: { 1: ['NONE'] } });
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(3, 30 * 1000);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
 });

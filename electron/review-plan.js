@@ -48,6 +48,8 @@ const ACTIVE = new Set(['queued', 'working', 'waiting']);
 const FINISHED = new Set(['merged', 'closed', 'skipped']);
 /** How often a repository of a plan that takes new pull requests has its list read, when nothing else reads it. */
 const SCOPE_REFRESH_MS = 5 * 60 * 1000;
+/** How long after a push of its own the plan gives a pull request that had checks for its build to show up. */
+const BUILD_SHOWS_MS = 5 * 60 * 1000;
 
 const keyOf = (repoId, prId) => `${repoId}#${Number(prId)}`;
 const clampInt = (value, min, max, fallback) => {
@@ -763,6 +765,7 @@ class ReviewPlan {
     if (skip) return { skipped: `Not merged by the plan: ${skip}.` };
     const asked = this.changesRequested(item);
     if (asked) return { stop: `${asked.who} asked for changes on it: their word comes first. Retry once they approve.` };
+    if (pr.checks?.state && pr.checks.state !== 'NONE') item.sawChecks = true;
     if (this.store.doneForHead(item.repoId, item.prId, pr.headSha)) return { next: 'publish' };
     // The first review, then one of each round of fixes, while reviews are left; past that the plan's own fixes go to the merge as they are.
     const most = this.maxReviews(item.repoId);
@@ -895,7 +898,16 @@ class ReviewPlan {
   async stepBuild(item) {
     const checks = await this.engine.readChecks(item.repoId, item.prId).catch(() => null);
     const state = checks?.state ?? this.store.pr(item.repoId, item.prId)?.checks?.state ?? 'NONE';
+    if (state !== 'NONE') item.sawChecks = true;
     if (state === 'PENDING') return { wait: 30 * 1000, why: 'Waiting for the build to finish.' };
+    /*
+     * No checks on a head the plan just pushed, where this pull request had
+     * them before: the build has not been registered yet, not "there is none".
+     * Merging then merged a resolution nobody had built. Waited for, a while.
+     */
+    if (state === 'NONE' && item.sawChecks && item.pushedAt && this.now() - Date.parse(item.pushedAt) < BUILD_SHOWS_MS) {
+      return { wait: 20 * 1000, why: 'Waiting for the build of the new commit to start.' };
+    }
     if (state !== 'FAILED') return { next: 'gate' };
     const limit = clampInt(this.plan.settings.buildFixes, 0, 5, DEFAULTS.buildFixes);
     if (item.buildFixes >= limit) return { stop: `The build fails${limit ? ` after ${limit} attempt(s) to fix it` : ''}: ${(checks?.failed ?? []).map((one) => one.name).slice(0, 4).join(', ') || 'see the checks'}.` };
@@ -960,6 +972,7 @@ class ReviewPlan {
   ownHead(item) {
     const head = this.store.pr(item.repoId, item.prId)?.headSha;
     if (head) item.ownHeads = [...(item.ownHeads ?? []), head].slice(-12);
+    item.pushedAt = new Date(this.now()).toISOString();
   }
 
   /** Our approval, once, where the forge lets us give it (not on our own pull request). */
