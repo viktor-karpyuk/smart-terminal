@@ -899,6 +899,7 @@ class ReviewPlan {
       this.settleOutside();
       this.watchMerged();
       await this.tendHolds();
+      await this.tendMigrations();
       if (this.overBudget()) return;
       const limit = clampInt(this.plan.settings.concurrency, 1, 6, DEFAULTS.concurrency);
       const now = this.now();
@@ -1044,6 +1045,31 @@ class ReviewPlan {
     if (changed) {
       this.number();
       this.save();
+    }
+  }
+
+  /**
+   * Migrations the plan takes care of without being asked: every repository
+   * with something in the plan gets its migration folders found (once a run),
+   * and a pull request stopped on the review's comments about migration
+   * numbers or their order — what the plan now settles by renumbering at the
+   * turn — is taken up again, once.
+   */
+  async tendMigrations() {
+    const active = [...new Set(this.plan.items.filter((item) => !FINISHED.has(item.state)).map((item) => item.repoId))];
+    for (const repoId of active) await this.findMigrationFolders(repoId).catch(() => null);
+    let moved = false;
+    for (const item of this.plan.items) {
+      if (item.state !== 'needs-you' || item.migrationRetried) continue;
+      if (!/V\d{3,}|migraci|migration/i.test(item.why ?? '') || !/V\d{3,}|n[uú]mer|number|orden|order|salta|jump/i.test(item.why ?? '')) continue;
+      item.migrationRetried = true;
+      Object.assign(item, { state: 'queued', why: null, nextAt: 0, gateLoops: 0, verifiedAtGate: null, followedHead: null });
+      this.log(item, 'Stopped on the order of migrations, which the plan now settles by numbering them at its turn: taken up again.');
+      moved = true;
+    }
+    if (moved) {
+      this.save();
+      this.wake();
     }
   }
 
@@ -1294,6 +1320,11 @@ class ReviewPlan {
   }
 
   acquireLane(item) {
+    // The pull request that fixes the target's build goes first, whoever is on the lane: the rest are waiting on it.
+    if (item.fixesHold) {
+      this.lanes.set(item.repoId, item.key);
+      return true;
+    }
     const holder = this.lanes.get(item.repoId);
     if (holder && holder !== item.key) {
       const other = this.item(holder);

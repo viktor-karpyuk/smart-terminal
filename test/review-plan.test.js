@@ -707,3 +707,31 @@ test('the migrations view: a branch built on another carries its migrations, cou
     [2, [[999, 1020]], [[996, 1]]],
   ]);
 });
+
+test('a pull request stopped on the order of migrations is taken up again on its own, once', async () => {
+  const w = world();
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  w.plan.pause();
+  Object.assign(w.plan.item('r1#1'), { state: 'needs-you', step: 'gate', why: '1 published comment(s) not resolved: "V1010 y V1014 saltan números que usan otras ramas"' });
+  w.plan.resume();
+  await w.settle(1);
+  assert.ok(w.plan.item('r1#1').migrationRetried);
+  assert.ok(w.plan.item('r1#1').log.some((one) => /taken up again/.test(one.text)));
+  // Stopped the same way again: it is a person's now.
+  Object.assign(w.plan.item('r1#1'), { state: 'needs-you', why: 'V1010 still jumps' });
+  await w.plan.tendMigrations();
+  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+});
+
+test('the pull request that fixes the target goes first, past one on the repository\'s lane', async () => {
+  const w = world();
+  w.addPr(1);
+  w.addPr(2);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  w.plan.pause();
+  w.plan.lanes.set('r1', 'r1#1');
+  w.plan.item('r1#2').fixesHold = true;
+  assert.equal(w.plan.acquireLane(w.plan.item('r1#2')), true);
+  assert.equal(w.plan.acquireLane(w.plan.item('r1#1')), false);
+});
