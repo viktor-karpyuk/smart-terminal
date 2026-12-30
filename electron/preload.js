@@ -129,6 +129,12 @@ contextBridge.exposeInMainWorld('api', {
     unlock: (passphrase) => ipcRenderer.invoke('setup:unlock', { passphrase }),
     apply: (sections) => ipcRenderer.invoke('setup:apply', { sections }),
     forget: () => ipcRenderer.send('setup:forget'),
+    /** The same file kept on the company's server: whether there is one, leaving it, bringing it, removing it. */
+    server: () => ipcRenderer.invoke('setup:server'),
+    keep: (options) => ipcRenderer.invoke('setup:keep', options),
+    fetch: () => ipcRenderer.invoke('setup:fetch'),
+    unkeep: () => ipcRenderer.invoke('setup:unkeep'),
+    onOffer: (handler) => on('setup:offer', handler),
     onProgress: (handler) => on('setup:progress', handler),
   },
 

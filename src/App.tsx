@@ -34,7 +34,7 @@ import { ProfileEditor } from './components/ProfileEditor';
 import { SessionContextMenu } from './components/SessionContextMenu';
 import { TerminalMenu, TerminalNotice, TerminalPasteGuard } from './components/TerminalMenu';
 import { UsagePanel } from './components/UsagePanel';
-import { AppearancePanel } from './components/AppearancePanel';
+import { AppearancePanel, openSettingsOn } from './components/AppearancePanel';
 import { UpdatePanel } from './components/UpdatePanel';
 import { HistoryPanel } from './components/HistoryPanel';
 import { GroupsPalette } from './components/GroupsPalette';
@@ -99,6 +99,8 @@ export function App() {
   }, []);
 
   useEffect(() => window.api.onMenuAction(({ id }) => handleMenuAction(id)), []);
+  // Signed in to the company's server on a machine that has a setup waiting there: straight to where it is brought down.
+  useEffect(() => window.api.setup.onOffer(() => openSettingsOn('transfer')), []);
   // The health job: its status for the sidebar's dot, and a clicked notification opens the panel.
   useEffect(
     () =>

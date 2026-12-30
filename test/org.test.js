@@ -479,3 +479,33 @@ test('the meter\'s minutes go with the report, and what the server took in is no
   assert.equal(sent.length, 1, 'nothing new, nothing sent');
   assert.ok(calls.filter((c) => c.url.endsWith('/api/app/report')).length === 2);
 });
+
+test('a setup is kept on the server only as it was sealed here, with the device\'s token, and only when signed in', async () => {
+  let kept = null;
+  const { s, calls } = service({ answers: {
+    '/api/app/setup': (init) => {
+      if (init.method === 'PUT') { kept = { sealed: JSON.parse(init.body).sealed, updatedAt: 5, bytes: 9, device: 'Mac' }; return { status: 200, body: { ok: true, setup: { updatedAt: 5, bytes: 9, device: 'Mac' } } }; }
+      if (init.method === 'DELETE') { kept = null; return { status: 200, body: { ok: true } }; }
+      return { status: 200, body: { ok: true, setup: kept } };
+    },
+  } });
+  // Signed out, nothing is asked of any server.
+  await assert.rejects(s.setupInfo(), /Sign in/);
+  await assert.rejects(s.putSetup('{"sealed":true}'), /Sign in/);
+  assert.equal(calls.length, 0);
+
+  s.save({ server: 'https://org.acme.com', token: 'enc:tok-9', user: { id: 'u1', email: 'a@acme.com' }, policy: {} });
+  calls.length = 0;
+  assert.equal(await s.setupInfo(), null);
+  assert.ok(calls[0].url.endsWith('/api/app/setup?meta=1'), 'asking whether there is one does not fetch it');
+  const sealed = '{"format":"smart-terminal-setup","data":"AAAA"}';
+  assert.deepEqual(await s.putSetup(sealed), { updatedAt: 5, bytes: 9, device: 'Mac' });
+  const put = calls.find((c) => c.init.method === 'PUT');
+  assert.equal(put.init.headers.authorization, 'Bearer tok-9');
+  assert.deepEqual(JSON.parse(put.init.body), { sealed }, 'the sealed text and nothing beside it: no passphrase, no summary of what is inside');
+  assert.equal((await s.getSetup()).sealed, sealed, 'and it comes back as it was left');
+  await s.dropSetup();
+  assert.equal(await s.getSetup(), null);
+  // The panel's view of the service still never carries any of it.
+  assert.equal(JSON.stringify(s.overview()).includes('smart-terminal-setup'), false);
+});

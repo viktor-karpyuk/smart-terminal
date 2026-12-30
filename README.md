@@ -316,6 +316,12 @@ announcements, and port forwards marked to start by themselves — two computers
 answering the same pull request is everything said twice. Each account signs in
 to Claude once on the new computer; a login does not travel.
 
+Signed in to your company's server, the same file can be **kept there** instead
+of carried: *Keep on …* seals it here first, with your passphrase, and the
+server stores something it cannot read. Sign in on the new computer and Settings
+opens on **Bring it from …**; the passphrase opens it there. There is one per
+person, the latest, and *Remove it* takes it off the server.
+
 ## Project structure
 
 ```

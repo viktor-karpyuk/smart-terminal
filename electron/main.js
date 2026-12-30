@@ -958,7 +958,10 @@ function createOrgService() {
         markSent: (upTo) => activityStore?.markSent(upTo),
       },
       appVersion: app.getVersion(),
-      changed: () => send('org:changed', orgService?.overview()),
+      changed: () => {
+        send('org:changed', orgService?.overview());
+        offerKeptSetup();
+      },
       log: (line) => console.log(`[org] ${line}`),
     });
   } catch (error) {
@@ -2235,6 +2238,48 @@ const REMOTE_WORK_VERBS = {
     return { ok: true, take: true };
   },
 };
+
+/** Gather what was ticked and seal it. The one place a setup is made, whether it goes to a disk or to the server. */
+async function sealSetup({ passphrase, sections, files, settings }) {
+  const gathered = await setupTransfer.collect(
+    {
+      sections: Array.isArray(sections) ? sections.map(String) : setupTransfer.SECTIONS,
+      files: Array.isArray(files) ? files.map(String) : [],
+      settings: settings && typeof settings === 'object' ? settings : null,
+    },
+    setupDeps(),
+  );
+  const text = await setupBundle.seal(gathered.payload, passphrase, { app: buildInfo.version, platform: process.platform });
+  return { gathered, text };
+}
+
+/** The company's server as a person would say it: its host, not its address. */
+function setupServerName() {
+  try {
+    return new URL(orgService?.state.server ?? '').host;
+  } catch {
+    return 'the server';
+  }
+}
+
+/**
+ * Signing in on a machine that has no setup yet is the moment the one kept on
+ * the server is wanted: the window is told there is one, once per sign-in, and
+ * opens Settings → Move on it. Only when it came from another machine — the
+ * one that made it does not need it back.
+ */
+let orgSignedInBefore = null;
+function offerKeptSetup() {
+  // Called while the service is still being made: there is nothing to compare yet.
+  if (!orgService) return;
+  const signedIn = Boolean(orgService.overview().signedIn);
+  const was = orgSignedInBefore;
+  orgSignedInBefore = signedIn;
+  if (was !== false || !signedIn) return;
+  void orgService.setupInfo().then((kept) => {
+    if (kept && kept.device !== orgService.deviceName()) sendToFocused('setup:offer', { server: setupServerName(), ...kept });
+  }).catch(() => {});
+}
 
 /** What moving a setup needs of the app: the stores as they are right now, git, the disk and the home folder. */
 function setupDeps() {
@@ -4956,15 +5001,7 @@ function registerIpc() {
         filters: [{ name: 'Smart Terminal setup', extensions: ['stsetup'] }],
       });
       if (picked.canceled || !picked.filePath) return { ok: true, canceled: true };
-      const gathered = await setupTransfer.collect(
-        {
-          sections: Array.isArray(sections) ? sections.map(String) : setupTransfer.SECTIONS,
-          files: Array.isArray(files) ? files.map(String) : [],
-          settings: settings && typeof settings === 'object' ? settings : null,
-        },
-        setupDeps(),
-      );
-      const text = await setupBundle.seal(gathered.payload, passphrase, { app: buildInfo.version, platform: process.platform });
+      const { gathered, text } = await sealSetup({ passphrase, sections, files, settings });
       // Its mode from the first byte, then moved into place: it is sealed, and it is still nobody else's to read.
       const temp = `${picked.filePath}.${process.pid}.tmp`;
       try {
@@ -4975,6 +5012,61 @@ function registerIpc() {
         throw error;
       }
       return { ok: true, saved: true, name: path.basename(picked.filePath), counts: gathered.counts, left: gathered.left };
+    } catch (error) {
+      return { ok: false, error: setupWords(error) };
+    }
+  });
+
+  /*
+   * The same file, kept on the company's server instead of on a disk: sealed
+   * here first, so what arrives there is something the server cannot read.
+   */
+  ipcMain.handle('setup:server', async () => {
+    const overview = orgService?.overview();
+    if (!overview?.signedIn) return { signedIn: false, server: '', kept: null, error: null };
+    const server = setupServerName();
+    try {
+      return { signedIn: true, server, kept: await orgService.setupInfo(), error: null };
+    } catch (error) {
+      // A server from before this existed answers 404: there, the file is the only way, and nothing here offers otherwise.
+      if (error?.status === 404) return { signedIn: false, server: '', kept: null, error: null };
+      return { signedIn: true, server, kept: null, error: setupWords(error) };
+    }
+  });
+
+  ipcMain.handle('setup:keep', async (_event, { passphrase, sections, files, settings } = {}) => {
+    try {
+      if (typeof passphrase !== 'string' || passphrase.length < setupBundle.MIN_PASSPHRASE) {
+        throw new setupBundle.SetupError(`The passphrase needs at least ${setupBundle.MIN_PASSPHRASE} characters.`);
+      }
+      if (!orgService?.overview().signedIn) throw new setupBundle.SetupError('Sign in to your company\'s server first.');
+      const { gathered, text } = await sealSetup({ passphrase, sections, files, settings });
+      const kept = await orgService.putSetup(text);
+      return { ok: true, saved: true, name: setupServerName(), kept, counts: gathered.counts, left: gathered.left };
+    } catch (error) {
+      return { ok: false, error: setupWords(error) };
+    }
+  });
+
+  ipcMain.handle('setup:fetch', async (event) => {
+    try {
+      if (!orgService?.overview().signedIn) throw new setupBundle.SetupError('Sign in to your company\'s server first.');
+      const kept = await orgService.getSetup();
+      if (!kept?.sealed) throw new setupBundle.SetupError('There is no setup kept on the server.');
+      const header = setupBundle.readHeader(kept.sealed);
+      const sender = event.sender;
+      if (!setupPending.has(sender.id)) sender.once('destroyed', () => setupPending.delete(sender.id));
+      setupPending.set(sender.id, { text: kept.sealed, payload: null });
+      return { ok: true, name: setupServerName(), createdAt: header.createdAt, app: header.app, platform: header.platform };
+    } catch (error) {
+      return { ok: false, error: setupWords(error) };
+    }
+  });
+
+  ipcMain.handle('setup:unkeep', async () => {
+    try {
+      await orgService?.dropSetup();
+      return { ok: true };
     } catch (error) {
       return { ok: false, error: setupWords(error) };
     }
@@ -5211,6 +5303,8 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   db.prune({ keep: [...crashed, ...tabbed] });
   teamsService = createTeamsService();
   orgService = createOrgService();
+  // Starting already signed in is not a sign-in: only a change from here on is.
+  orgSignedInBefore = Boolean(orgService?.overview().signedIn);
   // Only once signed in: a machine that never joined a company says nothing to anybody.
   orgService?.start();
   startActivity();
