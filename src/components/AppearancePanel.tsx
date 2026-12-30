@@ -18,6 +18,7 @@ import { RESOURCE_DEFAULT_SHARE, defaultLimits } from '../lib/housekeeping';
 import type { Settings } from '../state/types';
 import { Storage } from './StorageSection';
 import { CodeStyleSection, LanguagesSection } from './CodeStyleSection';
+import { TransferSection } from './TransferSection';
 import { TITLE_BAR_ITEMS } from '../lib/titleBarItems';
 
 /**
@@ -47,7 +48,7 @@ const FONT_CANDIDATES = [
 /** What follows the chosen font, so a missing glyph still lands somewhere sane. */
 const FALLBACK = '"SF Mono", Menlo, ui-monospace, monospace';
 
-type Section = 'look' | 'terminal' | 'files' | 'code' | 'languages' | 'sessions' | 'resources' | 'conversations' | 'storage';
+type Section = 'look' | 'terminal' | 'files' | 'code' | 'languages' | 'sessions' | 'resources' | 'conversations' | 'storage' | 'transfer';
 
 const SECTIONS: Array<[Section, string, string]> = [
   ['look', 'Look', 'Theme, accent, text size'],
@@ -59,6 +60,7 @@ const SECTIONS: Array<[Section, string, string]> = [
   ['resources', 'Resources', 'CPU and memory limits'],
   ['conversations', 'Conversations', 'What is kept'],
   ['storage', 'Storage', 'Database size and tidying'],
+  ['transfer', 'Move', 'To another computer'],
 ];
 
 /** The section last looked at, so reopening the window goes back to it. */
@@ -197,6 +199,8 @@ const SECTION_KEYS: Record<Section, Array<keyof Settings>> = {
   conversations: ['recordConversations', 'recordCommandOutput'],
   // Buttons only: nothing here is a setting to put back.
   storage: [],
+  // A file going out and a file coming in: nothing to restore.
+  transfer: [],
 };
 
 /** Not shared with a team: this machine's limits, its profiles, where its sidebar is. */
@@ -353,6 +357,7 @@ function SettingsBody() {
             {section === 'sessions' && <SessionsSection />}
             {section === 'resources' && <ResourcesSection />}
             {section === 'conversations' && <ConversationsSection />}
+            {section === 'transfer' && <TransferSection />}
             {section === 'storage' && <Storage />}
           </div>
           <SettingsFoot section={section} />

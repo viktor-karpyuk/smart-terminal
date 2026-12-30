@@ -723,6 +723,41 @@ export interface UpdateRelease {
  * things that can both be true, and a panel that has to decide what to show when
  * they are is a panel with a bug in it.
  */
+/** A part of a setup file: what can be exported, ticked and imported as one thing. */
+export type SetupSection = 'accounts' | 'files' | 'repos' | 'review' | 'jenkins' | 'databases' | 'forwards' | 'settings';
+
+/** What this computer has to take with it, as numbers — and the home-folder files that may travel. */
+export interface SetupInventory {
+  accounts: number;
+  review: number;
+  jenkins: number;
+  databases: number;
+  forwards: number;
+  files: Array<{ path: string; bytes: number }>;
+}
+
+/** One thing a setup file holds, said without any secret, and whether it is already here. */
+export interface SetupItem {
+  name: string;
+  detail: string;
+  exists: boolean;
+}
+
+export type SetupPreview = Partial<Record<SetupSection, SetupItem[]>>;
+
+export interface SetupProgress {
+  section: SetupSection;
+  done: number;
+  total: number;
+  name: string | null;
+}
+
+export type SetupReport = Partial<
+  Record<SetupSection, { added: string[]; skipped: Array<{ name: string; reason: string }>; failed: Array<{ name: string; reason: string }> }>
+>;
+
+type SetupFailure = { ok: false; error: string };
+
 export interface UpdateState {
   phase: 'idle' | 'checking' | 'available' | 'downloading' | 'ready' | 'installing' | 'handed-off' | 'error';
   current: { version: string; build: number | null };
@@ -1246,6 +1281,27 @@ interface Window {
         onAdopted(
           handler: (payload: { sessionId: string; claudeSessionId: string }) => void,
         ): () => void;
+      };
+      /** The setup file. The file never comes to the page: a passphrase and ticks go in, names and counts come back. */
+      setup: {
+        inventory(): Promise<SetupInventory>;
+        export(options: {
+          passphrase: string;
+          sections: SetupSection[];
+          files: string[];
+          settings: Settings | null;
+        }): Promise<
+          | SetupFailure
+          | { ok: true; canceled: true }
+          | { ok: true; canceled?: false; saved: true; name: string; counts: Record<string, number>; left: Array<{ section: string; name: string; reason: string }> }
+        >;
+        pick(): Promise<
+          SetupFailure | { ok: true; canceled: true } | { ok: true; canceled?: false; name: string; createdAt: string; app: string; platform: string }
+        >;
+        unlock(passphrase: string): Promise<SetupFailure | { ok: true; preview: SetupPreview }>;
+        apply(sections: SetupSection[]): Promise<SetupFailure | { ok: true; result: SetupReport; settings: Record<string, unknown> | null }>;
+        forget(): void;
+        onProgress(handler: (step: SetupProgress) => void): () => void;
       };
       profiles: {
         list(): Promise<Profile[]>;

@@ -1905,6 +1905,28 @@ input[type='range'] { width: 100%; accent-color: var(--accent); padding: 0; bord
 
 .settings-foot { display: flex; justify-content: flex-end; }
 
+/* Moving to another computer: what goes into the file, and what came out of one. */
+.transfer-start { justify-content: flex-start; }
+.transfer-pass { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.transfer-pass .settings-input { flex: 1 1 180px; width: auto; max-width: 260px; }
+.transfer-files { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--bg-input); }
+.transfer-file { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); color: var(--text); cursor: pointer; }
+.transfer-file input { width: auto; }
+.transfer-file code { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfer-file small { color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.transfer-part { display: grid; gap: 4px; }
+.transfer-list { list-style: none; margin: 0; padding: 0 0 0 2px; display: grid; gap: 2px; max-height: 168px; overflow-y: auto; }
+.transfer-list li { display: flex; justify-content: space-between; gap: 12px; font-size: var(--fs-sm); color: var(--text-dim); }
+.transfer-list li span, .transfer-list li small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transfer-list li small { flex: 0 1 auto; color: var(--text-faint); }
+.transfer-list li.is-here { opacity: 0.55; }
+.transfer-error { color: var(--danger); }
+.transfer-done code { color: var(--text); }
+.transfer-left { display: block; color: var(--warn); }
+.transfer-report { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--bg-input); }
+.transfer-report > div { display: grid; gap: 2px; font-size: var(--fs-md); color: var(--text); }
+.transfer-report small { font-size: var(--fs-sm); color: var(--text-faint); }
+
 /* Themes, each drawn as a small picture of the app wearing it. */
 .theme-set { display: grid; gap: 8px; margin-top: 4px; }
 .theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }

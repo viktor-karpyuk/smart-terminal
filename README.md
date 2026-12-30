@@ -292,6 +292,30 @@ or until a month goes by without it. The panel lists every phone that is paired 
 session one has open, and can forget or close either; the port must be free, and a page
 on the home screen keeps the old address if the port changes.
 
+## Moving to another computer
+
+**Settings → Move** writes one `.stsetup` file with what makes the app yours:
+the accounts, the repositories you have worked in and where each was cloned
+from, the Code Reviewer (its repositories with their tokens, its settings and
+its guidelines), the Jenkins servers, the database connections, the saved port
+forwards and the settings. You can also tick files from your home folder that
+the rest leans on — SSH keys, `~/.gitconfig`, `~/.kube/config`; none is ticked
+for you.
+
+Tokens and passwords are kept under the system keychain, which does not leave
+the machine, so the file carries them sealed with a passphrase you choose
+(scrypt, AES-256-GCM). Nothing in it is readable without the passphrase, and a
+file that was edited does not open.
+
+Opening it on the other computer — the same section, **Bring a setup here** —
+shows what it holds before anything is written, then clones the repositories
+into the same place under your home folder and adds the rest. It only adds:
+whatever is already there under the same name is left as it is, and no file is
+written over. Three things arrive switched off on purpose: automatic reviews,
+announcements, and port forwards marked to start by themselves — two computers
+answering the same pull request is everything said twice. Each account signs in
+to Claude once on the new computer; a login does not travel.
+
 ## Project structure
 
 ```
@@ -301,6 +325,8 @@ electron/
   pty-manager.js  node-pty spawn/write/resize/kill + per-profile environment
   profiles.js     account store and auto-discovery
   auth.js         `claude auth status` probing, credential-folder suggestions
+  setup-bundle.js   the setup file's envelope: scrypt + AES-256-GCM, and paths that travel
+  setup-transfer.js what goes into a setup file, and what opening one does
   cwd-watcher.js  polls each shell's real working directory
   context-store.js  transcript snapshots, cross-account carry-over, turn state
   autopilot.js    keeps a session moving, and knows when not to

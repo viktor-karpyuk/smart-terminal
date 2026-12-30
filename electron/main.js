@@ -23,6 +23,8 @@ const { readUsage } = require('./usage');
 const { ProfileStore, discoverAccountDirs } = require('./profiles');
 const { accountsRoot, authStatus, ensureConfigDir, invalidateAuthCache, suggestConfigDirs } = require('./auth');
 const { JsonStore } = require('./store');
+const setupBundle = require('./setup-bundle');
+const setupTransfer = require('./setup-transfer');
 const { Database } = require('./database');
 const { sizeReader } = require('./db-sizes');
 const { buildMenu } = require('./menu');
@@ -1690,6 +1692,84 @@ function lastWorkbenchWindow() {
 }
 /** IDE windows whose project went back: their record is deleted, and closing must not write it again. */
 const forgottenWindows = new Set();
+
+/** A setup file that was read and is waiting for its passphrase or its go-ahead, by the page that chose it. */
+const setupPending = new Map();
+
+/** What went wrong with a setup file, in a sentence. Never a stack, and never a path the person did not choose. */
+function setupWords(error) {
+  if (error instanceof setupBundle.SetupError) return error.message;
+  return String(error?.message ?? 'That did not work.').split('\n')[0].slice(0, 300);
+}
+
+/**
+ * git, for reading where a folder was cloned from and for cloning it again.
+ *
+ * Arguments as an array, never a shell line. It may not stop to ask: no
+ * terminal is attached to answer a password prompt, and a clone that waits for
+ * one waits for ever. A host this computer has never met is accepted the first
+ * time — a new machine has met nobody — and one whose key has *changed* is
+ * still refused.
+ */
+function setupGit(cwd, args, { timeout = 30000 } = {}) {
+  const { execFile } = require('node:child_process');
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      ['-c', 'color.ui=false', ...args],
+      {
+        cwd,
+        timeout,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new',
+        },
+      },
+      (error, stdout, stderr) => resolve({ ok: !error, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') || String(error?.message ?? '') }),
+    );
+  });
+}
+
+/** What moving a setup needs of the app: the stores as they are right now, git, the disk and the home folder. */
+function setupDeps() {
+  return {
+    home: os.homedir(),
+    platform: process.platform,
+    fs,
+    git: setupGit,
+    profiles,
+    folders: (limit) => db.recentFolders(limit),
+    review: reviewService
+      ? {
+          count: () => reviewService.store.get('SELECT COUNT(*) AS n FROM cr_repo').n,
+          repos: () => reviewService.store.repos(),
+          save: (input) => reviewService.saveRepo(input),
+          prefs: () => reviewService.store.prefs(),
+          pref: (key) => reviewService.store.pref(key),
+          setPref: (key, value) => reviewService.store.setPref(key, value),
+          guidelines: (repoId) => reviewService.store.guidelines(repoId),
+          saveGuideline: (doc) => reviewService.store.saveGuideline(doc),
+        }
+      : null,
+    jenkins: jenkinsService
+      ? {
+          count: () => jenkinsService.store.count(),
+          servers: () => jenkinsService.store.servers(),
+          secrets: () => jenkinsService.store.servers().map((one) => ({ ...one, ...jenkinsService.store.server(one.id) })),
+          importServers: async (servers) => {
+            const done = await jenkinsService.call('importServers', { text: JSON.stringify(servers) });
+            if (done?.ok === false) throw new Error(done.error || 'Jenkins could not keep them');
+            return done;
+          },
+        }
+      : null,
+    rdb: rdbService ? rdbService.store : null,
+    pf: pfService ? pfService.store : null,
+  };
+}
 
 function windowIdOf(event) {
   const win = BrowserWindow.fromWebContents(event.sender);
@@ -4270,6 +4350,111 @@ function registerIpc() {
     return { ...handoff, output };
   });
   ipcMain.handle('app:version', () => buildInfo);
+
+  /*
+   * The setup file: this computer's accounts, repositories, servers and
+   * connections, sealed with a passphrase, and the same thing arriving.
+   *
+   * The renderer never holds the file. It names a passphrase and ticks boxes;
+   * the text that was read, and what it opened to, stay here against the
+   * window that asked, and what goes back is names and counts — a token never
+   * crosses to a page. Both dialogs are the person's consent to that one path.
+   */
+  ipcMain.handle('setup:inventory', () => setupTransfer.inventory(setupDeps()));
+
+  ipcMain.handle('setup:export', async (event, { passphrase, sections, files, settings } = {}) => {
+    try {
+      if (typeof passphrase !== 'string' || passphrase.length < setupBundle.MIN_PASSPHRASE) {
+        throw new setupBundle.SetupError(`The passphrase needs at least ${setupBundle.MIN_PASSPHRASE} characters.`);
+      }
+      const owner = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+      // The place is asked for first: cancelling the dialog reads no token at all.
+      const picked = await dialog.showSaveDialog(owner, {
+        title: 'Export setup',
+        defaultPath: path.join(app.getPath('documents'), `smart-terminal-${new Date().toISOString().slice(0, 10)}.stsetup`),
+        filters: [{ name: 'Smart Terminal setup', extensions: ['stsetup'] }],
+      });
+      if (picked.canceled || !picked.filePath) return { ok: true, canceled: true };
+      const gathered = await setupTransfer.collect(
+        {
+          sections: Array.isArray(sections) ? sections.map(String) : setupTransfer.SECTIONS,
+          files: Array.isArray(files) ? files.map(String) : [],
+          settings: settings && typeof settings === 'object' ? settings : null,
+        },
+        setupDeps(),
+      );
+      const text = await setupBundle.seal(gathered.payload, passphrase, { app: buildInfo.version, platform: process.platform });
+      // Its mode from the first byte, then moved into place: it is sealed, and it is still nobody else's to read.
+      const temp = `${picked.filePath}.${process.pid}.tmp`;
+      try {
+        fs.writeFileSync(temp, text, { mode: 0o600, flag: 'wx' });
+        fs.renameSync(temp, picked.filePath);
+      } catch (error) {
+        try { fs.rmSync(temp, { force: true }); } catch { /* it was never there */ }
+        throw error;
+      }
+      return { ok: true, saved: true, name: path.basename(picked.filePath), counts: gathered.counts, left: gathered.left };
+    } catch (error) {
+      return { ok: false, error: setupWords(error) };
+    }
+  });
+
+  ipcMain.handle('setup:pick', async (event) => {
+    try {
+      const owner = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+      const picked = await dialog.showOpenDialog(owner, {
+        title: 'Import setup',
+        properties: ['openFile'],
+        filters: [{ name: 'Smart Terminal setup', extensions: ['stsetup'] }, { name: 'All files', extensions: ['*'] }],
+      });
+      if (picked.canceled || !picked.filePaths[0]) return { ok: true, canceled: true };
+      const file = picked.filePaths[0];
+      if (fs.statSync(file).size > setupBundle.MAX_FILE_BYTES) throw new setupBundle.SetupError('That file is too big to be a setup file.');
+      const text = fs.readFileSync(file, 'utf8');
+      const header = setupBundle.readHeader(text);
+      const sender = event.sender;
+      if (!setupPending.has(sender.id)) sender.once('destroyed', () => setupPending.delete(sender.id));
+      setupPending.set(sender.id, { text, payload: null });
+      return { ok: true, name: path.basename(file), createdAt: header.createdAt, app: header.app, platform: header.platform };
+    } catch (error) {
+      return { ok: false, error: setupWords(error) };
+    }
+  });
+
+  ipcMain.handle('setup:unlock', async (event, { passphrase } = {}) => {
+    try {
+      const pending = setupPending.get(event.sender.id);
+      if (!pending) throw new setupBundle.SetupError('Choose the setup file again.');
+      const opened = await setupBundle.open(pending.text, passphrase);
+      pending.payload = opened.payload;
+      return { ok: true, preview: setupTransfer.preview(opened.payload, setupDeps()) };
+    } catch (error) {
+      return { ok: false, error: setupWords(error) };
+    }
+  });
+
+  ipcMain.handle('setup:apply', async (event, { sections } = {}) => {
+    try {
+      const pending = setupPending.get(event.sender.id);
+      if (!pending?.payload) throw new setupBundle.SetupError('Choose the setup file again.');
+      const sender = event.sender;
+      const done = await setupTransfer.apply(
+        pending.payload,
+        { sections: Array.isArray(sections) ? sections.map(String) : setupTransfer.SECTIONS },
+        setupDeps(),
+        (step) => { if (!sender.isDestroyed()) sender.send('setup:progress', step); },
+      );
+      setupPending.delete(sender.id);
+      // Accounts may have arrived with folders that did not exist a moment ago, and forwards with them.
+      invalidateAuthCache();
+      if (done.result.forwards) pfService?.emit({ type: 'changed' });
+      return { ok: true, result: done.result, settings: done.settings };
+    } catch (error) {
+      return { ok: false, error: setupWords(error) };
+    }
+  });
+
+  ipcMain.on('setup:forget', (event) => setupPending.delete(event.sender.id));
 
   /*
    * Updates. Every one of these answers with the whole state rather than with
