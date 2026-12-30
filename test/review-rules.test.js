@@ -640,6 +640,11 @@ test('refusalStands: a kept refusal goes once something read after it says other
   const build = (state, when = '2026-12-01T11:30:00Z', headSha = 'h1') => ({ state, headSha, at: when });
   assert.equal(R.refusalStands(pr(), refusal('approvals'), at), true);
   assert.equal(R.refusalStands(pr({ headSha: 'h2' }), refusal('approvals'), at), false, 'new commits');
+  // "New commits arrived": said of the head they brought, over once a review of that head finished after it.
+  assert.equal(R.refusalStands(pr(), refusal('head-moved'), at), true);
+  assert.equal(R.refusalStands(pr(), refusal('head-moved'), at, { reviewed: { headSha: 'h1', finishedAt: '2026-12-01T10:00:00Z' } }), true, 'a review from before it');
+  assert.equal(R.refusalStands(pr(), refusal('head-moved'), at, { reviewed: { headSha: 'h0', finishedAt: '2026-12-01T11:30:00Z' } }), true, 'a review of another head');
+  assert.equal(R.refusalStands(pr(), refusal('head-moved'), at, { reviewed: { headSha: 'h1', finishedAt: '2026-12-01T11:30:00Z' } }), false, 'reviewed since');
   assert.equal(R.refusalStands(pr({ state: 'MERGED' }), refusal('approvals'), at), false);
   // The build: green since, finished since, or still the same.
   assert.equal(R.refusalStands(pr({ checks: build('SUCCESS') }), refusal('checks-failed'), at), false, 're-run and green');

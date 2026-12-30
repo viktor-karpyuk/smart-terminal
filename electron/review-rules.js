@@ -1006,7 +1006,7 @@ const PASSING_REFUSAL_TTL = 15 * 60 * 1000;
  * that is no longer what was refused, a conflict check later that finds none,
  * or simply time for a refusal that was only about the moment.
  */
-function refusalStands(pr, refusal, at = Date.now(), { stances = null } = {}) {
+function refusalStands(pr, refusal, at = Date.now(), { stances = null, reviewed = null } = {}) {
   if (!pr || !refusal || (pr.state && pr.state !== 'OPEN')) return false;
   if (refusal.headSha && pr.headSha && refusal.headSha !== pr.headSha) return false;
   const since = Date.parse(refusal.at ?? '');
@@ -1019,6 +1019,8 @@ function refusalStands(pr, refusal, at = Date.now(), { stances = null } = {}) {
     if (refusal.reason === 'checks-pending' && build.state !== 'PENDING') return false;
     if (refusal.reason === 'checks-failed' && build.state !== 'FAILED') return false;
   }
+  // "New commits arrived, review them first": said of the head they brought, so it is over once a review of that head finished after it.
+  if (refusal.reason === 'head-moved' && reviewed?.headSha && pr.headSha && reviewed.headSha === pr.headSha && later(reviewed.finishedAt ?? reviewed.createdAt)) return false;
   if (refusal.reason === 'conflicts' && Array.isArray(pr.conflicts) && !pr.conflicts.length && later(pr.conflictsAt)) return false;
   if (['busy', 'network'].includes(refusal.reason) && at - since > PASSING_REFUSAL_TTL) return false;
   /*
