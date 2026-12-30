@@ -923,6 +923,7 @@ class ReviewPlan {
       await this.tendHolds();
       await this.tendMigrations();
       this.tendResolvers();
+      await this.tendLeftovers();
       if (this.overBudget()) return;
       const limit = clampInt(this.plan.settings.concurrency, 1, 20, DEFAULTS.concurrency);
       const now = this.now();
@@ -1019,6 +1020,26 @@ class ReviewPlan {
       }
     }
     if (changed) this.save();
+  }
+
+  /**
+   * Fixes still in the workshop of a pull request that merged without them,
+   * which its target already has (the plan's renumbering did the same):
+   * dropped, and said in its log, instead of a person asked to put them on a
+   * new branch. One pull request a tick, each asked once.
+   */
+  async tendLeftovers() {
+    if (typeof this.fixer?.dropSettledLeftovers !== 'function') return;
+    const item = this.plan.items.find((one) => one.state === 'merged' && !one.leftoversChecked);
+    if (!item) return;
+    item.leftoversChecked = true;
+    const out = await this.fixer.dropSettledLeftovers(item.repoId, item.prId).catch(() => null);
+    if (out?.dropped?.length) {
+      this.log(item, `${out.dropped.length} fix(es) left in its workshop were already on ${this.store.pr(item.repoId, item.prId)?.targetBranch ?? 'the target'}: dropped${out.kept ? `; ${out.kept} that it does not have stay for you` : ', and the workshop with them'}.`);
+    } else if (out?.kept) {
+      this.log(item, `${out.kept} fix(es) are still in its workshop and its target does not have them: put them on a new branch, or discard them.`);
+    }
+    this.save();
   }
 
   /**

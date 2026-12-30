@@ -882,3 +882,16 @@ test('stuck: comments the session finds already settled are closed on its word, 
   await w.settle(6);
   assert.equal(w.plan.item('r1#1').state, 'merged');
 });
+
+test('merged: fixes left in its workshop that the target already has are dropped once, and said in its log', async () => {
+  const w = world();
+  const asked = [];
+  w.plan.fixer.dropSettledLeftovers = async (repoId, prId) => { asked.push(prId); return { dropped: [{ id: 'x1' }], kept: 0 }; };
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(8);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+  await w.settle(3);
+  assert.deepEqual(asked, [1], 'asked once');
+  assert.ok(w.plan.item('r1#1').log.some((one) => /1 fix\(es\) left in its workshop were already on .*dropped, and the workshop with them/.test(one.text)));
+});

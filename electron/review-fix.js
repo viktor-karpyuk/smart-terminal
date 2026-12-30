@@ -1766,6 +1766,68 @@ class FixEngine {
    * the workshop holds the only copy of them — unless `force`, which drops them
    * with it; refuses either way while anything runs or moves in it.
    */
+  /**
+   * Fixes left in the workshop of a pull request that merged or closed
+   * without them, which its target already has: every file such a fix
+   * writes is on the target with the very same content — under the same
+   * path, or under another for a rename (the plan renumbering a migration at
+   * its turn did the same move) — and every file it takes away is gone from
+   * it. Handing those back on a new branch would add the change twice (a
+   * migration under two numbers), so they are dropped, without reopening
+   * their findings: the target settles them. The workshop goes once nothing
+   * is left in it. A fix that does anything the target lacks stays, for a
+   * person to put on a new branch or discard.
+   */
+  async dropSettledLeftovers(repoId, prId) {
+    const repo = this.engine.requireRepo(repoId);
+    const pr = this.store.pr(repoId, prId);
+    if (!pr || pr.state === 'OPEN' || !pr.targetBranch) return { dropped: [], kept: 0 };
+    const pending = this.store.pendingReturn(repoId, prId).filter((fix) => fix.sha);
+    if (!pending.length || this.busyWith(repoId, prId)) return { dropped: [], kept: pending.length };
+    const dir = this.dirFor(repo, prId);
+    if (!fs.existsSync(dir) || !this.git.isRepo(dir)) return { dropped: [], kept: pending.length };
+    const fetched = await this.engine.inClone(repo.localPath, () => this.engine.fetchLive(repo, pr.targetBranch)).catch(() => null);
+    if (!fetched?.ok) return { dropped: [], kept: pending.length };
+    const listed = await this.git.run(repo.localPath, ['ls-tree', '-r', '-z', `${fetched.remote}/${pr.targetBranch}`]);
+    if (!listed.ok) return { dropped: [], kept: pending.length };
+    const onTarget = new Map();
+    const blobs = new Set();
+    for (const entry of listed.stdout.split('\0')) {
+      const tab = entry.indexOf('\t');
+      if (tab < 0) continue;
+      const blob = entry.slice(0, tab).split(' ')[2];
+      onTarget.set(entry.slice(tab + 1), blob);
+      blobs.add(blob);
+    }
+    const dropped = [];
+    for (const fix of pending) {
+      const raw = await this.git.run(dir, ['diff-tree', '-r', '-M', '-z', '--no-commit-id', '--raw', `${fix.sha}^`, fix.sha]);
+      if (!raw.ok) continue;
+      const parts = raw.stdout.split('\0');
+      if (parts[parts.length - 1] === '') parts.pop();
+      let settled = parts.length > 0;
+      for (let i = 0; i < parts.length && settled;) {
+        const meta = parts[i++].replace(/^:/, '').split(' ');
+        const status = meta[4]?.[0];
+        const blob = meta[3];
+        const first = parts[i++];
+        const second = status === 'R' || status === 'C' ? parts[i++] : null;
+        if (status === 'D') settled = !onTarget.has(first);
+        else if (status === 'R') settled = blobs.has(blob) && !onTarget.has(first);
+        else if (status === 'C') settled = blobs.has(blob);
+        else settled = onTarget.get(first) === blob;
+        if (second == null && (status === 'R' || status === 'C')) settled = false;
+      }
+      if (!settled) continue;
+      this.store.dropFix(fix.id);
+      dropped.push(fix);
+    }
+    const kept = pending.length - dropped.length;
+    if (dropped.length && !kept) await this.discard(repoId, prId).catch(() => null);
+    if (dropped.length) this.engine.changed(repoId, prId);
+    return { dropped, kept };
+  }
+
   async discard(repoId, prId, { force = false } = {}) {
     const repo = this.engine.requireRepo(repoId);
     const dir = this.dirFor(repo, prId);
