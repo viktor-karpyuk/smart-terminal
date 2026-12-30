@@ -63,6 +63,21 @@ const ACTIVE = new Set(['queued', 'working', 'waiting']);
 /** How many times one pull request is handed to a session that resolves it, and how long one has. */
 const RESOLVE_TRIES = 3;
 const RESOLVE_MS = 60 * 60 * 1000;
+// Saves within this time are told to the windows once.
+const EMIT_MS = 150;
+// What each item cost, kept this long between saves.
+const SPENT_TTL_MS = 10 * 1000;
+// A window that took a resolving session and never said which session it opened (it failed, or the app restarted): offered again after this.
+const CLAIM_MS = 2 * 60 * 1000;
+// Waiting on a person (an approval, a requested change, a setting): asked again this often, and the repository's lane freed for the rest.
+const PERSON_MS = 15 * 60 * 1000;
+// Past its sessions, tried again on its own: one hour, then two, four, at most eight.
+const BACKOFF_MS = 60 * 60 * 1000;
+const BACKOFF_MAX_MS = 8 * 60 * 60 * 1000;
+// Holding the repository's lane while waiting (approvals, a build that does not end): freed after this, so the others go on.
+const LANE_WAIT_MS = 30 * 60 * 1000;
+// A build pending this long is run again once.
+const BUILD_STUCK_MS = 90 * 60 * 1000;
 /** Where a session resolving a pull request writes how it went: in its workshop's git folder, never committed. */
 const resolveFile = (dir) => path.join(dir, '.git', 'plan-resolved.json');
 const FINISHED = new Set(['merged', 'closed', 'skipped']);
@@ -79,6 +94,18 @@ const keyOf = (repoId, prId) => `${repoId}#${Number(prId)}`;
  * The order an author wrote down: "(mergear después de #118)", "merge after
  * #98, #116 and #117", "depends on #12". Numbers of the same repository.
  */
+/** "After kubrik-erp-be#159", in any of the same words: pull requests of another repository, by its name. */
+function declaredAcross(text) {
+  const out = [];
+  const said = /(?:merg(?:e|ear)\s+(?:after|despu[eé]s\s+de)|depends\s+on|depende\s+de|after\s+merging|needs)\s+((?:[\w.-]+#\d+(?:\s*(?:,|y|and|&)\s*)?)+)/gi;
+  for (const match of String(text ?? '').matchAll(said)) {
+    for (const one of match[1].matchAll(/([\w.-]+)#(\d+)/g)) {
+      if (!out.some((o) => o.repo === one[1] && o.prId === Number(one[2]))) out.push({ repo: one[1], prId: Number(one[2]) });
+    }
+  }
+  return out;
+}
+
 function declaredAfter(text) {
   const out = new Set();
   const said = /(?:merg(?:e|ear)\s+(?:after|despu[eé]s\s+de)|depends\s+on|depende\s+de|after\s+merging|needs)\s+((?:#\d+(?:\s*(?:,|y|and|&)\s*)?)+)/gi;
@@ -152,13 +179,31 @@ class ReviewPlan {
     }
   }
 
+  /**
+   * Kept at once; told to the windows once for a burst of saves (a step saves
+   * several times in a row, and each told every window the whole plan with
+   * every item's cost).
+   */
   save() {
     this.store.setPref(PREF, JSON.stringify(this.plan));
-    this.emit({ type: 'plan', plan: this.summary() });
+    if (this.emitTimer) return;
+    this.emitTimer = this.setTimer(() => {
+      this.emitTimer = null;
+      this.emit({ type: 'plan', plan: this.summary() });
+    }, EMIT_MS);
+    this.emitTimer?.unref?.();
   }
 
   item(key) {
     return this.plan.items.find((one) => one.key === key) ?? null;
+  }
+
+  /** Its resolving session, if it has one, closed: taken out of the plan, its session must not go on pushing to the branch. */
+  dropResolver(item) {
+    const resolver = item?.resolver;
+    if (!resolver) return;
+    if (resolver.sessionId) this.emit({ type: 'plan-resolve-close', sessionId: resolver.sessionId });
+    delete item.resolver;
   }
 
   log(item, text) {
@@ -210,9 +255,31 @@ class ReviewPlan {
     return [...items].sort((a, b) => rank(a) - rank(b) || String(a.repoName ?? a.repoId).localeCompare(String(b.repoName ?? b.repoId)) || (a.order ?? 0) - (b.order ?? 0) || a.prId - b.prId);
   }
 
-  /** What the reviews and fixes of an item cost since it joined the plan. */
+  /**
+   * What the reviews, fixes and drafted answers of an item cost since it
+   * joined the plan. Summed by the database (two small queries, not every
+   * review's text read back) and kept a few seconds: every save asks it of
+   * every item, several times a step.
+   */
   spentOn(item) {
+    this.spentCache = this.spentCache ?? new Map();
+    const kept = this.spentCache.get(item.key);
+    if (kept && this.now() - kept.at < SPENT_TTL_MS) return kept.usd;
+    const usd = this.spentNow(item);
+    this.spentCache.set(item.key, { at: this.now(), usd });
+    return usd;
+  }
+
+  spentNow(item) {
     const since = item.addedAt ?? '';
+    if (typeof this.store.get === 'function') {
+      try {
+        const sum = (table) => Number(this.store.get(`SELECT COALESCE(SUM(cost_usd), 0) AS usd FROM ${table} WHERE repo_id = ? AND pr_id = ? AND created_at >= ?`, item.repoId, item.prId, since)?.usd) || 0;
+        return sum('cr_review') + sum('cr_finding_fix') + sum('cr_reply_draft');
+      } catch {
+        /* an older database: counted the long way */
+      }
+    }
     let usd = 0;
     try {
       for (const review of this.store.reviewsFor(item.repoId, item.prId)) if (String(review.createdAt) >= since) usd += Number(review.costUsd) || 0;
@@ -226,6 +293,7 @@ class ReviewPlan {
   spent() {
     return this.plan.items.reduce((sum, item) => sum + this.spentOn(item), 0);
   }
+
 
   /**
    * Into the plan: these pull requests (`prs: [{repoId, prId}]`), every open one
@@ -284,7 +352,7 @@ class ReviewPlan {
         for (const one of this.afterOf(item.repoId, item.prId)) {
           if (one.why !== 'built' && one.why !== 'declared') continue;
           const key = keyOf(item.repoId, one.prId);
-          if (this.item(key)) continue;
+          if (this.item(key) || this.plan.removed.includes(key)) continue;
           if (this.addOne(item.repoId, one.prId, { pulledBy: item.prId })) more += 1;
         }
       }
@@ -460,6 +528,7 @@ class ReviewPlan {
     const item = this.item(String(key ?? ''));
     if (!item) throw new Error('That pull request is not in the plan.');
     if (this.running.has(item.key)) throw new Error(`PR #${item.prId} is in the middle of a step: pause the plan or wait for the step to end.`);
+    this.dropResolver(item);
     this.plan.items = this.plan.items.filter((one) => one.key !== item.key);
     if (!this.plan.removed.includes(item.key)) this.plan.removed.push(item.key);
     this.forgetConsole(item.key);
@@ -490,6 +559,7 @@ class ReviewPlan {
         continue;
       }
       if (item) {
+        this.dropResolver(item);
         this.plan.items = this.plan.items.filter((one) => one.key !== key);
         this.releaseLane(item);
         this.forgetConsole(key);
@@ -506,7 +576,9 @@ class ReviewPlan {
     const item = this.item(String(key ?? ''));
     if (!item) throw new Error('That pull request is not in the plan.');
     if (!['needs-you', 'skipped', 'waiting'].includes(item.state)) return { ok: true, plan: this.summary() };
-    this.set(item, { state: 'queued', why: null, nextAt: 0, gateLoops: 0, verifiedAtGate: null }, 'Tried again.');
+    // Everything that would only stop it again at once starts over: a person pressing Retry has looked at it.
+    this.dropResolver(item);
+    this.set(item, { state: 'queued', why: null, nextAt: 0, gateLoops: 0, verifiedAtGate: null, resolveTries: 0, updates: 0, renumbered: false, approvedTried: false, approvedHead: null, retryAt: null, waitingSince: null, buildPendingSince: null, buildRerun: false, notifiedWhy: null, reviews: Math.min(item.reviews ?? 0, Math.max(0, this.maxReviews(item.repoId) - 1)) }, 'Tried again.');
     if (this.plan.status === 'idle') this.plan.status = 'running';
     this.save();
     this.wake();
@@ -518,6 +590,7 @@ class ReviewPlan {
     if (!item) throw new Error('That pull request is not in the plan.');
     if (this.running.has(item.key)) throw new Error(`PR #${item.prId} is in the middle of a step: wait for it to end.`);
     this.releaseLane(item);
+    this.dropResolver(item);
     this.set(item, { state: 'skipped', why: 'Left out by you.' }, 'Left out by you.');
     return { ok: true, plan: this.summary() };
   }
@@ -829,7 +902,10 @@ class ReviewPlan {
   clear({ all = false } = {}) {
     if (all) {
       if (this.running.size) throw new Error('A step is running: pause the plan and wait for it to end, then clear it.');
-      for (const item of this.plan.items) this.forgetConsole(item.key);
+      for (const item of this.plan.items) {
+        this.dropResolver(item);
+        this.forgetConsole(item.key);
+      }
       this.plan = emptyPlan();
       this.lanes.clear();
     } else {
@@ -885,6 +961,11 @@ class ReviewPlan {
         this.log(item, 'Smart Terminal restarted: the step is taken up again.');
         moved = true;
       }
+      // Its resolving session did not live through the restart: offered again to the first window, with its hour anew.
+      if (item.resolver && (item.resolver.claimed || item.resolver.sessionId)) {
+        Object.assign(item.resolver, { claimed: false, claimedAt: null, sessionId: null, askedAt: 0 });
+        moved = true;
+      }
     }
     if (moved) this.save();
     this.schedule(TICK_MS);
@@ -923,6 +1004,7 @@ class ReviewPlan {
       await this.tendHolds();
       await this.tendMigrations();
       this.tendResolvers();
+      await this.tendLeftovers();
       if (this.overBudget()) return;
       const limit = clampInt(this.plan.settings.concurrency, 1, 20, DEFAULTS.concurrency);
       const now = this.now();
@@ -938,6 +1020,8 @@ class ReviewPlan {
         // In the hands of a session resolving it: the plan waits for what it writes.
         if (item.resolver) continue;
         if (item.nextAt && item.nextAt > now) continue;
+        // Held with its repository (a red target): nothing to do until the hold goes, and advancing it only to wait again was two saves a minute each.
+        if (item.state === 'waiting' && !item.fixesHold && this.plan.holds[item.repoId] && ['update', 'build', 'gate', 'merge'].includes(item.step)) continue;
         // The build fix of a held repository is never kept waiting for a slot of its own repository.
         if (!item.fixesHold && (byRepo.get(item.repoId) ?? 0) >= this.perRepo(item.repoId)) continue;
         byRepo.set(item.repoId, (byRepo.get(item.repoId) ?? 0) + 1);
@@ -952,6 +1036,9 @@ class ReviewPlan {
   /** Spent what it may: paused, said once, and true. Raising the budget and resuming goes on. */
   overBudget() {
     const budget = Number(this.plan.settings.budgetUsd) || 0;
+    if (!(budget > 0)) return false;
+    // Fresh, not the few seconds' copy the panel is drawn from: the budget is a limit.
+    this.spentCache?.clear();
     const spent = this.spent();
     if (!(budget > 0 && spent >= budget)) return false;
     if (this.plan.status === 'running') {
@@ -1019,6 +1106,26 @@ class ReviewPlan {
       }
     }
     if (changed) this.save();
+  }
+
+  /**
+   * Fixes still in the workshop of a pull request that merged without them,
+   * which its target already has (the plan's renumbering did the same):
+   * dropped, and said in its log, instead of a person asked to put them on a
+   * new branch. One pull request a tick, each asked once.
+   */
+  async tendLeftovers() {
+    if (typeof this.fixer?.dropSettledLeftovers !== 'function') return;
+    const item = this.plan.items.find((one) => one.state === 'merged' && !one.leftoversChecked);
+    if (!item) return;
+    item.leftoversChecked = true;
+    const out = await this.fixer.dropSettledLeftovers(item.repoId, item.prId).catch(() => null);
+    if (out?.dropped?.length) {
+      this.log(item, `${out.dropped.length} fix(es) left in its workshop were already on ${this.store.pr(item.repoId, item.prId)?.targetBranch ?? 'the target'}: dropped${out.kept ? `; ${out.kept} that it does not have stay for you` : ', and the workshop with them'}.`);
+    } else if (out?.kept) {
+      this.log(item, `${out.kept} fix(es) are still in its workshop and its target does not have them: put them on a new branch, or discard them.`);
+    }
+    this.save();
   }
 
   /**
@@ -1115,26 +1222,99 @@ class ReviewPlan {
    * where it stopped. Only what that session says is for a person reaches
    * one, and a pull request is handed to such a session a few times at most.
    */
-  stopOrResolve(item, why) {
-    const tries = item.resolveTries ?? 0;
-    if (this.plan.settings.resolveSessions !== false && tries < RESOLVE_TRIES && this.fixer?.dirFor) {
-      item.resolveTries = tries + 1;
-      const repo = this.store.repo(item.repoId);
-      const dir = repo ? this.fixer.dirFor(repo, item.prId) : null;
-      if (dir) {
-        item.resolver = { why, dir, at: this.now(), claimed: false, sessionId: null, askedAt: this.now(), head: this.store.pr(item.repoId, item.prId)?.headSha ?? null };
-        try { fs.rmSync(resolveFile(dir), { force: true }); } catch { /* not there */ }
-        Object.assign(item, { state: 'waiting', why: `A Claude session is resolving it: ${why}`.slice(0, 600), nextAt: this.now() + 365 * 86400000 });
-        this.log(item, `Stopped: ${why}`);
-        this.log(item, 'Handed to a Claude session in its workshop, to resolve it end to end.');
-        this.save();
-        this.emit({ type: 'plan-resolve', key: item.key, repoId: item.repoId, prId: item.prId });
-        return;
-      }
+  stopOrResolve(item, why, { person = false } = {}) {
+    if (this.plan.settings.resolveSessions === false || !this.fixer?.dirFor) {
+      Object.assign(item, { state: 'needs-you', why });
+      this.log(item, `Stopped: ${why}`);
+      this.notify(`PR #${item.prId} needs you`, `${item.repoName}: ${why.slice(0, 200)}`, { view: 'pr', repoId: item.repoId, prId: item.prId });
+      return;
     }
-    Object.assign(item, { state: 'needs-you', why });
+    // Only a person can do it (approve, withdraw a requested change, a setting): asked again on its own, the lane left to the others.
+    if (person) {
+      this.waitOn(item, why, PERSON_MS, `Waiting for a person: ${why}`);
+      return;
+    }
+    const tries = item.resolveTries ?? 0;
+    // Its sessions did not settle it: tried again on its own later, a stronger model each time, never left standing.
+    if (tries >= RESOLVE_TRIES && !(item.retryAt && this.now() >= item.retryAt)) {
+      this.backoff(item, why);
+      return;
+    }
+    item.retryAt = null;
+    const repo = this.store.repo(item.repoId);
+    const dir = repo ? this.fixer.dirFor(repo, item.prId) : null;
+    if (!dir) {
+      this.backoff(item, why);
+      return;
+    }
+    item.resolveTries = tries + 1;
+    item.resolver = { why, dir, at: this.now(), claimed: false, sessionId: null, askedAt: this.now(), head: this.store.pr(item.repoId, item.prId)?.headSha ?? null, strong: tries >= RESOLVE_TRIES };
+    try { fs.rmSync(resolveFile(dir), { force: true }); } catch { /* not there */ }
+    Object.assign(item, { state: 'waiting', why: `A Claude session is resolving it: ${why}`.slice(0, 600), nextAt: this.now() + 365 * 86400000 });
     this.log(item, `Stopped: ${why}`);
-    this.notify(`PR #${item.prId} needs you`, `${item.repoName}: ${why.slice(0, 200)}`, { view: 'pr', repoId: item.repoId, prId: item.prId });
+    this.log(item, `Handed to a Claude session in its workshop${item.resolver.strong ? ', with what the earlier ones found' : ''}, to resolve it end to end.`);
+    this.save();
+    this.emit({ type: 'plan-resolve', key: item.key, repoId: item.repoId, prId: item.prId });
+  }
+
+  /** Waiting, said once (a notification the first time this reason comes), and looked at again after `ms`. */
+  waitOn(item, why, ms, said) {
+    this.releaseLane(item);
+    const at = new Date(this.now() + ms);
+    const text = `${said} Looked at again on its own at ${at.toTimeString().slice(0, 5)}; Retry or a word from you does it now.`.slice(0, 700);
+    Object.assign(item, { state: 'waiting', why: text, nextAt: this.now() + ms });
+    if (item.notifiedWhy !== why) {
+      item.notifiedWhy = why;
+      this.log(item, said.slice(0, 400));
+      this.notify(`PR #${item.prId} is waiting`, `${item.repoName}: ${String(said).slice(0, 200)}`, { view: 'pr', repoId: item.repoId, prId: item.prId });
+    }
+  }
+
+  /** Past its sessions: tried again later, one hour, then two, four, at most eight. */
+  backoff(item, why) {
+    const round = Math.max(0, (item.resolveTries ?? 0) - RESOLVE_TRIES);
+    const ms = Math.min(BACKOFF_MAX_MS, BACKOFF_MS * 2 ** round);
+    item.retryAt = this.now() + ms;
+    this.waitOn(item, why, ms, `${item.resolveTries ?? 0} session(s) did not settle it: ${why} It is tried again, with what those sessions found.`);
+  }
+
+  /** The pull requests a resolving session opened in other repositories: brought into the plan, and this one merges after them. */
+  takeCompanions(item, list) {
+    if (!Array.isArray(list)) return 0;
+    let taken = 0;
+    for (const one of list.slice(0, 5)) {
+      const repo = this.repoNamed(one?.repo);
+      const prId = Number(one?.prId);
+      if (!repo || repo.id === item.repoId || !Number.isInteger(prId) || prId <= 0) continue;
+      item.companions = [...(item.companions ?? []).filter((c) => !(c.repoId === repo.id && c.prId === prId)), { repoId: repo.id, prId }];
+      taken += 1;
+      void this.engine.loadPr?.(repo.id, prId)?.then?.(() => {
+        if (this.addOne(repo.id, prId, { pulledBy: item.prId })) {
+          this.number();
+          this.save();
+          this.wake();
+        }
+      }, () => null);
+    }
+    return taken;
+  }
+
+  repoNamed(name) {
+    const wanted = String(name ?? '').trim().toLowerCase();
+    if (!wanted) return null;
+    return this.store.repos({ withHidden: false }).find((one) => !one.movedTo && (String(one.name).toLowerCase() === wanted || String(one.slug ?? '').toLowerCase() === wanted)) ?? null;
+  }
+
+  /** The pull requests of other repositories it merges after: said in its title or description ("after kubrik-erp-be#159"), or opened for it by a session. */
+  acrossOf(item) {
+    const pr = this.store.pr(item.repoId, item.prId);
+    const out = [];
+    for (const one of declaredAcross(`${pr?.title ?? ''}\n${pr?.description ?? ''}`)) {
+      const repo = this.repoNamed(one.repo);
+      if (repo && repo.id !== item.repoId) out.push({ repoId: repo.id, prId: one.prId, why: 'declared' });
+    }
+    for (const one of item.companions ?? []) if (!out.some((o) => o.repoId === one.repoId && o.prId === one.prId)) out.push({ ...one, why: 'companion' });
+    return out;
   }
 
   /**
@@ -1167,6 +1347,7 @@ class ReviewPlan {
     if (!resolver) return { ok: true, take: false, close: Boolean(sessionId) };
     if (sessionId) {
       resolver.sessionId = String(sessionId);
+      resolver.sessionAt = this.now();
       this.save();
       return { ok: true, take: true };
     }
@@ -1207,15 +1388,22 @@ class ReviewPlan {
       lines.push('```');
     }
     if (item.directives?.length) lines.push('', 'What I told the plan about this pull request:', ...item.directives.map((one) => `- ${one.text}`));
+    if (resolver.strong && item.resolveNotes?.length) {
+      lines.push('', `Earlier sessions already tried this ${item.resolveNotes.length} time(s) and it is still stuck. What they concluded (do not stop where they stopped; take the way they say needs doing):`, '```text', ...item.resolveNotes.map((one) => `- ${one}`), '```');
+    }
+    const others = this.store.repos({ withHidden: false }).filter((one) => one.id !== item.repoId && !one.movedTo && one.localPath);
+    if (others.length) lines.push('', 'The other repositories the Code Reviewer has (name: clone):', ...others.map((one) => `- ${one.name}: ${one.localPath}`));
     lines.push(
       '',
       'Do this:',
-      '1. Find out why it stopped, reading the code. When it depends on another repository (the back end\'s contract, a DTO, an endpoint, an error code), read it: with the Code Reviewer\'s `other_repos`, `search_other_repo` and `read_other_repo` tools, or with `git grep` / `git show <remote>/<branch>:<path>` in that repository\'s clone. Never change another repository.',
+      '1. Find out why it stopped, reading the code. When it depends on another repository (the back end\'s contract, a DTO, an endpoint, an error code), read it: with the Code Reviewer\'s `other_repos`, `search_other_repo` and `read_other_repo` tools, or with `git grep` / `git show <remote>/<branch>:<path>` in that repository\'s clone.',
       '2. Fix it here, in the workshop: the change, the tests that cover it, and the project\'s own checks passing. Commit it here with a clear message.',
       `3. Push it so it reaches ${pr?.sourceBranch ?? 'the branch'} on the forge: from the workshop to my clone, then from my clone to the forge's remote. Never force-push, never rewrite what is already on the forge; if the branch moved, bring it in (merge) first.`,
       '4. When a review comment does not hold once you have read the code, or the code already does what it asks, do not change code for it: list it in "settled" (below), with the commit or the reason. The plan closes those comments itself; marking a thread resolved on the forge is never something to hand to a person.',
-      `5. When you are done, write ${resolveFile(resolver.dir)} with JSON: {"done": true, "summary": "<what you found and did, in two or three sentences>", "settled": [{"id": "<the [id] of a comment above>", "fixed": true, "commit": "<sha that fixes it, if any>", "why": "<one sentence>"}]}. "fixed": false when the comment does not hold.`,
-      `   Only if it really needs a person — a product decision, access you do not have — write {"done": false, "needsYou": "<what exactly they have to decide or do>"} instead.`,
+      '5. When there is a choice to make (two ways to do it, a product decision), do not ask: take the one you would recommend, do it, and say which and why in "decision" — it is also written in the commit message, so it can be undone.',
+      `6. When part of the fix belongs in another of the repositories listed above, do it there too, never in its clone's own branches: clone that repository's clone into ${path.join(path.dirname(resolver.dir), `companion-${item.prId}-<name>`)}, make a new branch from the branch this pull request targets there (or its default), change it with its tests, commit, push that new branch to the clone's forge remote, and open a pull request for it with the Code Reviewer's \`create_pull_request\` tool, titled "[For ${repo?.name ?? 'this repository'}#${item.prId}] <what it does>". Then finish this side assuming that change, and list the pull request in "companions": this one merges after it.`,
+      `7. When you are done, write ${resolveFile(resolver.dir)} with JSON: {"done": true, "summary": "<what you found and did, in two or three sentences>", "pushed": ["<every commit sha you pushed to this branch>"], "settled": [{"id": "<the [id] of a comment above>", "fixed": true, "commit": "<sha that fixes it, if any>", "why": "<one sentence>"}], "decision": "<the choice you made, if any>", "companions": [{"repo": "<repository name>", "prId": <number>}]}. "fixed": false when the comment does not hold.`,
+      '   Only if there is truly no way on without a person — access or credentials you do not have, an approval only someone else can give — write {"done": false, "needsYou": "<exactly what they have to do>"} instead. A decision is never that: make it.',
       'Do not stop to ask me; the plan closes this session once that file is written, and goes on from where it stopped.',
     );
     return lines.join('\n');
@@ -1225,11 +1413,12 @@ class ReviewPlan {
   tendResolvers() {
     let moved = false;
     // Stopped before sessions resolved them (or by a step that said so before): handed over too.
+    // Nothing is left standing for a person: what was (before this, or by a setting since turned on) is handed on, or tried again later.
     for (const item of this.plan.items) {
-      if (item.state !== 'needs-you' || item.resolver || item.resolveTries != null || this.running.has(item.key)) continue;
-      item.resolveTries = 0;
+      if (item.state !== 'needs-you' || item.resolver || this.running.has(item.key)) continue;
       if (this.plan.settings.resolveSessions === false || !this.fixer?.dirFor) continue;
-      this.stopOrResolve(item, String(item.why ?? 'It stopped.'));
+      item.resolveTries = item.resolveTries ?? 0;
+      this.stopOrResolve(item, String(item.why ?? 'It stopped.').replace(/^The session that tried to resolve it says it needs you: /, ''));
       moved = true;
     }
     for (const item of this.plan.items) {
@@ -1245,24 +1434,36 @@ class ReviewPlan {
       let said = null;
       try { said = JSON.parse(fs.readFileSync(resolveFile(resolver.dir), 'utf8')); } catch { said = null; }
       // The hour is the session's: from when a window opened it, not while none was there to.
-      const age = this.now() - (resolver.claimedAt ?? resolver.at);
+      const age = this.now() - (resolver.sessionId ? resolver.sessionAt ?? resolver.claimedAt ?? resolver.at : resolver.at);
       if (said && typeof said === 'object') {
         try { fs.rmSync(resolveFile(resolver.dir), { force: true }); } catch { /* gone */ }
         if (resolver.sessionId) this.emit({ type: 'plan-resolve-close', sessionId: resolver.sessionId });
         delete item.resolver;
         const settled = this.settleFromSession(item, said.settled);
-        if (said.done || (settled && !said.needsYou)) {
-          this.log(item, `The session resolved it: ${String(said.summary ?? '').slice(0, 300)}${settled ? ` ${settled} comment(s) closed on its word.` : ''}`);
-          Object.assign(item, { state: 'queued', why: null, nextAt: 0, gateLoops: 0, verifiedAtGate: null, followedHead: null, step: item.step === 'review' || item.step === 'publish' ? item.step : 'verify' });
-          void this.engine.loadPr?.(item.repoId, item.prId)?.then?.(() => { this.ownHead(item); this.save(); }, () => null);
+        const companions = this.takeCompanions(item, said.companions);
+        item.resolveNotes = [...(item.resolveNotes ?? []), String(said.summary ?? said.needsYou ?? '').slice(0, 600)].filter(Boolean).slice(-4);
+        if (said.decision) this.log(item, `Decided by the session: ${String(said.decision).slice(0, 380)}`);
+        if (said.done || companions || (settled && !said.needsYou)) {
+          this.log(item, `The session resolved it: ${String(said.summary ?? '').slice(0, 300)}${settled ? ` ${settled} comment(s) closed on its word.` : ''}${companions ? ` ${companions} pull request(s) opened in other repositories; it merges after them.` : ''}`);
+          Object.assign(item, { state: 'queued', why: null, nextAt: 0, gateLoops: 0, verifiedAtGate: null, followedHead: null, notifiedWhy: null, step: item.step === 'review' || item.step === 'publish' ? item.step : 'verify' });
+          const before = resolver.head;
+          const pushed = Array.isArray(said.pushed) ? said.pushed.map(String).filter((sha) => /^[0-9a-f]{7,40}$/i.test(sha)) : [];
+          // Its head is the plan's own only when it is a commit the session says it pushed: anybody else's commits are reviewed first.
+          void this.engine.loadPr?.(item.repoId, item.prId)?.then?.(() => {
+            const head = this.store.pr(item.repoId, item.prId)?.headSha;
+            if (head && head !== before && pushed.some((sha) => head.toLowerCase().startsWith(sha.toLowerCase()) || sha.toLowerCase().startsWith(head.toLowerCase()))) this.ownHead(item);
+            this.save();
+          }, () => null);
         } else {
-          const why = `The session that tried to resolve it says it needs you: ${String(said.needsYou ?? said.summary ?? '').slice(0, 450)}`;
-          Object.assign(item, { state: 'needs-you', why });
-          this.log(item, why);
-          this.notify(`PR #${item.prId} needs you`, `${item.repoName}: ${why.slice(0, 200)}`, { view: 'pr', repoId: item.repoId, prId: item.prId });
+          this.backoff(item, `The session that tried it says: ${String(said.needsYou ?? said.summary ?? '').slice(0, 450)}`);
         }
         moved = true;
         continue;
+      }
+      // Taken by a window that never said which session it opened (it failed, or the app went away): offered again.
+      if (resolver.claimed && !resolver.sessionId && this.now() - (resolver.claimedAt ?? 0) > CLAIM_MS) {
+        Object.assign(resolver, { claimed: false, claimedAt: null });
+        resolver.askedAt = 0;
       }
       if (!resolver.claimed && this.now() - resolver.askedAt > 60 * 1000) {
         // No window opened it (none open, or busy): asked again.
@@ -1275,9 +1476,7 @@ class ReviewPlan {
         const why = (resolver.claimed
           ? `A Claude session had it for ${Math.round(RESOLVE_MS / 60000)} minutes and did not finish. It stopped at first on: ${resolver.why}`
           : `No Smart Terminal window opened a session for it in ${Math.round(RESOLVE_MS / 60000)} minutes. It stopped at first on: ${resolver.why}`).slice(0, 600);
-        Object.assign(item, { state: 'needs-you', why });
-        this.log(item, why);
-        this.notify(`PR #${item.prId} needs you`, `${item.repoName}: ${why.slice(0, 200)}`, { view: 'pr', repoId: item.repoId, prId: item.prId });
+        this.backoff(item, why);
         moved = true;
       }
     }
@@ -1363,6 +1562,7 @@ class ReviewPlan {
         }
         if (out.next) {
           if (out.said) this.log(item, out.said);
+          if (out.next !== item.step) item.waitingSince = null;
           item.step = out.next;
           this.save();
           continue;
@@ -1386,7 +1586,7 @@ class ReviewPlan {
           break;
         }
         this.releaseLane(item);
-        this.stopOrResolve(item, String(out.stop ?? 'It stopped.').slice(0, 600));
+        this.stopOrResolve(item, String(out.stop ?? 'It stopped.').slice(0, 600), { person: Boolean(out.person) });
         break;
       }
       if (item.state === 'working') item.state = 'queued';
@@ -1437,7 +1637,7 @@ class ReviewPlan {
     const skip = rules.skipReason(repo, pr);
     if (skip) return { skipped: `Not merged by the plan: ${skip}.` };
     const asked = this.changesRequested(item);
-    if (asked) return { stop: `${asked.who} asked for changes on it: their word comes first. Retry once they approve.` };
+    if (asked) return { stop: `${asked.who} asked for changes on it: their word comes first; it goes on once they approve or withdraw it.`, person: true };
     if (pr.checks?.state && pr.checks.state !== 'NONE') item.sawChecks = true;
     if (this.store.doneForHead(item.repoId, item.prId, pr.headSha)) return { next: 'publish' };
     // The first review, then one of each round of fixes, while reviews are left; past that the plan's own fixes go to the merge as they are.
@@ -1445,7 +1645,9 @@ class ReviewPlan {
     if (item.reviews >= most) {
       if ((item.ownHeads ?? []).includes(pr.headSha)) return { next: 'order', said: `Reviewed ${item.reviews} time(s), the most this plan does here: its last fixes go on as they are.` };
       // Commits that are not the plan's are never merged unread, whatever the count; a pull request that keeps getting them is a person's.
-      if (item.reviews >= most + 2) return { stop: `New commits keep arriving after its ${item.reviews} reviews: look at it, then retry.` };
+      if (item.reviews >= most + 2 && this.now() - Date.parse(item.lastReviewAt ?? 0) < 20 * 60 * 1000) {
+        return { wait: 10 * 60 * 1000, why: `New commits keep arriving after its ${item.reviews} reviews: reviewed again once the branch has been quiet for a while.` };
+      }
     }
     const result = await this.engine.review(item.repoId, item.prId, { auto: true });
     if (!result?.ok) {
@@ -1453,6 +1655,7 @@ class ReviewPlan {
       return { stop: `The review failed: ${String(result?.error ?? 'no answer').slice(0, 400)}` };
     }
     item.reviews += 1;
+    item.lastReviewAt = new Date(this.now()).toISOString();
     const found = this.store.findingsForReview(result.review?.id ?? '').length;
     return { next: 'publish', said: `Review ${item.reviews} of ${this.maxReviews(item.repoId)}: ${found} finding(s).` };
   }
@@ -1468,7 +1671,7 @@ class ReviewPlan {
     if (this.fixing(item)) return { wait: 20 * 1000, why: 'A fix is running in its workshop.' };
     const open = this.store.findingsForPr(item.repoId, item.prId).filter(wantsFix);
     if (!open.length) return { next: 'push' };
-    if (repo.fixMode === 'OFF') return { stop: `${open.length} finding(s) to fix, and fixes are switched off for ${repo.name}: turn them on in its settings, then retry.` };
+    if (repo.fixMode === 'OFF') return { stop: `${open.length} finding(s) to fix, and fixes are switched off for ${repo.name}: turn them on in its settings.`, person: true };
     const fixes = this.store.fixesForPr(item.repoId, item.prId);
     const again = open.filter((finding) => this.orderRetry(item, finding, fixes));
     for (const finding of again) item.orderTried.push(finding.id);
@@ -1483,13 +1686,78 @@ class ReviewPlan {
 
   async stepPush(item) {
     if (this.fixing(item)) return { wait: 20 * 1000, why: 'A fix is running in its workshop.' };
+    // A push that failed after the fixes were handed to the clone: the clone's branch pushed again, until the forge takes it.
+    if (item.pushAgain) {
+      const again = await this.pushClone(item);
+      if (!again.ok) {
+        item.pushAgain.tries = (item.pushAgain.tries ?? 0) + 1;
+        if (item.pushAgain.tries >= 6) {
+          const said = item.pushAgain.output;
+          delete item.pushAgain;
+          return { stop: `Pushing the fixes to the forge keeps failing: ${String(said ?? again.output ?? '').slice(0, 300)}` };
+        }
+        item.pushAgain.output = again.output;
+        return { wait: 2 * 60 * 1000, why: `Pushing the fixes to the forge failed; trying again: ${String(again.output ?? '').slice(0, 200)}` };
+      }
+      delete item.pushAgain;
+      return this.afterOwnPush(item, item.pushedFrom ?? null, item.pushedCount ?? 1, 'Pushed the fixes to the branch (on another try).');
+    }
     const waiting = this.store.pendingReturn(item.repoId, item.prId);
     if (!waiting.length) return { next: 'verify' };
-    await this.fixer.giveBack(item.repoId, item.prId, { push: true });
+    const before = this.store.pr(item.repoId, item.prId)?.headSha ?? null;
+    const result = await this.fixer.giveBack(item.repoId, item.prId, { push: true });
+    if (result?.pushed && result.pushed.ok === false) {
+      item.pushAgain = { tries: 0, output: result.pushed.output ?? null, branch: result.branch ?? null, remote: result.remote ?? null };
+      item.pushedFrom = before;
+      item.pushedCount = result.count ?? waiting.length;
+      return { wait: 60 * 1000, why: `The fixes are in the clone, and pushing them to the forge failed; trying again: ${String(result.pushed.output ?? '').slice(0, 200)}` };
+    }
+    return this.afterOwnPush(item, before, result?.count ?? waiting.length, `Pushed ${result?.count ?? waiting.length} fix(es) to the branch.`);
+  }
+
+  /** The clone's branch pushed to the forge again (a push that failed after the fixes were handed back). */
+  async pushClone(item) {
+    const repo = this.store.repo(item.repoId);
+    const pr = this.store.pr(item.repoId, item.prId);
+    const git = this.fixer?.git ?? this.engine?.git;
+    if (!repo || !pr || !git?.pushBranch) return { ok: false, output: 'Nothing to push it with.' };
+    const remote = item.pushAgain?.remote ?? 'origin';
+    return git.pushBranch(repo.localPath, pr.sourceBranch, remote).catch((error) => ({ ok: false, output: String(error?.message ?? error) }));
+  }
+
+  /**
+   * After a push of the plan's own: the new head is the plan's (not reviewed
+   * again for its own fixes) only when the commits it added are as many as
+   * the plan pushed — the author's commits that came in with a catch-up are
+   * read first.
+   */
+  async afterOwnPush(item, before, count, said) {
     await this.engine.loadPr(item.repoId, item.prId).catch(() => null);
-    this.ownHead(item);
+    const head = this.store.pr(item.repoId, item.prId)?.headSha ?? null;
+    const added = before && head && before !== head ? await this.commitsBetween(item, before, head) : null;
+    if (added === null || added <= count) this.ownHead(item);
+    else this.log(item, `${added - count} commit(s) of somebody else's came in with the push: they are reviewed before it merges.`);
     this.service.afterPush?.(item.repoId, item.prId);
-    return { next: 'verify', said: `Pushed ${waiting.length} fix(es) to the branch.` };
+    return { next: 'verify', said };
+  }
+
+  /** How many commits `head` has that `before` has not, read in the clone; null when that cannot be told (it is then taken as the plan's, as before). */
+  async commitsBetween(item, before, head) {
+    const git = this.engine?.git ?? this.fixer?.git;
+    const repo = this.store.repo(item.repoId);
+    if (!git?.run || !repo?.localPath) return null;
+    const count = async () => {
+      const out = await git.run(repo.localPath, ['rev-list', '--count', `${before}..${head}`]).catch(() => null);
+      return out?.ok ? Number.parseInt(out.stdout.trim(), 10) : NaN;
+    };
+    let n = await count();
+    if (!Number.isFinite(n)) {
+      const pr = this.store.pr(item.repoId, item.prId);
+      await this.engine.inClone?.(repo.localPath, () => this.engine.fetchLive?.(repo, pr?.sourceBranch))?.catch?.(() => null);
+      n = await count();
+    }
+    // Not readable even after a fetch: not taken as the plan's own, so it is reviewed.
+    return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
   }
 
   async stepVerify(item) {
@@ -1516,6 +1784,19 @@ class ReviewPlan {
 
   /** Waits for the plan's pull requests this one merges after. */
   stepOrder(item) {
+    for (const one of this.acrossOf(item)) {
+      const other = this.store.pr(one.repoId, one.prId);
+      const name = this.store.repo(one.repoId)?.name ?? 'another repository';
+      if (!other) {
+        void this.engine.loadPr?.(one.repoId, one.prId)?.catch?.(() => null);
+        return { wait: 60 * 1000, why: `It merges after ${name}#${one.prId}, which is being read.` };
+      }
+      if (other.state !== 'OPEN') continue;
+      // Not taken out by a person: brought in, so it gets to its merge instead of being waited on forever.
+      const key = keyOf(one.repoId, one.prId);
+      if (!this.item(key) && !this.plan.removed.includes(key) && this.addOne(one.repoId, one.prId, { pulledBy: item.prId })) this.number();
+      return { wait: 2 * 60 * 1000, why: `It merges after ${name}#${one.prId} (${one.why === 'companion' ? 'the other half of its fix, opened for it' : 'its author said so'}), still open.` };
+    }
     const after = this.afterOf(item.repoId, item.prId);
     for (const one of after) {
       const other = this.item(keyOf(item.repoId, one.prId));
@@ -1523,6 +1804,9 @@ class ReviewPlan {
         return { wait: 60 * 1000, why: `It merges after PR #${one.prId} (${one.why === 'built' ? 'its branch was cut from it' : one.why === 'declared' ? 'its author said so' : 'both change the same lines'}).` };
       }
       // Cut from a branch the plan does not have: merging this one would take that one's commits in with it, so that one comes in first.
+      if (!other && (one.why === 'built' || one.why === 'declared') && this.plan.removed.includes(keyOf(item.repoId, one.prId))) {
+        return { stop: `It is built on PR #${one.prId}, which you took out of the plan: put that one back, or merge it, and this one goes on.`, person: true };
+      }
       if (!other && (one.why === 'built' || one.why === 'declared') && this.addOne(item.repoId, one.prId, { pulledBy: item.prId })) {
         this.number();
         return { wait: 30 * 1000, why: `Its branch was cut from PR #${one.prId}: that one was brought into the plan, and merges first.` };
@@ -1571,8 +1855,14 @@ class ReviewPlan {
     if (followed) return followed;
     const hold = this.engine.mergeHold(item.repoId, item.prId);
     if (hold?.reason === 'behind') {
+      const before = this.store.pr(item.repoId, item.prId)?.headSha ?? null;
       const out = await this.service.updateBranch(item.repoId, item.prId, { style: 'merge' });
       await this.engine.loadPr(item.repoId, item.prId).catch(() => null);
+      // GitHub merges it in the background: its new head is waited for, not the old one taken as updated.
+      if (out?.pending && this.store.pr(item.repoId, item.prId)?.headSha === before) {
+        item.updates -= 1;
+        return { wait: 20 * 1000, why: out.message };
+      }
       this.ownHead(item);
       return { next: 'build', said: out.message };
     }
@@ -1583,7 +1873,19 @@ class ReviewPlan {
     const checks = await this.engine.readChecks(item.repoId, item.prId).catch(() => null);
     const state = checks?.state ?? this.store.pr(item.repoId, item.prId)?.checks?.state ?? 'NONE';
     if (state !== 'NONE') item.sawChecks = true;
-    if (state === 'PENDING') return { wait: 30 * 1000, why: 'Waiting for the build to finish.' };
+    if (state === 'PENDING') {
+      item.buildPendingSince = item.buildPendingSince ?? this.now();
+      const long = this.now() - item.buildPendingSince;
+      // A build that does not end (a stuck queue): run again once, and the lane left to the others meanwhile.
+      if (long > BUILD_STUCK_MS && !item.buildRerun) {
+        item.buildRerun = true;
+        await this.engine.rerunBuild?.(item.repoId, item.prId)?.catch?.(() => null);
+        return { wait: 60 * 1000, why: 'The build had not finished in 90 minutes: started again.' };
+      }
+      if (long > BUILD_STUCK_MS * 2) return { stop: `The build has not finished in ${Math.round(long / 60000)} minutes, even after running it again: the build server is stuck.`, person: true };
+      return { wait: 30 * 1000, why: 'Waiting for the build to finish.' };
+    }
+    item.buildPendingSince = null;
     /*
      * No checks on a head the plan just pushed, where this pull request had
      * them before: the build has not been registered yet, not "there is none".
@@ -1631,11 +1933,11 @@ class ReviewPlan {
         if (reason === 'approvals') {
           if (await this.approve(item)) return { next: 'gate', said: 'Approved it.' };
           item.gateLoops -= 1;
-          return { wait: 5 * 60 * 1000, why: gate.message };
+          return this.waitApprovals(item, gate.message);
         }
-        if (reason === 'changes-requested') return { stop: gate.message };
+        if (reason === 'changes-requested') return { stop: gate.message, person: true };
         if (!gate.held) return { next: 'merge' };
-        return { stop: gate.message };
+        return { stop: gate.message, person: ['rights', 'blocked', 'checks'].includes(reason) };
       case 'review': {
         // Comments about migration numbers or their order are the plan's to settle, at its turn, by renumbering: through the update first.
         const head = this.store.pr(item.repoId, item.prId)?.headSha;
@@ -1643,6 +1945,12 @@ class ReviewPlan {
           .some((finding) => /V\d{3,}|migraci|migration/i.test(`${finding.title ?? ''} ${finding.body ?? ''}`) && /V\d{3,}|n[uú]mer|number|orden|order/i.test(`${finding.title ?? ''} ${finding.body ?? ''}`));
         if (aboutOrder && item.followedHead !== head) return { next: 'update', said: 'Its open comments are about the order of migrations: renumbered at its turn instead.' };
         if (/not published or dismissed/.test(gate.message)) return { next: 'publish' };
+        if (/note\(s\) not published/.test(gate.message)) {
+          const out = await this.engine.publishAll(item.repoId, item.prId, { notes: true });
+          if (!out.ok && out.errors?.length) return { stop: `Publishing its notes failed: ${out.errors[0]}` };
+          return { next: 'gate', said: 'Published its notes on the pull request.' };
+        }
+        if (/reply\(ies\) waiting for an answer/.test(gate.message)) return this.answerReplies(item);
         if (/not verified/.test(gate.message)) return { next: 'verify' };
         if (/not resolved/.test(gate.message)) {
           const left = this.store.findingsForPr(item.repoId, item.prId).filter(wantsFix);
@@ -1782,7 +2090,14 @@ class ReviewPlan {
     try {
       job = await c.renumber(item.repoId, item.prId);
     } catch (error) {
-      return { stop: `${said} Renumbering it failed: ${String(error?.message ?? error).slice(0, 300)}` };
+      const message = String(error?.message ?? error);
+      // The clash list was older than the branches: nothing clashes now. Read again, and on through the gate.
+      if (/nothing to renumber|clashes now/i.test(message)) {
+        item.renumbered = false;
+        await this.service.migrations?.check?.(item.repoId)?.catch?.(() => null);
+        return { wait: 30 * 1000, why: 'Its migration numbers no longer clash: the clash list is read again.' };
+      }
+      return { stop: `${said} Renumbering it failed: ${message.slice(0, 300)}` };
     }
     if (job?.state !== 'RESOLVED' || !job.sha) return { stop: `${said} Renumbering it did not finish${job?.error ? `: ${String(job.error).slice(0, 300)}` : '.'}` };
     await c.push(item.repoId, item.prId, { sha: job.sha });
@@ -1798,11 +2113,39 @@ class ReviewPlan {
     item.pushedAt = new Date(this.now()).toISOString();
   }
 
-  /** Our approval, once, where the forge lets us give it (not on our own pull request). */
+  /** The author's answers to our comments, answered: drafted where there is no answer yet, and posted. */
+  async answerReplies(item) {
+    const open = (this.store.replies?.(item.repoId, item.prId) ?? []).filter((reply) => !(reply.status === 'PUBLISHED' || reply.dismissedAt));
+    let posted = 0;
+    const failed = [];
+    for (const reply of open.slice(0, 10)) {
+      try {
+        if (!String(reply.body ?? '').trim()) await this.engine.draftReply(reply.id);
+        await this.engine.publishReply(reply.id);
+        posted += 1;
+      } catch (error) {
+        failed.push(String(error?.message ?? error).slice(0, 160));
+      }
+    }
+    if (!posted && failed.length) return { stop: `Answering the author's replies failed: ${failed[0]}` };
+    return { next: 'gate', said: `Answered ${posted} reply(ies) on the pull request.` };
+  }
+
+  /** Approvals a person has to give: waited for, and after a while the repository's lane is left to the others. */
+  waitApprovals(item, message) {
+    item.waitingSince = item.waitingSince ?? this.now();
+    if (this.now() - item.waitingSince > LANE_WAIT_MS) return { stop: message, person: true };
+    return { wait: 5 * 60 * 1000, why: message };
+  }
+
+  /** Our approval, once per head, where the forge lets us give it (not on our own pull request). */
   async approve(item) {
     const ours = this.store.approvals(item.repoId, item.prId).some((one) => one.byUs && one.state === 'APPROVED');
-    if (ours || item.approvedTried) return false;
+    // Once per head: a push that dismissed our approval is approved again.
+    const head = this.store.pr(item.repoId, item.prId)?.headSha ?? null;
+    if (ours || item.approvedHead === head || (item.approvedTried && !head)) return false;
     item.approvedTried = true;
+    item.approvedHead = head;
     try {
       await this.engine.stance(item.repoId, item.prId, 'approve');
       return true;
@@ -1834,9 +2177,9 @@ class ReviewPlan {
         return { next: 'review', said: 'New commits arrived on the branch before the merge: they are looked at first.' };
       }
       if (reason === 'conflicts' || reason === 'behind') return { next: 'update' };
-      if (reason === 'approvals') return { wait: 5 * 60 * 1000, why: message };
+      if (reason === 'approvals') return this.waitApprovals(item, message);
       if (['busy', 'network'].includes(reason)) return { wait: 60 * 1000, why: message };
-      return { stop: `Not merged: ${message}` };
+      return { stop: `Not merged: ${message}`, person: ['rights', 'blocked', 'changes-requested'].includes(reason) };
     }
   }
 }

@@ -794,17 +794,22 @@ test('stuck: a Claude session in its workshop takes it to the end, then is close
   assert.equal(w.plan.item('r1#1').step, 'verify');
   assert.ok(!fs.existsSync(path.join(dir, '.git', 'plan-resolved.json')));
 
-  // The gate still holds: handed over again, at most three times in all, then it is a person's.
+  // The gate still holds: handed over again, three times, then never left standing: tried again later, with what the sessions found.
   for (let round = 0; round < 3; round += 1) {
     await w.settle(3);
-    if (w.plan.item('r1#1').state !== 'waiting') break;
-    fs.writeFileSync(path.join(dir, '.git', 'plan-resolved.json'), JSON.stringify({ done: true, summary: 'tried' }));
+    if (!w.plan.item('r1#1').resolver) break;
+    fs.writeFileSync(path.join(dir, '.git', 'plan-resolved.json'), JSON.stringify({ done: true, summary: `tried ${round}` }));
     w.plan.tendResolvers();
   }
   await w.settle(3);
-  assert.equal(w.plan.item('r1#1').state, 'needs-you');
-  assert.equal(w.plan.item('r1#1').resolveTries, 3);
-  assert.ok(w.notes.some((note) => /PR #1 needs you/.test(note)));
+  const item2 = w.plan.item('r1#1');
+  assert.equal(item2.resolveTries, 3);
+  assert.equal(item2.state, 'waiting', 'not left for a person');
+  assert.ok(!item2.resolver);
+  assert.match(item2.why, /3 session\(s\) did not settle it: .*Looked at again on its own at/);
+  assert.ok(item2.retryAt > 0);
+  assert.ok(w.notes.some((note) => /PR #1 is waiting/.test(note)));
+  assert.ok(!w.notes.some((note) => /needs you/.test(note)));
 });
 
 test('stuck: a session that says it needs a person, or never finishes, hands it to the person', async () => {
@@ -820,15 +825,17 @@ test('stuck: a session that says it needs a person, or never finishes, hands it 
   w.addPr(2);
   await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
   await w.settle(3);
-  fs.writeFileSync(path.join(dir, '.git', 'plan-resolved.json'), JSON.stringify({ done: false, needsYou: 'Decide whether promotions stack.' }));
+  fs.writeFileSync(path.join(dir, '.git', 'plan-resolved.json'), JSON.stringify({ done: false, needsYou: 'Grant the deploy key.' }));
   w.plan.tendResolvers();
-  assert.equal(w.plan.item('r1#1').state, 'needs-you');
-  assert.match(w.plan.item('r1#1').why, /says it needs you: Decide whether promotions stack/);
-  // #2's session never writes anything: an hour after a window opened it, it is the person's.
+  assert.equal(w.plan.item('r1#1').state, 'waiting', 'said, and tried again later, never left standing');
+  assert.match(w.plan.item('r1#1').why, /The session that tried it says: Grant the deploy key/);
+  assert.ok(w.notes.some((note) => /PR #1 is waiting/.test(note)));
+  // #2's session never writes anything: an hour after it opened, it is tried again later.
   assert.equal(w.plan.item('r1#2').state, 'waiting');
   assert.equal(w.plan.claimResolve({ key: 'r1#2' }).take, true);
+  w.plan.claimResolve({ key: 'r1#2', sessionId: 's2' });
   await w.settle(8);
-  assert.equal(w.plan.item('r1#2').state, 'needs-you');
+  assert.ok(!w.plan.item('r1#2').resolver);
   assert.match(w.plan.item('r1#2').why, /did not finish/);
   // A window that opens its session only after the plan gave it up is told to close it again.
   assert.deepEqual(w.plan.claimResolve({ key: 'r1#2', sessionId: 's5' }), { ok: true, take: false, close: true });
@@ -848,7 +855,7 @@ test('stuck: the hour of a resolving session runs from when a window opened it, 
   await w.settle(3);
   assert.equal(w.plan.item('r1#1').state, 'waiting');
   await w.settle(8);
-  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+  assert.ok(!w.plan.item('r1#1').resolver);
   assert.match(w.plan.item('r1#1').why, /No Smart Terminal window opened a session for it/);
 });
 
@@ -881,4 +888,162 @@ test('stuck: comments the session finds already settled are closed on its word, 
   delete gate[1];
   await w.settle(6);
   assert.equal(w.plan.item('r1#1').state, 'merged');
+});
+
+test('merged: fixes left in its workshop that the target already has are dropped once, and said in its log', async () => {
+  const w = world();
+  const asked = [];
+  w.plan.fixer.dropSettledLeftovers = async (repoId, prId) => { asked.push(prId); return { dropped: [{ id: 'x1' }], kept: 0 }; };
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(8);
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+  await w.settle(3);
+  assert.deepEqual(asked, [1], 'asked once');
+  assert.ok(w.plan.item('r1#1').log.some((one) => /1 fix\(es\) left in its workshop were already on .*dropped, and the workshop with them/.test(one.text)));
+});
+
+// --- never left standing -------------------------------------------------------------------
+
+function resolveDir() {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-resolve-'));
+  fs.mkdirSync(path.join(dir, '.git'));
+  return { dir, write: (said) => fs.writeFileSync(path.join(dir, '.git', 'plan-resolved.json'), JSON.stringify(said)) };
+}
+
+test('never stops: a pull request taken out while a session resolves it has that session closed', async () => {
+  const { dir } = resolveDir();
+  const w = world({ gate: { 1: { source: 'hold', message: 'Blocked.', held: true } } });
+  const events = [];
+  w.plan.emit = (event) => events.push(event);
+  w.plan.fixer.dirFor = () => dir;
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(3);
+  w.plan.claimResolve({ key: 'r1#1' });
+  w.plan.claimResolve({ key: 'r1#1', sessionId: 's7' });
+  w.plan.remove({ key: 'r1#1' });
+  assert.ok(events.some((e) => e.type === 'plan-resolve-close' && e.sessionId === 's7'));
+});
+
+test('never stops: a window that took a session and never opened it gives it back after two minutes', async () => {
+  const { dir } = resolveDir();
+  const w = world({ gate: { 1: { source: 'hold', message: 'Blocked.', held: true } } });
+  const events = [];
+  w.plan.emit = (event) => events.push(event);
+  w.plan.fixer.dirFor = () => dir;
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(3);
+  assert.equal(w.plan.claimResolve({ key: 'r1#1' }).take, true);
+  const asked = events.filter((e) => e.type === 'plan-resolve').length;
+  await w.settle(1, 3 * 60 * 1000);
+  await w.settle(1, 3 * 60 * 1000);
+  assert.ok(events.filter((e) => e.type === 'plan-resolve').length > asked, 'offered again');
+  assert.equal(w.plan.claimResolve({ key: 'r1#1' }).take, true, 'and taken again');
+  // A restart forgets the session it had: offered again too.
+  w.plan.claimResolve({ key: 'r1#1', sessionId: 's1' });
+  w.plan.start();
+  w.plan.stop();
+  assert.equal(w.plan.item('r1#1').resolver.sessionId, null);
+});
+
+test('never stops: what only a person can do is waited for, re-asked on its own, without a session, the lane left to the others', async () => {
+  const w = world({ approvals: { 1: [{ who: 'Luz', state: 'CHANGES_REQUESTED', byUs: false }] } });
+  w.plan.fixer.dirFor = () => '/nowhere';
+  const events = [];
+  w.plan.emit = (event) => events.push(event);
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(3);
+  const item = w.plan.item('r1#1');
+  assert.equal(item.state, 'waiting');
+  assert.ok(!item.resolver, 'no session for a person\'s word');
+  assert.match(item.why, /Waiting for a person: Luz asked for changes/);
+  assert.ok(!events.some((e) => e.type === 'plan-resolve'));
+  assert.equal(w.notes.filter((note) => /PR #1 is waiting/.test(note)).length, 1, 'said once');
+});
+
+test('never stops: "after kubrik-erp-be#159" in a title waits for that pull request of the other repository, bringing it in', async () => {
+  const w = world();
+  w.repos.set('r2', { id: 'r2', name: 'kubrik-erp-be', fixMode: 'MANUAL' });
+  w.prs.set('r2#159', { id: 159, repoId: 'r2', state: 'OPEN', headSha: 'x', title: 'back end', sourceBranch: 'be', targetBranch: 'develop' });
+  w.addPr(1, { title: '[Mergear después de kubrik-erp-be#159] POS-747' });
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(6);
+  assert.equal(w.plan.item('r1#1').state, 'waiting');
+  assert.match(w.plan.item('r1#1').why, /after kubrik-erp-be#159/);
+  assert.ok(w.plan.item('r2#159'), 'brought into the plan');
+  assert.ok(!w.calls.includes('merge 1'));
+  w.prs.get('r2#159').state = 'MERGED';
+  await w.settle(6);
+  assert.ok(w.calls.includes('merge 1'), 'merged once the other is');
+});
+
+test('never stops: a session that opens the other half in another repository makes this one wait for it, and its decision is kept', async () => {
+  const { dir, write } = resolveDir();
+  const w = world({ gate: { 1: { source: 'hold', message: 'Blocked.', held: true } } });
+  w.repos.set('r2', { id: 'r2', name: 'kubrik-erp-be', fixMode: 'MANUAL', localPath: '/be' });
+  w.plan.emit = () => {};
+  w.plan.fixer.dirFor = () => dir;
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(3);
+  const brief = w.plan.claimResolve({ key: 'r1#1' }).brief;
+  assert.match(brief, /kubrik-erp-be: \/be/);
+  assert.match(brief, /"companions"/);
+  assert.match(brief, /do not ask: take the one you would recommend/);
+  w.prs.set('r2#175', { id: 175, repoId: 'r2', state: 'OPEN', headSha: 'y', title: 'exchangeId on the sale', sourceBranch: 'c', targetBranch: 'develop' });
+  write({ done: true, summary: 'Front end reads exchangeId.', decision: 'GET /sales/{id} returns exchangeId (option A).', companions: [{ repo: 'kubrik-erp-be', prId: 175 }] });
+  w.plan.tendResolvers();
+  await new Promise((resolve) => setImmediate(resolve));
+  const item = w.plan.item('r1#1');
+  assert.deepEqual(item.companions, [{ repoId: 'r2', prId: 175 }]);
+  assert.ok(item.log.some((one) => /Decided by the session: GET \/sales\/\{id\} returns exchangeId/.test(one.text)));
+  assert.ok(w.plan.item('r2#175'), 'the other half joined the plan');
+  delete w.plan.fixer.dirFor;
+});
+
+test('never stops: a push the forge refused is pushed again, and the commits of somebody else that came with it are reviewed', async () => {
+  const w = world({ found: { 1: [1] } });
+  let refusals = 1;
+  const fixer = w.plan.fixer;
+  const giveBack = fixer.giveBack;
+  fixer.giveBack = async (repoId, prId) => {
+    await giveBack(repoId, prId);
+    return { ok: true, count: 1, branch: 'b1', remote: 'origin', pushed: refusals-- > 0 ? { ok: false, output: 'remote hung up' } : { ok: true } };
+  };
+  fixer.git = { pushBranch: async () => ({ ok: true }) };
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(10);
+  assert.ok(w.plan.item('r1#1').log.some((one) => /Pushed the fixes to the branch \(on another try\)/.test(one.text)), 'pushed on another try');
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+});
+
+test('never stops: Retry starts over what would only stop it again at once', async () => {
+  const w = world();
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  const item = w.plan.item('r1#1');
+  Object.assign(item, { state: 'waiting', updates: 7, renumbered: true, approvedTried: true, resolveTries: 3, retryAt: 1 });
+  w.plan.retry({ key: 'r1#1' });
+  assert.equal(item.updates, 0);
+  assert.equal(item.renumbered, false);
+  assert.equal(item.approvedTried, false);
+  assert.equal(item.resolveTries, 0);
+});
+
+test('never stops: a dependency taken out of the plan is not brought back; the one built on it waits for a person', async () => {
+  const w = world({ order: { 2: [{ prId: 1, why: 'built' }] } });
+  w.addPr(1);
+  w.addPr(2);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }, { repoId: 'r1', prId: 2 }] });
+  w.plan.remove({ key: 'r1#1' });
+  await w.settle(6);
+  assert.ok(!w.plan.item('r1#1'), 'not brought back');
+  assert.match(w.plan.item('r1#2').why, /built on PR #1, which you took out/);
 });
