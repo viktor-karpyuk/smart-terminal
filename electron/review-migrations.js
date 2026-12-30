@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { liveForgeRemote } = require('./review-git');
+const { removeLater } = require('./remove-later');
 
 /**
  * Code Reviewer: one migration number, taken twice.
@@ -690,7 +691,8 @@ class MigrationWatch {
         } catch (error) {
           done.push({ prId: step.prId, ok: false, error: String(error?.message ?? error), renames: step.renames, ...(error?.cancelled ? { cancelled: true } : {}) });
         } finally {
-          fs.rmSync(dir, { recursive: true, force: true });
+          // A whole clone: out of the way now, its files deleted in the background.
+          removeLater(dir, this.scratch);
         }
       }
     } finally {

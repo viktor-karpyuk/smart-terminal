@@ -5,6 +5,7 @@ const path = require('node:path');
 const { execFile, spawn } = require('node:child_process');
 const { parseNumstat, parseLog } = require('./review-rules');
 const { remoteIsRepo, parseHostRemote, forgeName } = require('./review-forge');
+const { removeLater } = require('./remove-later');
 
 /**
  * Code Reviewer: the git a reviewer needs, which is not the git a Files tab needs.
@@ -1257,18 +1258,18 @@ function refuseToDelete(dir, { roots = [], repos = [] } = {}) {
   return null;
 }
 
-/** Deletes a workshop or scratch copy — only one `refuseToDelete` lets through; otherwise throws saying why. */
+/**
+ * Deletes a workshop or scratch copy — only one `refuseToDelete` lets through; otherwise throws saying why.
+ * Gone from its place at once; its files are deleted in the background (see remove-later.js), since
+ * deleting a whole clone here held the main process, and every window, for seconds.
+ */
 function removeScratch(dir, guard) {
   if (!dir || !fs.existsSync(dir)) return;
   const why = refuseToDelete(dir, guard);
   if (why) throw new Error(why);
-  /*
-   * Retried: a copy just used can still be written to for a moment (a check's
-   * last output, git's own lock files, the system indexing it), and one pass
-   * then fails with "Directory not empty" — the renumbering said ENOTEMPTY and
-   * stopped after its work was done.
-   */
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  const at = realPath(dir);
+  const root = (guard?.roots ?? []).filter(Boolean).find((one) => isBelow(at, realPath(one)));
+  removeLater(dir, root);
 }
 
 module.exports = { refuseToDelete, removeScratch, personKey, ReviewGit, LOG_FORMAT, commitId, headRefspec, pickRemote, forgeRemoteOf, liveRemote, liveForgeRemote, knownForgeRemote, forgetForgeRemote, configStamp, liveRemoteOfClone, openPrFrom, unpushBranch };
