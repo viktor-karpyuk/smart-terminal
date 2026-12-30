@@ -2322,7 +2322,8 @@ class ReviewEngine {
     const pr = this.store.pr(repoId, prId);
     const refusal = pr?.mergeRefusal;
     if (!refusal) return null;
-    if (!rules.refusalStands(pr, refusal, Date.now(), { stances: this.stancesNow(repoId, prId, pr) })) {
+    const reviewed = refusal.reason === 'head-moved' ? this.store.latestDone?.(repoId, prId) ?? null : null;
+    if (!rules.refusalStands(pr, refusal, Date.now(), { stances: this.stancesNow(repoId, prId, pr), reviewed })) {
       this.store.setMergeRefusal(repoId, prId, null);
       return null;
     }

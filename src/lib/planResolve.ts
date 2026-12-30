@@ -28,7 +28,11 @@ export async function openPlanResolver(key: string): Promise<void> {
     focus: false,
   });
   if (!sessionId) return;
-  await window.api.review.call('planResolveClaim', { key, sessionId });
+  const kept = await window.api.review.call('planResolveClaim', { key, sessionId });
+  if (kept?.close) {
+    await window.api.sessions.stop(sessionId).catch(() => undefined);
+    return;
+  }
   await window.api.analysis.handOver(sessionId, String(claim.brief));
 }
 

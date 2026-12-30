@@ -824,11 +824,32 @@ test('stuck: a session that says it needs a person, or never finishes, hands it 
   w.plan.tendResolvers();
   assert.equal(w.plan.item('r1#1').state, 'needs-you');
   assert.match(w.plan.item('r1#1').why, /says it needs you: Decide whether promotions stack/);
-  // #2's session never writes anything: after an hour it is the person's.
+  // #2's session never writes anything: an hour after a window opened it, it is the person's.
   assert.equal(w.plan.item('r1#2').state, 'waiting');
+  assert.equal(w.plan.claimResolve({ key: 'r1#2' }).take, true);
   await w.settle(8);
   assert.equal(w.plan.item('r1#2').state, 'needs-you');
   assert.match(w.plan.item('r1#2').why, /did not finish/);
+  // A window that opens its session only after the plan gave it up is told to close it again.
+  assert.deepEqual(w.plan.claimResolve({ key: 'r1#2', sessionId: 's5' }), { ok: true, take: false, close: true });
+});
+
+test('stuck: the hour of a resolving session runs from when a window opened it, and none opening it is said so', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-resolve-'));
+  fs.mkdirSync(path.join(dir, '.git'));
+  const w = world({ gate: { 1: { source: 'hold', message: 'Blocked.', held: true } } });
+  w.plan.emit = () => {};
+  w.plan.fixer.dirFor = () => dir;
+  w.addPr(1);
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle(3);
+  assert.equal(w.plan.item('r1#1').state, 'waiting');
+  await w.settle(8);
+  assert.equal(w.plan.item('r1#1').state, 'needs-you');
+  assert.match(w.plan.item('r1#1').why, /No Smart Terminal window opened a session for it/);
 });
 
 test('stuck: comments the session finds already settled are closed on its word, not handed to a person', async () => {

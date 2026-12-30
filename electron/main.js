@@ -1367,7 +1367,11 @@ function createReviewService() {
         }
         note.show();
       },
-      emit: (event) => send('review:event', event),
+      emit: (event) => {
+        // A session that resolves a stuck pull request is opened by a window: with every window closed (the app still running), one is opened for it.
+        if (event?.type === 'plan-resolve' && !isQuitting && ![...windows.values()].some((win) => !win.isDestroyed())) createWindow();
+        send('review:event', event);
+      },
       dataDir: app.getPath('userData'),
       pickFolder: async () => {
         const owner = BrowserWindow.getFocusedWindow() ?? undefined;
