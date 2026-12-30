@@ -1263,6 +1263,9 @@
   .pl-status.is-working i { animation: pl-pulse 1.4s ease-in-out infinite; }
   .pl-status.is-paused i { background: var(--warn); }
   @keyframes pl-pulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent); } 50% { box-shadow: 0 0 0 5px transparent; } }
+  .pl-sync { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border); color: var(--text-dim); font-size: 0.92rem; }
+  .pl-sync.is-held { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--text); }
+  .pl-sync .pl-sync-actions { display: flex; gap: 8px; flex-wrap: wrap; }
   .pl-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border)); background: color-mix(in srgb, var(--danger) 9%, transparent); }
 
   .pl-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--pl-gap); }
@@ -7131,6 +7134,45 @@
    * waits, and its console. Cards wrap to the width there is: nothing scrolls
    * sideways.
    */
+  /**
+   * Whether the plan is kept on the company's server, and which computer runs
+   * it. Held elsewhere it is the first thing said, with the one button that
+   * changes that; kept and running here it is one quiet line.
+   */
+  function planHeld(p) {
+    var y = p && p.sync;
+    return Boolean(y && y.on && y.available && !y.mine);
+  }
+
+  function planSyncBar(p) {
+    var y = p.sync;
+    if (!y || !y.available) return '';
+    var server = esc(y.server);
+    if (state.planSyncChoose) {
+      return '<div class="pl-sync is-held"><span>There is a plan on this computer and another on ' + server + (state.planSyncChoose.holder ? ', running on <b>' + esc(state.planSyncChoose.holder) + '</b>' : '') +
+        '. Only one can be the plan: which one is kept?</span><span class="pl-sync-actions">' +
+        '<button class="btn small" data-act="plan-sync-keep" data-keep="server"' + busyAttr('plan-sync') + '>The one on ' + server + '</button>' +
+        '<button class="btn small" data-act="plan-sync-keep" data-keep="here"' + busyAttr('plan-sync') + '>This one, and run it here</button>' +
+        '<button class="link" data-act="plan-sync-cancel">Cancel</button></span></div>';
+    }
+    if (!y.on) {
+      return '<div class="pl-sync"><span>Keep this plan on ' + server + ' so another of your computers can take it up. What goes there: the plan — pull requests, the step each is at, what was decided — and the consoles of its runs, which can include code.</span>' +
+        '<span class="pl-sync-actions"><button class="btn small" data-act="plan-sync-on"' + busyAttr('plan-sync') + '>Keep it on ' + server + '</button></span></div>';
+    }
+    var note = (y.aside ? ' ' + y.aside + ' pull request' + (y.aside === 1 ? '' : 's') + ' of repositories not set up on this computer ' + (y.aside === 1 ? 'is' : 'are') + ' kept there as ' + (y.aside === 1 ? 'it is' : 'they are') + '.' : '') +
+      (y.error ? ' <span class="bad">' + esc(y.error) + '</span>' : '');
+    if (!y.mine) {
+      var who = !y.asked ? 'Asking ' + server + ' which computer has the plan…'
+        : y.held && y.held.label ? 'Running on <b>' + esc(y.held.label) + '</b>' + (y.held.at ? ' since ' + when(new Date(y.held.at).toISOString()) : '') + '. Here it is shown as that computer left it, and nothing moves.'
+        : 'Not running on any computer. It is kept on ' + server + ' as it was left.';
+      return '<div class="pl-sync is-held"><span>' + who + note + '</span><span class="pl-sync-actions">' +
+        '<button class="btn primary small" data-act="plan-take"' + busyAttr('plan-take') + '>Take it here</button>' +
+        '<button class="link" data-act="plan-sync-off">Stop keeping it there</button></span></div>';
+    }
+    return '<div class="pl-sync"><span>Kept on ' + server + ' · this computer runs it' + (y.syncedAt ? ' · saved ' + when(y.syncedAt) : '') + '.' + note + '</span>' +
+      '<span class="pl-sync-actions"><button class="link" data-act="plan-sync-off">Stop keeping it there</button></span></div>';
+  }
+
   function drawPlan() {
     var p = state.plan;
     if (!p) return '<div class="loading">Loading…</div>';
@@ -7151,9 +7193,10 @@
     html += '<header class="pl-head"><div class="pl-head-text"><div class="pl-title"><h2>Autonomous plan</h2><span class="pl-status is-' + status + '"><i></i>' + statusText + '</span></div>' +
       '<div class="pl-sub">Reviews, fixes and merges the pull requests in it, in merge order — and stops only for what it cannot get past on its own.</div></div>' +
       '<div class="pl-head-actions">' +
-        (running ? '<button class="btn" data-act="plan-pause"' + busyAttr('plan-pause') + '>Pause</button>'
+        (planHeld(p) ? '' : running ? '<button class="btn" data-act="plan-pause"' + busyAttr('plan-pause') + '>Pause</button>'
           : active.length ? '<button class="btn primary" data-act="plan-resume"' + busyAttr('plan-resume') + '>Resume</button>' : '') +
       '</div></header>';
+    html += planSyncBar(p);
 
     Object.keys(p.holds || {}).forEach(function (repoId) {
       html += '<div class="pl-banner"><span>' + esc(p.holds[repoId]) + '</span><button class="btn small" data-act="plan-release" data-repo="' + esc(repoId) + '">It is green again: go on</button></div>';
@@ -8231,6 +8274,30 @@
     },
     'plan-direct': function (el) { planSay(el.getAttribute('data-key'), 'planDirect', 'It will follow that from its next step.'); },
     'plan-task': function (el) { planSay(el.getAttribute('data-key'), 'planTask', 'Written as a task: it is fixed before the merge.'); },
+    // Keeping the plan on the company's server, and taking it from the computer that has it.
+    'plan-sync-on': function () {
+      act('plan-sync', function () { return call('planSyncSet', { on: true }); }, function (r) {
+        if (r.choose) { state.planSyncChoose = { holder: r.holder }; return; }
+        call('plan').then(function (again) { state.plan = again.plan; draw(); }, fail);
+      });
+    },
+    'plan-sync-keep': function (el) {
+      var keep = el.getAttribute('data-keep');
+      act('plan-sync', function () { return call('planSyncSet', { on: true, keep: keep }); }, function () {
+        state.planSyncChoose = null;
+        call('plan').then(function (again) { state.plan = again.plan; draw(); }, fail);
+      });
+    },
+    'plan-sync-cancel': function () { state.planSyncChoose = null; draw(); },
+    'plan-sync-off': function () {
+      act('plan-sync', function () { return call('planSyncSet', { on: false }); }, function () {
+        say('The plan is this computer\'s own again. What is on the server stays as it was.');
+        call('plan').then(function (again) { state.plan = again.plan; draw(); }, fail);
+      });
+    },
+    'plan-take': function () {
+      act('plan-take', function () { return call('planTake'); }, function (r) { state.plan = r.plan; say('This computer runs the plan now.'); });
+    },
     'plan-pause': function () { act('plan-pause', function () { return call('planPause'); }, function (r) { state.plan = r.plan; }); },
     'plan-resume': function () { act('plan-resume', function () { return call('planResume'); }, function (r) { state.plan = r.plan; }); },
     'plan-retry': function (el) { var key = el.getAttribute('data-key'); act('plan-retry-' + key, function () { return call('planRetry', { key: key }); }, function (r) { state.plan = r.plan; }); },

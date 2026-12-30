@@ -322,7 +322,28 @@ server stores something it cannot read. Sign in on the new computer and Settings
 opens on **Bring it from …**; the passphrase opens it there. There is one per
 person, the latest, and *Remove it* takes it off the server.
 
-## Project structure
+## The Code Reviewer's plan on more than one computer
+
+Signed in to your company's server, the plan page offers to **keep the plan
+there**. It says what goes: the plan — which pull requests, the step each is at,
+what was decided — and the consoles of its runs, which can include code. Off
+unless you turn it on.
+
+Kept there, **one computer runs it**. On that one every change is saved to the
+server a few seconds later. On any other of yours the plan is shown as the
+running one left it and nothing moves, until you press **Take it here** — which
+stops the computer that had it, even one that was offline at the time: its
+changes are refused when it comes back. Repositories travel by name, so the same
+repository under another folder on another computer is the same repository; a
+pull request of a repository that computer does not have set up is left on the
+server untouched.
+
+What does not travel is what only a computer has: its reviews, its findings and
+any fix not yet pushed. So a pull request the plan had already reviewed on one
+computer **stops and asks** when the plan is taken on another, rather than
+acting on findings that are not there; going on reviews it again and may repeat
+comments. What it cost before still counts against the budget.
+
 
 ```
 electron/

@@ -822,8 +822,15 @@ function createOrgRelay() {
     },
     isPrivate: (cwd) => isPrivate(cwd, orgService?.state.privateFolders ?? []),
     allowed: () => Boolean(orgService?.state.allowWeb),
-    onPush: (m) => teamService?.onPush(m),
-    onWelcome: () => teamService?.refreshInbox(),
+    onPush: (m) => {
+      if (m?.t === 'plan') return reviewService?.planSync?.onPush(m);
+      return teamService?.onPush(m);
+    },
+    onWelcome: () => {
+      // Back within reach of the server: whether the plan changed hands meanwhile is asked now.
+      void reviewService?.planSync?.pull();
+      return teamService?.refreshInbox();
+    },
     presence: () => presenceState({
       idleSeconds: powerMonitor.getSystemIdleTime(),
       focused: Boolean(BrowserWindow.getFocusedWindow()),
@@ -1530,6 +1537,12 @@ function createReviewService() {
       db: db.db,
       secrets,
       fetch: (url, init) => net.fetch(url, init),
+      // The company's server, for the plan kept there. Read when used: signing in and out happens long after this is made.
+      org: {
+        signedIn: () => Boolean(orgService?.overview().signedIn),
+        name: () => setupServerName(),
+        api: (method, route, body) => orgService.api(method, route, body),
+      },
       /*
        * Where a forge redirects a request, not followed: net.fetch forwards the
        * token to any host it is redirected to, and throws on 'manual' without

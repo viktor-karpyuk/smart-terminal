@@ -264,7 +264,8 @@ class OrgRelay {
       return;
     }
     // The team's chat and agents' messages ride the same connection.
-    if (m.t === 'chat' || m.t === 'agent-message' || m.t === 'agent-message-status') {
+    // …and so does word that the Code Reviewer's plan changed hands.
+    if (m.t === 'chat' || m.t === 'agent-message' || m.t === 'agent-message-status' || m.t === 'plan') {
       Promise.resolve().then(() => this.onPush(m)).catch((error) => this.log(`push: ${error.message}`));
       return;
     }
