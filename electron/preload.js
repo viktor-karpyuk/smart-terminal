@@ -81,6 +81,21 @@ contextBridge.exposeInMainWorld('api', {
     onAutopilot: (handler) => on('autopilot:state', handler),
   },
 
+  /**
+   * The setup file: everything it takes to make another computer yours,
+   * sealed with a passphrase. The file itself never comes to the page — it
+   * names a passphrase and ticks boxes, and gets names and counts back.
+   */
+  setup: {
+    inventory: () => ipcRenderer.invoke('setup:inventory'),
+    export: (options) => ipcRenderer.invoke('setup:export', options),
+    pick: () => ipcRenderer.invoke('setup:pick'),
+    unlock: (passphrase) => ipcRenderer.invoke('setup:unlock', { passphrase }),
+    apply: (sections) => ipcRenderer.invoke('setup:apply', { sections }),
+    forget: () => ipcRenderer.send('setup:forget'),
+    onProgress: (handler) => on('setup:progress', handler),
+  },
+
   profiles: {
     list: () => ipcRenderer.invoke('profiles:list'),
     save: (profile) => ipcRenderer.invoke('profiles:save', profile),

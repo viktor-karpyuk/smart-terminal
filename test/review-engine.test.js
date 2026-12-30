@@ -969,3 +969,50 @@ test('an incremental review whose PR row is behind the branch still reads the ne
   assert.equal(second.ok, true, second.error);
   assert.match(claude.runs[1].prompt, new RegExp(`Commits nuevos a revisar: ${w.head}\\.\\.${newer}`), 'the range ends at what was fetched, not at the stale row');
 });
+
+test('switched off, the reviewer does nothing: no clocks, no forge, no Claude, whoever asks — and it comes back where it was', { skip }, async () => {
+  const { service, claude, repo, forgeState, events } = setup([async () => ({ structured: { summary: 'One real bug.', findings: [finding()] } })]);
+  const timers = [];
+  service.auto.setTimer = (fn, ms) => {
+    const timer = { fn, ms, unref() {} };
+    timers.push(timer);
+    return timer;
+  };
+  service.auto.clearTimer = (timer) => timers.splice(timers.indexOf(timer), 1);
+  await service.call('refreshPrs', { repoId: repo.id });
+  service.start();
+  assert.ok(timers.length > 0, 'on, its clocks are running');
+  assert.equal(service.settings().enabled, true, 'on unless someone switched it off');
+
+  const off = await service.call('saveSettings', { settings: { enabled: false } });
+  assert.equal(off.settings.enabled, false);
+  assert.deepEqual(timers, [], 'both clocks are down');
+  const calls = forgeState.calls.length;
+  for (const [name, args] of [['refreshPrs', { repoId: repo.id }], ['refreshAll', {}], ['review', { repoId: repo.id, prId: 7 }], ['autoRunNow', {}], ['sweepReminders', {}], ['publishAll', { repoId: repo.id, prId: 7 }], ['merge', { repoId: repo.id, prId: 7 }], ['saveRepo', { repo: {} }]]) {
+    const answer = await service.call(name, args);
+    assert.equal(answer.ok, false, name);
+    assert.equal(answer.code, 'OFF', name);
+    assert.match(answer.error, /switched off/, name);
+  }
+  // A cycle that was already running when it was switched off does not book the next one.
+  await service.auto.tick();
+  assert.deepEqual(timers, []);
+  assert.equal(claude.runs.length, 0, 'Claude was never started');
+  assert.equal(forgeState.calls.length, calls, 'and the forge never heard from it');
+  // What it already knows can still be read, and the settings still answer: that is where it is switched back on.
+  for (const name of ['overview', 'dashboard', 'repos', 'usage']) assert.equal((await service.call(name, {})).ok, true, name);
+  assert.equal((await service.call('saveSettings', { settings: { language: 'English' } })).settings.language, 'English');
+
+  // Still off after a restart: starting the app starts nothing.
+  service.start();
+  assert.deepEqual(timers, []);
+
+  const on = await service.call('saveSettings', { settings: { enabled: true } });
+  assert.equal(on.settings.enabled, true);
+  assert.ok(timers.length > 0, 'the clocks are back');
+  assert.ok(events.some((event) => event.type === 'settings'));
+  const outcome = await service.call('review', { repoId: repo.id, prId: 7 });
+  assert.equal(outcome.ok, true, outcome.error);
+  assert.equal(claude.runs.length, 1);
+  service.stop();
+});

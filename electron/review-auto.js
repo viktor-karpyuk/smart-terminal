@@ -229,6 +229,11 @@ class AutoReviewer {
 
   schedule(ms, fn) {
     this.stop();
+    // Switched off in the middle of a cycle: the cycle that was running does not book the next one.
+    if (this.stopped) {
+      this.setStatus({ running: false, nextRunAt: null });
+      return;
+    }
     this.setStatus({ nextRunAt: new Date(Date.now() + ms).toISOString() });
     this.timer = this.setTimer(() => {
       this.timer = null;
@@ -237,6 +242,7 @@ class AutoReviewer {
   }
 
   async tick() {
+    if (this.stopped) return;
     if (this.enabled()) {
       try {
         await this.runOnce();
@@ -246,7 +252,7 @@ class AutoReviewer {
     }
     // Its own promise, kept whether or not reviews run by themselves, and never
     // able to stop the next tick being scheduled.
-    if (this.remind) {
+    if (this.remind && !this.stopped) {
       try {
         await this.remind();
       } catch (error) {

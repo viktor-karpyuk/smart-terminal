@@ -1878,6 +1878,8 @@
   function load() {
     var view = state.view;
     var promise;
+    // Switched off, every page but the settings says so; there is nothing to ask for.
+    if (isOff() && view !== 'settings') return Promise.resolve().then(draw);
     if (view === 'dashboard') promise = call('dashboard').then(function (r) { state.dashboard = r; state.auto = r.auto; });
     else if (view === 'repos') {
       promise = call('repos').then(function (r) { state.repos = r.repos; });
@@ -2035,10 +2037,23 @@
     return Object.keys(state.activity).map(function (key) { return state.activity[key]; });
   }
 
+  /** The whole reviewer switched off: nothing is fetched, reviewed or said until it is turned back on. */
+  function isOff() {
+    // The overview first: it is what an event from another window refreshes.
+    var s = (state.overview && state.overview.settings) || state.settings;
+    return Boolean(s && s.enabled === false);
+  }
+
+  function drawOff() {
+    return '<div class="page"><div class="empty"><h2>The Code Reviewer is switched off</h2>' +
+      'It is not watching any repository, reviewing, fixing, reminding or announcing. What it already knows is kept.' +
+      '<div class="row" style="justify-content:center;margin-top:12px"><label class="check"><input type="checkbox" data-setting="enabled"> Switch it on</label></div></div></div>';
+  }
+
   function drawTop() {
     var runs = runningList();
     var auto = state.auto;
-    var autoText = !state.overview ? '' : !(state.overview.settings && state.overview.settings.autoEnabled)
+    var autoText = !state.overview ? '' : isOff() ? 'switched off' : !(state.overview.settings && state.overview.settings.autoEnabled)
       ? 'automatic off'
       : auto && auto.running ? 'sweeping…' : auto && auto.lastRunAt ? 'last sweep ' + when(auto.lastRunAt) : 'automatic on';
     var tabs = [['dashboard', 'Dashboard'], ['plan', planTabLabel()], ['repos', 'Repositories'], ['migrations', 'Migrations'], ['bus', 'Coordination'], ['usage', 'Usage'], ['settings', 'Settings']];
@@ -2189,7 +2204,8 @@
     var sectionScrolls = keptPlaces(main);
     var html;
     try {
-      if (state.view === 'dashboard') html = drawDashboard();
+      if (isOff() && state.view !== 'settings') html = drawOff();
+      else if (state.view === 'dashboard') html = drawDashboard();
       else if (state.view === 'repos') html = drawRepos();
       else if (state.view === 'repoForm') html = drawRepoForm();
       else if (state.view === 'prs') html = drawPrList();
@@ -6983,6 +6999,7 @@
     var s = state.settings || o.settings;
     function val(field) { return s[field]; }
     var html = '<div class="page form"><h2>Settings</h2>';
+    html += '<div class="field"><label>Code Reviewer</label><div><label class="check"><input type="checkbox" data-setting="enabled"' + (val('enabled') !== false ? ' checked' : '') + '> Switched on</label><div class="help">Off, it does nothing at all: it does not watch the repositories, review, fix, remind or announce, and nothing can be started by hand. What it already knows is kept, and it picks up where it was when switched back on.</div></div></div>';
     html += '<div class="field"><label>Claude account</label><div><select data-setting="profileId"><option value="">The default account</option>' + o.accounts.map(function (a) {
       return '<option value="' + esc(a.id) + '"' + (val('profileId') === a.id ? ' selected' : '') + '>' + esc(a.name) + '</option>';
     }).join('') + '</select><div class="help">Runs use this account first. When it hits its limit or is signed out, the next account is used, starting with its fallback.</div></div></div>';
@@ -9606,7 +9623,7 @@
       var value = el.type === 'checkbox' ? el.checked : el.value;
       var patch = {};
       patch[setting] = value;
-      call('saveSettings', { settings: patch }).then(function (r) { state.settings = r.settings; if (state.overview) state.overview.settings = r.settings; delete state.edits['set-' + setting]; say('Saved.'); draw(); }, fail);
+      call('saveSettings', { settings: patch }).then(function (r) { state.settings = r.settings; if (state.overview) state.overview.settings = r.settings; delete state.edits['set-' + setting]; say('Saved.'); if (setting === 'enabled') loadOverview().then(load, fail); else draw(); }, fail);
     }
     if (el.getAttribute('data-act-change') === 'repo-page-size') { state.repoPageSize = Number(el.value) || 25; state.repoPage = { shown: 0, hidden: 0 }; draw(); }
     if (el.getAttribute('data-edit-select')) { state.edits[el.getAttribute('data-edit-select')] = el.value; }
