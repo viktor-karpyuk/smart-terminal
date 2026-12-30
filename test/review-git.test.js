@@ -113,3 +113,20 @@ test('refuseToDelete: only a folder strictly inside a workshop root, never a che
   assert.ok(!fs.existsSync(path.join(base, 'fixes', 'demo-pr7')));
   fs.rmSync(base, { recursive: true, force: true });
 });
+
+test('removeScratch: the copy leaves its place at once, its files are deleted later, inside its own root', async () => {
+  const { removeScratch } = require('../electron/review-git');
+  const { settled, BIN } = require('../electron/remove-later');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rs-'));
+  const roots = [path.join(base, 'fixes'), path.join(base, 'conflicts')];
+  const copy = path.join(base, 'conflicts', 'demo-pr4');
+  fs.mkdirSync(path.join(copy, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(copy, 'src', 'a.txt'), 'x');
+  fs.mkdirSync(roots[0]);
+  removeScratch(copy, { roots, repos: [] });
+  assert.ok(!fs.existsSync(copy));
+  assert.ok(!fs.existsSync(path.join(roots[0], BIN)), 'nothing is put in another root');
+  await settled();
+  assert.deepEqual(fs.readdirSync(path.join(roots[1], BIN)), []);
+  fs.rmSync(base, { recursive: true, force: true });
+});
