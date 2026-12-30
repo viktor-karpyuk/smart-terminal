@@ -1163,7 +1163,8 @@ class ReviewPlan {
   claimResolve({ key, sessionId = null } = {}) {
     const item = this.item(String(key ?? ''));
     const resolver = item?.resolver;
-    if (!resolver) return { ok: true, take: false };
+    // Too late: the plan gave it up meanwhile, and the session just opened for it is closed again.
+    if (!resolver) return { ok: true, take: false, close: Boolean(sessionId) };
     if (sessionId) {
       resolver.sessionId = String(sessionId);
       this.save();
@@ -1243,7 +1244,8 @@ class ReviewPlan {
       }
       let said = null;
       try { said = JSON.parse(fs.readFileSync(resolveFile(resolver.dir), 'utf8')); } catch { said = null; }
-      const age = this.now() - resolver.at;
+      // The hour is the session's: from when a window opened it, not while none was there to.
+      const age = this.now() - (resolver.claimedAt ?? resolver.at);
       if (said && typeof said === 'object') {
         try { fs.rmSync(resolveFile(resolver.dir), { force: true }); } catch { /* gone */ }
         if (resolver.sessionId) this.emit({ type: 'plan-resolve-close', sessionId: resolver.sessionId });
@@ -1270,7 +1272,9 @@ class ReviewPlan {
       if (age > RESOLVE_MS) {
         if (resolver.sessionId) this.emit({ type: 'plan-resolve-close', sessionId: resolver.sessionId });
         delete item.resolver;
-        const why = `A Claude session had it for ${Math.round(RESOLVE_MS / 60000)} minutes and did not finish. It stopped at first on: ${resolver.why}`.slice(0, 600);
+        const why = (resolver.claimed
+          ? `A Claude session had it for ${Math.round(RESOLVE_MS / 60000)} minutes and did not finish. It stopped at first on: ${resolver.why}`
+          : `No Smart Terminal window opened a session for it in ${Math.round(RESOLVE_MS / 60000)} minutes. It stopped at first on: ${resolver.why}`).slice(0, 600);
         Object.assign(item, { state: 'needs-you', why });
         this.log(item, why);
         this.notify(`PR #${item.prId} needs you`, `${item.repoName}: ${why.slice(0, 200)}`, { view: 'pr', repoId: item.repoId, prId: item.prId });
