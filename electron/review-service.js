@@ -50,6 +50,14 @@ const GUIDELINE_MAX = 60000;
 /** Before telling the author about conflicts the forge says are not there, ours is asked again unless this fresh. */
 const TELL_FORGE_RECHECK = 60 * 1000;
 
+/**
+ * What still answers with the reviewer switched off: reading what is already
+ * stored, and the settings — which is where it is switched back on. Named one
+ * by one, so that an action added later is refused until someone decides it
+ * is harmless, rather than allowed until someone notices it is not.
+ */
+const WHILE_OFF = new Set(['overview', 'dashboard', 'sidebar', 'repos', 'repo', 'saveSettings', 'guidelines', 'usage', 'depths', 'models', 'activity', 'bus', 'paths', 'openUrl']);
+
 class ReviewService {
   constructor({ db, secrets, fetch, profiles, resolvePath, notify, emit, dataDir, pickFolder, openExternal, DatabaseSync, importSource, busServer, deliver, deliveryState, matchPerson, personAddress, taskInfo, jenkins, redirectOf }) {
     this.emitRaw = emit ?? (() => {});
@@ -318,6 +326,8 @@ class ReviewService {
     } catch {
       /* a repair; the reviewer runs without it */
     }
+    // Switched off, the housekeeping above is all it does: nothing is fetched, reviewed or said.
+    if (!this.isOn()) return;
     this.auto.start();
     this.plan.start();
   }
@@ -326,6 +336,30 @@ class ReviewService {
     this.auto.stopAll();
     this.plan.stop();
     for (const run of this.engine.activity.runs.values()) run.handle?.cancel();
+  }
+
+  /**
+   * Whether the reviewer is switched on at all.
+   *
+   * One switch above every other: with it off the clocks are down, what was
+   * running is cancelled, and every action that would reach a forge, start
+   * Claude or write to someone is refused — whoever asks, the panel or the
+   * Teams bot. What is left is reading what is already stored and the settings,
+   * which is where it is switched back on.
+   */
+  isOn() {
+    return this.store.pref('reviewer.enabled', 'true') !== 'false';
+  }
+
+  setOn(on) {
+    const was = this.isOn();
+    this.store.setPref('reviewer.enabled', on ? 'true' : 'false');
+    if (was === Boolean(on)) return;
+    if (on) {
+      this.auto.start();
+      this.plan.start();
+    } else this.stop();
+    this.emitRaw({ type: 'auto', status: { ...this.auto.status, running: false, nextRunAt: on ? this.auto.status.nextRunAt : null } });
   }
 
   /**
@@ -382,6 +416,8 @@ class ReviewService {
       language: prefs['review.language'] ?? 'español',
       me: prefs['me.author'] ?? '',
       profileId: prefs['claude.profileId'] ?? '',
+      // The whole reviewer, on or off. Off is off: no clocks, no forge, no Claude, no reminders.
+      enabled: prefs['reviewer.enabled'] !== 'false',
       notify: prefs['notify.enabled'] !== 'false',
       // Whether a Claude session opening a pull request is put to the person first. Off unless asked for: the session was told to open it.
       askBeforePr: prefs['sessions.pr.ask'] === 'true',
@@ -929,6 +965,7 @@ class ReviewService {
     if (batch.timer) clearTimeout(batch.timer);
     batch.timer = setTimeout(() => {
       this.publishedBatches.delete(key);
+      if (!this.isOn()) return;
       void this.announcePublished(repoId, prId, [...batch.ids]).catch(() => {});
     }, this.publishedSettleMs ?? 4000);
     batch.timer.unref?.();
@@ -2588,6 +2625,7 @@ class ReviewService {
       },
       saveSettings: (args) => {
         const input = args.settings ?? {};
+        if ('enabled' in input) s.setOn(input.enabled !== false && input.enabled !== 'false');
         const map = { language: 'review.language', me: 'me.author', profileId: 'claude.profileId', notify: 'notify.enabled', askBeforePr: 'sessions.pr.ask', autoEnabled: 'auto.enabled', autoInterval: 'auto.interval.minutes', autoMax: 'auto.max.per.cycle', autoFixBudget: 'fix.auto.budget.usd', autoFixMax: 'fix.auto.max.per.review', followUpDays: 'followup.days', asideWidth: 'ui.asideWidth', wrapLines: 'ui.wrapLines', diffLayout: 'ui.diffLayout', diffFont: 'ui.diffFont', uiFont: 'ui.font', announceChannel: 'announce.channel', announceEnabled: 'announce.enabled', announcePublished: 'announce.published', escalateChannel: 'escalate.channel', watchEnabled: 'auto.watch', watchSeconds: 'auto.watch.seconds' };
         for (const [field, key] of Object.entries(map)) {
           if (!(field in input)) continue;
@@ -3222,6 +3260,7 @@ class ReviewService {
     this.table ??= this.verbs();
     const handler = Object.prototype.hasOwnProperty.call(this.table, name) ? this.table[name] : null;
     if (!handler) return { ok: false, error: `No such Code Reviewer action: ${name}` };
+    if (!WHILE_OFF.has(name) && !this.isOn()) return { ok: false, code: 'OFF', error: 'The Code Reviewer is switched off. Turn it on in its Settings.' };
     try {
       return await handler(args ?? {});
     } catch (error) {
