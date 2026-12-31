@@ -59,7 +59,7 @@ class MessageBridge {
    * @param {(id: string) => boolean} deps.isFree   idle at a Claude prompt, no dialog up
    * @param {object} deps.store               the queue: queue/pending/markDelivered/markRead
    */
-  constructor({ socketPath, reach, roster, write, isFree, store, health = null, lookup = null, onHook = null, onBus = null, onJenkins = null, onForge = null, onTimelogbook = null, onKubrik = null, onTeam = null, onHistory = null, onIde = null, verifySession = null }) {
+  constructor({ socketPath, reach, roster, write, isFree, store, health = null, lookup = null, onHook = null, onBus = null, onJenkins = null, onForge = null, onTimelogbook = null, onKubrik = null, onTeam = null, onHistory = null, onWork = null, onIde = null, verifySession = null }) {
     this.socketPath = socketPath;
     this.reach = reach;
     this.roster = roster;
@@ -83,6 +83,7 @@ class MessageBridge {
     /** Timelogbook, through the key the app holds. Optional, like Jenkins. */
     this.onTimelogbook = onTimelogbook;
     this.onTeam = onTeam;
+    this.onWork = onWork;
     /** Kubrik OS, the same way. */
     this.onKubrik = onKubrik;
     /**
@@ -343,6 +344,16 @@ class MessageBridge {
       return handler({ ...rest, session: { id: me.id, name: me.name } });
     }
 
+    // Work on another of the person's computers: it runs code there, so only for a session that proved who it is.
+    if (op === 'work') {
+      if (!this.onWork) return { ok: false, error: 'Work on other computers is not available.' };
+      if (this.verifySession && !this.verifySession(me.id, request.secret)) {
+        return { ok: false, error: 'This session could not prove who it is, so Smart Terminal will not act on its behalf.' };
+      }
+      const { secret, ...rest } = request;
+      void secret;
+      return this.onWork({ ...rest, session: { id: me.id, name: me.name } });
+    }
     if (op === 'team') {
       if (!this.onTeam) return { ok: false, error: 'This app is not signed in to a company\'s team server.' };
       if (this.verifySession && !this.verifySession(me.id, request.secret)) {

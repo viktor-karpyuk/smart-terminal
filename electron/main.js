@@ -25,6 +25,9 @@ const { accountsRoot, authStatus, ensureConfigDir, invalidateAuthCache, suggestC
 const { JsonStore } = require('./store');
 const setupBundle = require('./setup-bundle');
 const setupTransfer = require('./setup-transfer');
+const { RemoteWork } = require('./remote-work');
+const { RemoteWorkFiles, remoteKey } = require('./remote-work-files');
+const { trustFolder } = require('./claude-trust');
 const { Database } = require('./database');
 const { sizeReader } = require('./db-sizes');
 const { buildMenu } = require('./menu');
@@ -1813,6 +1816,274 @@ function setupGit(cwd, args, { timeout = 30000 } = {}) {
     );
   });
 }
+
+/*
+ * Work on another of the person's computers (remote-work.js): sent there, or a
+ * session handed over, and how it went said back.
+ *
+ * What it needs of the app is gathered here. The links to the paired computers
+ * are the one part that is somebody else's: `workDevices` is what answers for
+ * them, and until the links are there it answers that no computer is paired —
+ * so everything below is in place and nothing can be sent or taken.
+ */
+let remoteWork = null;
+let workDevices = {
+  list: () => [],
+  connect: async () => { throw new Error('No other computer of yours is paired with this one.'); },
+};
+/** Sessions the other computer asked this one to open, waiting for a window to open them: id → what to open, and who is waiting to hear. */
+const remoteOpens = new Map();
+const REMOTE_OPEN_MS = 2 * 60 * 1000;
+
+/** git for that work: arguments as an array, an environment of its own when asked (a second index), and never a prompt nobody can answer. */
+function workGit(cwd, args, { env = {}, timeout = 60000, buffer = false } = {}) {
+  const { execFile } = require('node:child_process');
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      ['-c', 'color.ui=false', ...args],
+      {
+        cwd,
+        timeout,
+        maxBuffer: 96 * 1024 * 1024,
+        windowsHide: true,
+        encoding: buffer ? 'buffer' : 'utf8',
+        env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new', ...env },
+      },
+      (error, stdout, stderr) => resolve({ ok: !error, stdout: stdout ?? '', stderr: String(stderr ?? '') || String(error?.message ?? '') }),
+    );
+  });
+}
+
+/**
+ * The clone of a repository on this computer, by where it is cloned from: the
+ * Code Reviewer's repositories and the folders worked in lately. Asked of git
+ * once and kept a few minutes — a request arrives rarely, and the folders do
+ * not change under it.
+ */
+const clonesByRemote = { at: 0, map: new Map() };
+async function cloneOfRemote(key) {
+  if (Date.now() - clonesByRemote.at > 5 * 60 * 1000) {
+    const folders = [...new Set([...(reviewService?.store?.repos?.() ?? []).map((repo) => repo.localPath), ...db.recentFolders(200)])].filter(Boolean);
+    const map = new Map();
+    await Promise.all(folders.map(async (folder) => {
+      const root = (await workGit(folder, ['rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir'])).stdout.split('\n').map((line) => line.trim());
+      // A linked worktree is a view of a clone, not the clone: the work is cut from the clone itself.
+      if (!root[0] || path.resolve(folder, root[2] ?? '') !== path.resolve(root[1] ?? '')) return;
+      const remote = (await workGit(root[0], ['config', '--get', 'remote.origin.url'])).stdout.trim();
+      const found = remoteKey(remote);
+      if (found && !map.has(found)) map.set(found, root[0]);
+    }));
+    clonesByRemote.map = map;
+    clonesByRemote.at = Date.now();
+  }
+  return clonesByRemote.map.get(key) ?? null;
+}
+
+/** Stop a session for good: its process, its row, and every window told. */
+function stopSession(sessionId) {
+  let stopped = false;
+  for (const [ptyId, owner] of sessionByPty) {
+    if (owner !== sessionId) continue;
+    ptys.kill(ptyId);
+    forgetPty(ptyId);
+    stopped = true;
+  }
+  liveSessions.delete(sessionId);
+  db.endSession(sessionId, null);
+  send('session:stopped', { sessionId });
+  announceRoster();
+  remoteWork?.sessionEnded(sessionId);
+  return stopped;
+}
+
+function createRemoteWork() {
+  const workRoot = path.join(app.getPath('userData'), 'remote-work');
+  const store = new JsonStore('remote-work.json', { jobs: [], accepts: true });
+  // The account a session that arrives is opened as, and under which its conversation is filed: the first one, as a new tab would be.
+  const account = () => profiles.list()[0] ?? null;
+  const files = new RemoteWorkFiles({
+    git: workGit,
+    home: os.homedir(),
+    workRoot,
+    findRepo: cloneOfRemote,
+    transcriptOf: async (sessionId) => {
+      const row = db.getSession(sessionId);
+      if (!row?.claudeSessionId) return null;
+      const found = locateTranscript(profiles.get(row.profileId)?.configDir ?? null, row.claudeSessionId, [row.lastCwd, row.startCwd]);
+      return found ? { file: found.file, claudeSessionId: row.claudeSessionId, cwd: found.cwd ?? row.lastCwd ?? row.startCwd } : null;
+    },
+    transcriptFile: ({ cwd, claudeSessionId }) => transcriptPath({ configDir: account()?.configDir ?? null, cwd, claudeSessionId }),
+    // The worktrees the app makes for that work, and nothing else: Claude starts in one with nobody there to say it is trusted.
+    trust: (dir) => trustFolder(dir, { root: workRoot, profiles: profiles.list() }),
+  });
+  return new RemoteWork({
+    store,
+    files,
+    devices: {
+      list: () => workDevices.list(),
+      connect: (key) => workDevices.connect(key),
+      label: () => orgService?.deviceName() ?? os.hostname(),
+    },
+    accepts: () => store.get().accepts !== false,
+    sessions: {
+      isFree: (sessionId) => sessionIsFree(sessionId),
+      folderOf: (sessionId) => cwdWatcher?.known?.get(ptyOfSession(sessionId))?.cwd ?? db.getSession(sessionId)?.lastCwd ?? db.getSession(sessionId)?.startCwd ?? null,
+      titleOf: (sessionId) => db.getSession(sessionId)?.title ?? null,
+      /*
+       * The main process cannot open a session: it says there is one to open,
+       * and the first window to claim it does (src/lib/remoteWork.ts). With no
+       * window at all, one is made — the computer may be sitting there alone.
+       */
+      open: ({ id, folder, title, resume }) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          remoteOpens.delete(id);
+          reject(new Error('No window on that computer opened the session.'));
+        }, REMOTE_OPEN_MS);
+        remoteOpens.set(id, { folder, title, resume, profileId: account()?.id ?? null, claimed: false, resolve, reject, timer });
+        if (![...windows.values()].some((win) => !win.isDestroyed())) createWindow();
+        send('remote-work:event', { type: 'open', id });
+      }),
+      tell: async (sessionId, text) => {
+        if (!messages) throw new Error('Session messaging is not running.');
+        const queued = messages.handOver(sessionId, text);
+        if (queued?.ok === false) throw new Error(queued.error || 'It could not be given to the session.');
+      },
+      close: (sessionId) => stopSession(sessionId),
+      note: (sessionId, text) => messages?.handOver(sessionId, text),
+    },
+    notify: (title, body) => {
+      send('remote-work:event', { type: 'notice', title, body });
+      if (Notification.isSupported()) new Notification({ title, body }).show();
+    },
+    emit: (event) => send('remote-work:event', event),
+    log: (line) => console.log(`[remote-work] ${line}`),
+  });
+}
+
+/** Sessions that asked to be handed over: it happens when their turn ends, since a conversation is not moved in the middle of one. */
+const pendingHandOvers = new Map();
+
+/** Told to a session of this computer about work on another: queued, and typed when it is at its prompt. */
+function noteAboutWork(sessionId, text) {
+  try {
+    messages?.handOver(sessionId, text);
+  } catch {
+    /* the session is gone: there is nobody to tell */
+  }
+}
+
+/**
+ * A session's own tools (group-mcp.js), for a session that proved who it is.
+ *
+ * Nothing here waits for the other computer: a session's tool call has
+ * seconds, and taking work means making a folder and opening a session there.
+ * So the tool is answered at once and what came of it is told to the session
+ * when it is known.
+ */
+async function workForSession(request) {
+  if (!remoteWork) return { ok: false, error: 'Work on other computers is not running.' };
+  const me = request.session ?? {};
+  try {
+    if (request.action === 'computers') {
+      const all = remoteWork.computers();
+      if (!all.length) return { ok: true, detail: 'No other computer of the user is paired with this one. Pairing is done by the user, in the app, on both computers.' };
+      return { ok: true, detail: all.map((one) => `${one.label} — ${one.online ? 'connected' : 'not connected right now'}`).join('\n') };
+    }
+    if (request.action === 'list') {
+      const jobs = remoteWork.list().slice(0, 30);
+      if (!jobs.length) return { ok: true, detail: 'No work has been sent to another computer, or taken from one.' };
+      return { ok: true, detail: jobs.map((job) => `${job.id} · ${job.direction === 'out' ? `sent to ${job.to.label}` : `from ${job.from.label}`} · ${job.title} · ${job.state}${job.summary ? `: ${job.summary}` : ''}`).join('\n') };
+    }
+    if (request.action === 'send') {
+      const computer = remoteWork.computer(request.computer);
+      const folder = await remoteWork.sessions.folderOf(me.id);
+      void remoteWork.send({ to: computer.key, prompt: request.work, title: request.title, folder, askedBy: me.id }).then(
+        (job) => noteAboutWork(me.id, job.state === 'working'
+          ? `[Smart Terminal · from your computer ${computer.label}] It took "${job.title}" and is working on it (id ${job.id}). You will be told when it finishes or needs the user.`
+          : `[Smart Terminal · from your computer ${computer.label}] It did not take "${job.title}": ${job.summary}`),
+        (error) => noteAboutWork(me.id, `[Smart Terminal] The work was not sent to ${computer.label}: ${String(error?.message ?? error).slice(0, 300)}`),
+      );
+      return { ok: true, detail: `Being sent to ${computer.label}. Do not wait for it: you are told here when that computer takes it, and again when it finishes or needs the user.` };
+    }
+    if (request.action === 'handOver') {
+      const computer = remoteWork.computer(request.computer);
+      pendingHandOvers.set(me.id, { to: computer.key, label: computer.label, note: String(request.note ?? '') });
+      return { ok: true, detail: `This session is handed over to ${computer.label} as soon as you stop: say so and end your turn now. If it cannot go — commits not pushed, or that computer does not take it — you are told here and the session stays.` };
+    }
+    if (request.action === 'say') {
+      const said = remoteWork.say({ id: String(request.id ?? ''), text: request.message });
+      const waited = await Promise.race([said.then(() => 'told'), new Promise((resolve) => setTimeout(() => resolve('late'), 8000))]);
+      if (waited === 'late') {
+        said.then(() => noteAboutWork(me.id, '[Smart Terminal] What you said was given to the session on the other computer.'), (error) => noteAboutWork(me.id, `[Smart Terminal] It could not be told: ${String(error?.message ?? error).slice(0, 300)}`));
+        return { ok: true, detail: 'Still on its way: you are told here whether it arrived.' };
+      }
+      return { ok: true, detail: 'Given to the session there, as the user\'s words. It goes on from where it stopped.' };
+    }
+    return { ok: false, error: 'No such action.' };
+  } catch (error) {
+    return { ok: false, error: String(error?.message ?? error).split('\n')[0].slice(0, 300) };
+  }
+}
+
+/** The turn of a session that asked to be handed over ended: now it goes. A few tries, since "at its prompt" is a few seconds after the last output. */
+function handOverWhenStopped(sessionId, tries = 0) {
+  const asked = pendingHandOvers.get(sessionId);
+  if (!asked || !remoteWork) return;
+  setTimeout(async () => {
+    if (!sessionIsFree(sessionId) && tries < 6) return handOverWhenStopped(sessionId, tries + 1);
+    pendingHandOvers.delete(sessionId);
+    const say = (title, body) => {
+      send('remote-work:event', { type: 'notice', title, body });
+      if (Notification.isSupported()) new Notification({ title, body }).show();
+    };
+    try {
+      const job = await remoteWork.handOver({ to: asked.to, sessionId, note: asked.note });
+      if (job.state === 'working') return say(`Handed over to ${asked.label}`, `${job.title} goes on there. It is closed here; its conversation stays in History.`);
+      noteAboutWork(sessionId, `[Smart Terminal] This session was not handed over to ${asked.label}: ${job.summary}`);
+      say(`Not handed over to ${asked.label}`, job.summary);
+    } catch (error) {
+      const why = String(error?.message ?? error).split('\n')[0].slice(0, 300);
+      noteAboutWork(sessionId, `[Smart Terminal] This session was not handed over to ${asked.label}: ${why}`);
+      say(`Not handed over to ${asked.label}`, why);
+    }
+  }, 3000).unref?.();
+}
+
+/** What a window, or a session through its tools, may ask of it. */
+const REMOTE_WORK_VERBS = {
+  computers: (work) => ({ ok: true, computers: work.computers(), accepts: work.accepts() }),
+  list: (work) => ({ ok: true, jobs: work.list() }),
+  send: async (work, args) => {
+    const sessionId = args.sessionId ? String(args.sessionId) : null;
+    const folder = args.folder ? String(args.folder) : sessionId ? await work.sessions.folderOf(sessionId) : null;
+    return { ok: true, job: await work.send({ to: args.to, prompt: args.prompt, title: args.title, folder, askedBy: args.tellMe === false ? null : sessionId }) };
+  },
+  handOver: async (work, args) => ({ ok: true, job: await work.handOver({ to: args.to, sessionId: String(args.sessionId ?? ''), note: args.note }) }),
+  say: async (work, args) => ({ ok: true, job: await work.say({ id: String(args.id ?? ''), text: args.text }) }),
+  setAccepts: (work, args) => {
+    work.store.set({ ...work.store.get(), accepts: args.accepts !== false });
+    return { ok: true, accepts: work.accepts() };
+  },
+  /*
+   * A window opening a session that was asked for from another computer. The
+   * first to ask takes it and is told what to open; it then says which session
+   * it opened, which is what the other computer is waiting to hear.
+   */
+  claim: (_work, args) => {
+    const pending = remoteOpens.get(String(args.id ?? ''));
+    if (!pending) return { ok: true, take: false };
+    if (!args.sessionId) {
+      if (pending.claimed) return { ok: true, take: false };
+      pending.claimed = true;
+      return { ok: true, take: true, cwd: pending.folder, title: pending.title, resume: pending.resume ?? null, profileId: pending.profileId };
+    }
+    clearTimeout(pending.timer);
+    remoteOpens.delete(String(args.id));
+    pending.resolve(String(args.sessionId));
+    return { ok: true, take: true };
+  },
+};
 
 /** What moving a setup needs of the app: the stores as they are right now, git, the disk and the home folder. */
 function setupDeps() {
@@ -4159,19 +4430,18 @@ function registerIpc() {
    * is killed here and the owning window is told, so its tab goes with it rather
    * than being left behind pointing at a dead process.
    */
-  ipcMain.handle('sessions:stop', (_e, sessionId) => {
-    let stopped = false;
-    for (const [ptyId, owner] of sessionByPty) {
-      if (owner !== sessionId) continue;
-      ptys.kill(ptyId);
-      forgetPty(ptyId);
-      stopped = true;
+  ipcMain.handle('sessions:stop', (_e, sessionId) => stopSession(sessionId));
+
+  /** Work on another of the person's computers: the one door for it. */
+  ipcMain.handle('remote-work:call', async (_e, { name, args } = {}) => {
+    if (!remoteWork) return { ok: false, error: 'Work on other computers is not running.' };
+    const verb = Object.hasOwn(REMOTE_WORK_VERBS, String(name)) ? REMOTE_WORK_VERBS[String(name)] : null;
+    if (!verb) return { ok: false, error: `No such action: ${String(name).slice(0, 60)}` };
+    try {
+      return await verb(remoteWork, args && typeof args === 'object' ? args : {});
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error).split('\n')[0].slice(0, 300) };
     }
-    liveSessions.delete(sessionId);
-    db.endSession(sessionId, null);
-    send('session:stopped', { sessionId });
-    announceRoster();
-    return stopped;
   });
   ipcMain.on('window:focus', (_e, windowId) => {
     const win = windows.get(windowId);
@@ -5060,6 +5330,13 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   else createWindow();
   // After the windows: a review resumed from a previous launch must have somewhere to be seen.
   reviewService?.start();
+  // Work sent to other computers, and taken from them. News that was not acknowledged before the app closed is said again.
+  try {
+    remoteWork = createRemoteWork();
+    void remoteWork.flush();
+  } catch (error) {
+    console.error('[remote-work] could not start:', error);
+  }
   // A minute after start, and then hourly: a finished task is noticed without anybody having to remember it.
   if (app.isPackaged) {
     setTimeout(() => offerWorktreeCleanup({ quiet: true }).catch(() => {}), 60_000).unref();
@@ -5240,6 +5517,7 @@ function startMessaging() {
     onTimelogbook: (request) => (timelogbookService ? timelogbookService.handleSession(request) : { ok: false, error: 'Timelogbook is not running.' }),
     onKubrik: (request) => (kubrikService ? kubrikService.handleSession(request) : { ok: false, error: 'Kubrik OS is not running.' }),
     onTeam: (request) => (teamService ? teamService.handleSession(request) : { ok: false, error: 'This app is not signed in to a company\'s team server.' }),
+    onWork: (request) => workForSession(request),
     onHistory: (request) => {
       const id = request.session?.id;
       const root = projectSessions.get(id)?.root ?? db.getSession(id)?.startCwd ?? null;
@@ -5457,6 +5735,10 @@ function handleHook(request) {
       // within the sweep; being told means the reading is never stale at the
       // one moment somebody is most likely to be looking at it.
       monitor?.read(sessionId, { force: true });
+      // Work another computer sent here stopped: that computer is told how. A moment later, so the turn that just ended is in the transcript.
+      if (remoteWork?.jobOfSession(sessionId)) setTimeout(() => remoteWork?.sessionStopped(sessionId, turnStateOf(sessionId)), 1500).unref?.();
+      // It asked to go on on another computer, and its turn is over: it goes now.
+      if (pendingHandOvers.has(sessionId)) handOverWhenStopped(sessionId);
       // The session may have committed, pushed or opened a pull request in a worktree Housekeeping lists: that row is looked at again.
       for (const [ptyId, owner] of sessionByPty) {
         if (owner !== sessionId) continue;
@@ -5468,6 +5750,7 @@ function handleHook(request) {
 
     if (report.event === 'SessionEnd') {
       context?.snapshot(sessionId, { force: true });
+      remoteWork?.sessionEnded(sessionId);
     }
 
     if (wantsBrief(report)) {

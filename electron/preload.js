@@ -360,6 +360,12 @@ contextBridge.exposeInMainWorld('api', {
    * Code Reviewer: one call for every verb, and one event stream — work in
    * progress, and "something about this PR changed, read it again".
    */
+  /** Work on another of your computers: sent there, a session handed over, and how it went. */
+  remoteWork: {
+    call: (name, args) => ipcRenderer.invoke('remote-work:call', { name, args }),
+    onEvent: (handler) => on('remote-work:event', handler),
+  },
+
   review: {
     call: (name, args) => ipcRenderer.invoke('review:call', { name, args }),
     onEvent: (fn) => {

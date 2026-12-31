@@ -211,6 +211,70 @@ const TOOLS = [
       'and how you are meant to work here (on demand, or as an agent). Ask before acting on "this file" or "the open one".',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
+  // Work on another of the person's own computers. Only paired computers, only when the user asked.
+  {
+    name: 'list_computers',
+    description:
+      'The user\'s other computers that are paired with this one, and whether each is connected right now. ' +
+      'Call it before send_work or hand_over_session, so you name a computer that is there.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'send_work',
+    description:
+      'Have a piece of work done on another of the user\'s computers: a Claude session is opened there, in a copy of ' +
+      'this folder\'s repository made for it, and given what you write. You do not wait for it: you are told here ' +
+      'when that computer took it, and again when it finished or stopped on something the user has to decide. ' +
+      'Write the work so that a session with none of this conversation can do it: what to do, in which files or for ' +
+      'which issue, and what done means. Only when your user asked for it to be done on that computer.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        computer: { type: 'string', description: 'Its name, from list_computers.' },
+        work: { type: 'string', description: 'What to do there, in full.' },
+        title: { type: 'string', description: 'A few words for its tab, like "POS-9999 totals".' },
+      },
+      required: ['computer', 'work'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'hand_over_session',
+    description:
+      'Move THIS session to another of the user\'s computers: your conversation, the branch and the changes not ' +
+      'committed yet go on there, and this tab closes here once that computer has it. It happens when you stop, not ' +
+      'now — so say what you are doing and end your turn. The commits on this branch must be pushed first; if they are ' +
+      'not, you are told how many. Only when your user asked to move this session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        computer: { type: 'string', description: 'Its name, from list_computers.' },
+        note: { type: 'string', description: 'What to go on with there, if the user said. Optional.' },
+      },
+      required: ['computer'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'remote_work',
+    description: 'The work sent to the user\'s other computers and taken from them, newest first, with how each stands: working, done, needs the user, ended, refused.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'tell_remote_work',
+    description:
+      'Say something to the session doing a piece of work this computer sent to another one: the answer to what it ' +
+      'stopped on, or a change of mind. It arrives there as the user\'s own words, so only say what your user said.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The id of the work, from remote_work or from the note that said it needs the user.' },
+        message: { type: 'string', description: 'What to tell it.' },
+      },
+      required: ['id', 'message'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /** One round trip to the app. A fresh connection per call: these are rare and small. */
@@ -314,6 +378,13 @@ async function callTool(name, args = {}) {
   if (name === 'list_peers' || name === 'list_peer_sessions' || name === 'send_to_peer_session') {
     const action = name === 'list_peers' ? 'peers' : name === 'list_peer_sessions' ? 'sessions' : 'send';
     const reply = await ask('team', { secret: identity().secret, action, peer: args.peer, target: args.session, message: args.message });
+    if (!reply.ok) return text(reply.error, true);
+    return text(reply.detail);
+  }
+
+  if (['list_computers', 'send_work', 'hand_over_session', 'remote_work', 'tell_remote_work'].includes(name)) {
+    const action = { list_computers: 'computers', send_work: 'send', hand_over_session: 'handOver', remote_work: 'list', tell_remote_work: 'say' }[name];
+    const reply = await ask('work', { secret: identity().secret, action, computer: args.computer, work: args.work, title: args.title, note: args.note, id: args.id, message: args.message });
     if (!reply.ok) return text(reply.error, true);
     return text(reply.detail);
   }

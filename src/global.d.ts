@@ -723,6 +723,35 @@ export interface UpdateRelease {
  * things that can both be true, and a panel that has to decide what to show when
  * they are is a panel with a bug in it.
  */
+/** One of the person's other computers, paired with this one. */
+export interface RemoteComputer {
+  key: string;
+  label: string;
+  online: boolean;
+}
+
+/** Work sent to another computer, or taken from one: what it is, where, and how it stands. */
+export interface RemoteJob {
+  id: string;
+  direction: 'in' | 'out';
+  kind: 'new' | 'handover';
+  title: string;
+  repo: string;
+  branch: string;
+  state: 'sending' | 'working' | 'needs-you' | 'done' | 'ended' | 'refused' | 'failed';
+  summary: string;
+  at: string;
+  to?: { key: string; label: string };
+  from?: { key: string; label: string };
+  folder?: string;
+  sessionId?: string | null;
+}
+
+export type RemoteWorkEvent =
+  | { type: 'open'; id: string }
+  | { type: 'job'; job: RemoteJob }
+  | { type: 'notice'; title: string; body: string };
+
 /** A part of a setup file: what can be exported, ticked and imported as one thing. */
 export type SetupSection = 'accounts' | 'files' | 'repos' | 'review' | 'jenkins' | 'databases' | 'forwards' | 'settings';
 
@@ -1281,6 +1310,12 @@ interface Window {
         onAdopted(
           handler: (payload: { sessionId: string; claudeSessionId: string }) => void,
         ): () => void;
+      };
+      /** Work on another of your computers. One door; what comes back always says `ok`, and why not when it is not. */
+      remoteWork: {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        call(name: 'computers' | 'list' | 'send' | 'handOver' | 'say' | 'setAccepts' | 'claim', args?: Record<string, unknown>): Promise<any>;
+        onEvent(handler: (event: RemoteWorkEvent) => void): () => void;
       };
       /** The setup file. The file never comes to the page: a passphrase and ticks go in, names and counts come back. */
       setup: {

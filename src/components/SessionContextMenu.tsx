@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useStore } from '../state/store';
 import type { Session } from '../state/types';
 import { Popover } from './Popover';
 import { leafOfTab } from '../state/layout';
 import { legible } from '../lib/looks';
+import { handOverSession } from '../lib/remoteWork';
+import type { RemoteComputer } from '../global';
 
 /** Where the fold of the menu's groups is remembered, and from how many groups a search is worth its row. */
 const GROUPS_FOLDED = 'st.menu.groups.folded';
@@ -33,6 +35,15 @@ function Menu({
   const profiles = useStore((s) => s.profiles);
   const authByProfile = useStore((s) => s.authByProfile);
   const [pickingAccount, setPickingAccount] = useState(false);
+  // The person's other computers, asked for when the menu opens: there are none on most machines, and then nothing is shown.
+  const [computers, setComputers] = useState<RemoteComputer[]>([]);
+  useEffect(() => {
+    let live = true;
+    window.api.remoteWork.call('computers').then((answer) => live && answer?.ok && setComputers(answer.computers ?? []), () => undefined);
+    return () => {
+      live = false;
+    };
+  }, []);
   /**
    * How this session is going, as one short string.
    *
@@ -315,6 +326,22 @@ function Menu({
               label={target.name}
               hint={authByProfile[target.id]?.subscriptionType ?? undefined}
               onClick={run(() => store.handoffSession(sessionId, target.id))}
+            />
+          ))}
+        </>
+      )}
+
+      {session.claudeSessionId && !exited && computers.length > 0 && (
+        <>
+          <div className="menu-separator" />
+          {/* Its conversation, its branch and what is not committed go on there; it closes here once that computer has it. */}
+          <div className="menu-label">Hand over to computer</div>
+          {computers.map((computer) => (
+            <MenuItem
+              key={computer.key}
+              label={computer.label}
+              hint={computer.online ? 'goes on there' : 'not connected'}
+              onClick={run(() => void handOverSession(sessionId, computer))}
             />
           ))}
         </>
