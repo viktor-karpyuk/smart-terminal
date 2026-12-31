@@ -35,8 +35,14 @@
 const crypto = require('node:crypto');
 
 const APP = 'work';
-/** A conversation or a patch goes in pieces: one message is never the whole of something large. */
-const PART_BYTES = 4 * 1024 * 1024;
+/**
+ * A conversation or a patch goes in pieces, and the next piece waits for the
+ * other computer to say it has the last. The server lets go of a link whose
+ * far end has fallen megabytes behind, so nothing is sent faster than it is
+ * taken; a megabyte at a time is well inside that once it is sealed and
+ * written as text.
+ */
+const PART_BYTES = 1024 * 1024;
 /** Past this, compacting the conversation is the answer, not sending it. */
 const MAX_TRANSFER_BYTES = 256 * 1024 * 1024;
 const PROMPT_MAX = 60000;
@@ -218,11 +224,24 @@ class RemoteWork {
       if (total > MAX_TRANSFER_BYTES) throw new Error('That conversation is too large to send. Compact it first, then hand it over.');
       link = await this.devices.connect(job.to.key);
       const pieces = blobs.flatMap((blob) => split(blob.data).map((piece, seq) => ({ what: blob.what, seq, piece })));
-      const answered = reply(link, (m) => m.id === job.id && (m.t === 'accepted' || m.t === 'refused'), ACCEPT_MS, this.setTimer, this.clearTimer);
       link.send({ app: APP, t: 'offer', id: job.id, ...offer, from: { label: this.devices.label() }, parts: pieces.length, bytes: total });
-      for (const one of pieces) link.send({ app: APP, t: 'part', id: job.id, what: one.what, seq: one.seq, data: one.piece.toString('base64') });
-      link.send({ app: APP, t: 'commit', id: job.id });
-      const answer = await answered;
+      let refused = null;
+      for (const [n, one] of pieces.entries()) {
+        // One at a time: the next goes when this one is there. A refusal in the middle ends it.
+        const got = reply(link, (m) => m.id === job.id && ((m.t === 'part-ack' && m.n === n) || m.t === 'refused'), ACK_MS, this.setTimer, this.clearTimer);
+        link.send({ app: APP, t: 'part', id: job.id, n, what: one.what, seq: one.seq, data: one.piece.toString('base64') });
+        const said = await got;
+        if (said.t === 'refused') {
+          refused = said;
+          break;
+        }
+      }
+      let answer = refused;
+      if (!answer) {
+        const answered = reply(link, (m) => m.id === job.id && (m.t === 'accepted' || m.t === 'refused'), ACCEPT_MS, this.setTimer, this.clearTimer);
+        link.send({ app: APP, t: 'commit', id: job.id });
+        answer = await answered;
+      }
       if (answer.t === 'refused') return this.put({ ...job, state: 'refused', summary: String(answer.reason ?? 'It was refused.').slice(0, SUMMARY_MAX) });
       return this.put({ ...job, state: 'working', summary: '', folder: String(answer.folder ?? '') });
     } catch (error) {
@@ -286,6 +305,8 @@ class RemoteWork {
       const what = message.what === 'patch' ? 'patch' : 'conversation';
       if (!arriving.parts.has(what)) arriving.parts.set(what, []);
       arriving.parts.get(what)[Number(message.seq) || 0] = piece;
+      // It is here: the next one may come.
+      link.send({ app: APP, t: 'part-ack', id, n: message.n });
       return;
     }
     if (message.t === 'commit') {

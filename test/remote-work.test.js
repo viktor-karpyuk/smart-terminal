@@ -17,7 +17,7 @@ const { EventEmitter } = require('node:events');
 const { RemoteWork, readReport, REPORT_RULE } = require('../electron/remote-work');
 
 /** Two ends of one link, as device-link.js gives them: `send` there is `message` here, and a close is told to both. */
-function linkPair(a, b) {
+function linkPair(a, b, log = []) {
   const make = (peer) => Object.assign(new EventEmitter(), { peer, open: true, sent: [] });
   const one = make({ key: b.key, label: b.label });
   const other = make({ key: a.key, label: a.label });
@@ -25,6 +25,7 @@ function linkPair(a, b) {
     from.send = (value) => {
       if (!from.open) return false;
       from.sent.push(value);
+      log.push(value.t);
       const copy = structuredClone(value);
       queueMicrotask(() => { if (to.open) to.emit('message', copy); });
       return true;
@@ -60,7 +61,7 @@ function computer(label, net, { accepts = true, free = true, pushed = true } = {
       connect: async (key) => {
         const there = [...net.values()].find((one) => one.me.key === key);
         if (!there || !there.online || !there.paired.has(me.key)) throw new Error('That computer is not connected.');
-        const [mine, theirs] = linkPair(me, there.me);
+        const [mine, theirs] = linkPair(me, there.me, net.said);
         net.links.push(mine);
         there.work.onLink(theirs);
         return mine;
@@ -95,6 +96,8 @@ function computer(label, net, { accepts = true, free = true, pushed = true } = {
 function network() {
   const net = new Map();
   net.links = [];
+  /** Every message, from either end, in the order it was sent. */
+  net.said = [];
   net.pair = (a, b) => { a.paired.add(b.me.key); b.paired.add(a.me.key); };
   return net;
 }
@@ -163,7 +166,12 @@ test('a session handed over arrives with its conversation and its uncommitted ch
   assert.equal(sent.state, 'working');
   // A conversation of nine megabytes went in pieces, whole.
   const offer = net.links[0].sent[0];
-  assert.deepEqual([offer.t, offer.kind, offer.parts], ['offer', 'handover', 4]);
+  assert.deepEqual([offer.t, offer.kind, offer.parts], ['offer', 'handover', 10]);
+  // Nothing is sent faster than it is taken: each piece waited for the one before it to be there.
+  const pieces = net.said.filter((t) => t === 'part' || t === 'part-ack');
+  assert.deepEqual(pieces, Array.from({ length: 10 }, () => ['part', 'part-ack']).flat(), 'a piece, then word that it arrived, then the next');
+  assert.deepEqual(net.said.slice(-2), ['commit', 'accepted']);
+  assert.ok(net.links[0].sent.every((m) => JSON.stringify(m).length < 2 * 1024 * 1024), 'and no message is more than a link carries at once');
   assert.equal(JSON.stringify(offer).includes('diff --git'), false, 'the request itself carries neither the patch nor the conversation');
   assert.deepEqual(x.did.slice(0, 3), ['prepare handover GITHUB:acme/api@abc123', 'patch diff --git a/x b/x', `conversation ${9 * 1024 * 1024} /Users/ana/dev/api`]);
   assert.deepEqual(x.opened.map((one) => [one.resume, one.folder.endsWith('/src')]), [['claude-sess-a', true]], 'it resumes that conversation, in the subfolder it was in');
