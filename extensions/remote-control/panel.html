@@ -522,8 +522,8 @@
     var gap = 14;
     var size = fitSize(viewer.width, viewer.height, roomWidth - gap * 2, roomHeight - gap * 2, state.zoom);
     var edge = false;
-    if (state.zoom === 'fit' && size.width < viewer.width) {
-      size = fitSize(viewer.width, viewer.height, roomWidth, roomHeight, 'fit');
+    if (state.zoom !== 'real' && size.width < viewer.width) {
+      size = fitSize(viewer.width, viewer.height, roomWidth, roomHeight, state.zoom);
       edge = true;
     } else if (state.zoom === 'real') {
       edge = viewer.width >= roomWidth || viewer.height >= roomHeight;
