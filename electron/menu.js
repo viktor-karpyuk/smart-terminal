@@ -6,34 +6,43 @@ const path = require('path');
 /**
  * App menu. Accelerators live here rather than in the renderer so they fire
  * reliably even while xterm has keyboard focus.
+ *
+ * Laid out the way desktop apps are: the app itself first (settings, updates,
+ * restart, quit — on every platform, not only macOS), then what you edit and
+ * the sessions you work in, then how the window is arranged and looks, and
+ * last the windows themselves and help.
  */
-function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = () => {}, groups = []) {
-  const isMac = process.platform === 'darwin';
+function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = () => {}, groups = [], ops = {}) {
+  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate({ send, newWindow, reopenWindow, cleanWorktrees, groups, ops })));
+}
+
+/** The menu as data, so it can be checked without a menu bar. */
+function menuTemplate({ send, newWindow = () => {}, reopenWindow = () => {}, cleanWorktrees = () => {}, groups = [], ops = {}, platform = process.platform }) {
+  const isMac = platform === 'darwin';
   const action = (id) => () => send('menu:action', { id });
+  const call = (name) => () => ops[name]?.();
+  const name = app?.name || 'Smart Terminal';
 
   /** @type {Electron.MenuItemConstructorOptions[]} */
   const template = [
-    ...(isMac
-      ? [
-          {
-            label: app.name,
-            submenu: [
-              { role: 'about' },
-              // Where macOS has put it in every app since the App Store existed.
-              { label: 'Check for Updates…', click: action('updates') },
-              { type: 'separator' },
-              { label: 'Accounts…', accelerator: 'Cmd+,', click: action('profiles') },
-              { label: 'Usage limits…', accelerator: 'Cmd+U', click: action('usage') },
-              { label: 'Settings…', accelerator: 'Cmd+Shift+,', click: action('appearance') },
-              { type: 'separator' },
-              { role: 'hide' },
-              { role: 'hideOthers' },
-              { type: 'separator' },
-              { role: 'quit' },
-            ],
-          },
-        ]
-      : []),
+    {
+      // The app itself. On macOS the system names it; elsewhere it is the first menu, where File would be.
+      label: name,
+      submenu: [
+        ...(isMac ? [{ role: 'about' }] : []),
+        // Where macOS has put it in every app since the App Store existed.
+        { label: 'Check for Updates…', click: action('updates') },
+        { type: 'separator' },
+        { label: 'Settings…', accelerator: 'CmdOrCtrl+Shift+,', click: action('appearance') },
+        { label: 'Accounts…', accelerator: 'CmdOrCtrl+,', click: action('profiles') },
+        { label: 'Usage limits…', accelerator: 'CmdOrCtrl+U', click: action('usage') },
+        { type: 'separator' },
+        ...(isMac ? [{ role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }] : []),
+        // Quit and open again, with the windows as they were; asks first when sessions are running.
+        { label: `Restart ${name}`, click: call('restart') },
+        { role: 'quit', label: `Quit ${name}`, accelerator: isMac ? 'Cmd+Q' : 'Ctrl+Q' },
+      ],
+    },
     {
       label: 'Edit',
       submenu: [
@@ -62,54 +71,18 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
     {
       label: 'Session',
       submenu: [
-        { label: 'New Window', accelerator: 'CmdOrCtrl+Shift+N', click: () => newWindow() },
-        // The folder in front, out into a window that is only the IDE; in an IDE window, back into the workbench.
-        { label: 'Open in IDE Window', accelerator: 'CmdOrCtrl+Alt+E', click: action('open-ide') },
-        // The browser shortcut, because it is the same act: the window you just
-        // closed, back with everything that was in it.
-        {
-          label: 'Reopen Closed Window',
-          // Not ⇧⌘T: that is New Shell, and of two items with one key only one answers it.
-          accelerator: 'CmdOrCtrl+Alt+Shift+T',
-          click: () => reopenWindow(),
-        },
-        { type: 'separator' },
         { label: 'New Claude Session', accelerator: 'CmdOrCtrl+T', click: action('new-claude') },
         { label: 'New Shell', accelerator: 'CmdOrCtrl+Shift+T', click: action('new-shell') },
         { label: 'Duplicate Session', accelerator: 'CmdOrCtrl+Shift+K', click: action('duplicate') },
         { type: 'separator' },
-        { label: 'Close Session', accelerator: 'CmdOrCtrl+W', click: action('close') },
-        { label: 'Reopen Closed Session', accelerator: 'CmdOrCtrl+Alt+T', click: action('reopen-closed') },
         { label: 'Restart Session', accelerator: 'CmdOrCtrl+R', click: action('restart') },
         { label: 'Run Claude in This Tab', accelerator: 'CmdOrCtrl+Return', click: action('run-claude') },
-        { type: 'separator' },
         { label: 'Rename Session…', accelerator: 'CmdOrCtrl+E', click: action('rename') },
         { type: 'separator' },
+        { label: 'Close Session', accelerator: 'CmdOrCtrl+W', click: action('close') },
+        { label: 'Reopen Closed Session', accelerator: 'CmdOrCtrl+Alt+T', click: action('reopen-closed') },
+        { type: 'separator' },
         { label: 'History…', accelerator: 'CmdOrCtrl+Y', click: action('history') },
-      ],
-    },
-    {
-      /*
-       * What is on disk and how the machine is doing, as a menu of its own:
-       * it is about the whole machine, not about the session in front of you,
-       * and each tab is a place somebody goes to on purpose.
-       */
-      label: 'Housekeeping',
-      submenu: [
-        { label: 'Open Housekeeping', accelerator: 'CmdOrCtrl+Shift+H', click: action('housekeeping') },
-        { type: 'separator' },
-        { label: 'Sessions', click: action('housekeeping:sessions') },
-        { label: 'Worktrees', click: action('housekeeping:worktrees') },
-        { label: 'App Files', click: action('housekeeping:app') },
-        { label: 'Health', click: action('housekeeping:health') },
-        { label: 'Log', click: action('housekeeping:log') },
-        { type: 'separator' },
-        // Asks before it removes anything: see offerWorktreeCleanup in main.js.
-        { label: 'Clean Up Finished Worktrees…', click: () => cleanWorktrees() },
-        // The session in front: is its worktree done, and may it go? Asked before closing, or any time.
-        { label: "Check This Session's Worktree…", click: action('housekeeping:worktree-here') },
-        { label: 'Weigh Everything Now', click: action('housekeeping:weigh') },
-        { label: 'Check Health Now', click: action('housekeeping:check') },
       ],
     },
     {
@@ -153,7 +126,7 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         // ⌘1…⌘8 for a tab by where it is, ⌘9 for the last, as in a browser. Alt elsewhere: Ctrl+digit is the shell's.
         ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ({
           label: n === 9 ? 'Last Tab' : `Tab ${n}`,
-          accelerator: `${process.platform === 'darwin' ? 'Cmd' : 'Alt'}+${n}`,
+          accelerator: `${isMac ? 'Cmd' : 'Alt'}+${n}`,
           click: action(`tab-${n}`),
           visible: false,
         })),
@@ -181,37 +154,83 @@ function buildMenu(send, newWindow, reopenWindow = () => {}, cleanWorktrees = ()
         { label: 'Smaller Text', accelerator: 'CmdOrCtrl+numsub', click: action('font-smaller'), visible: false },
         { label: 'Reset Text Size', accelerator: 'CmdOrCtrl+0', click: action('font-reset') },
         { type: 'separator' },
-        { role: 'toggleDevTools' },
-        { role: 'reload' },
+        { role: 'togglefullscreen' },
       ],
     },
     {
-      role: 'windowMenu',
+      /*
+       * What is on disk and how the machine is doing, as a menu of its own:
+       * it is about the whole machine, not about the session in front of you,
+       * and each tab is a place somebody goes to on purpose.
+       */
+      label: 'Housekeeping',
+      submenu: [
+        { label: 'Open Housekeeping', accelerator: 'CmdOrCtrl+Shift+H', click: action('housekeeping') },
+        { type: 'separator' },
+        { label: 'Sessions', click: action('housekeeping:sessions') },
+        { label: 'Worktrees', click: action('housekeeping:worktrees') },
+        { label: 'App Files', click: action('housekeeping:app') },
+        { label: 'Health', click: action('housekeeping:health') },
+        { label: 'Log', click: action('housekeeping:log') },
+        { type: 'separator' },
+        // Asks before it removes anything: see offerWorktreeCleanup in main.js.
+        { label: 'Clean Up Finished Worktrees…', click: () => cleanWorktrees() },
+        // The session in front: is its worktree done, and may it go? Asked before closing, or any time.
+        { label: "Check This Session's Worktree…", click: action('housekeeping:worktree-here') },
+        { label: 'Weigh Everything Now', click: action('housekeeping:weigh') },
+        { label: 'Check Health Now', click: action('housekeeping:check') },
+      ],
+    },
+    {
+      /*
+       * The windows themselves: opening, arranging and closing them. `role:
+       * 'window'` keeps what macOS adds to this menu on its own — the list of
+       * open windows.
+       */
+      label: 'Window',
+      role: 'window',
+      submenu: [
+        { label: 'New Window', accelerator: 'CmdOrCtrl+Shift+N', click: () => newWindow() },
+        // The folder in front, out into a window that is only the IDE; in an IDE window, back into the workbench.
+        { label: 'Open in IDE Window', accelerator: 'CmdOrCtrl+Alt+E', click: action('open-ide') },
+        // The browser shortcut, because it is the same act: the window you just
+        // closed, back with everything that was in it.
+        // Not ⇧⌘T: that is New Shell, and of two items with one key only one answers it.
+        { label: 'Reopen Closed Window', accelerator: 'CmdOrCtrl+Alt+Shift+T', click: () => reopenWindow() },
+        { type: 'separator' },
+        { role: 'minimize' },
+        ...(isMac ? [{ role: 'zoom' }] : []),
+        // The page again, not the app: the sessions keep running and come back on screen.
+        { label: 'Reload Window', click: call('reloadWindow') },
+        { type: 'separator' },
+        // ⌘W is Close Session, so the window is ⇧⌘W, as in an editor.
+        { label: 'Close Window', accelerator: 'CmdOrCtrl+Shift+W', click: call('closeWindow') },
+        { label: 'Close Other Windows', click: call('closeOtherWindows') },
+        { label: 'Close All Windows', click: call('closeAllWindows') },
+        ...(isMac ? [{ type: 'separator' }, { role: 'front' }] : []),
+      ],
     },
     {
       role: 'help',
       submenu: [
-        // On Linux and Windows there is no application menu to put it in, and
-        // Help is where those platforms look for it.
-        ...(isMac ? [] : [{ label: 'Check for Updates…', click: action('updates') }, { type: 'separator' }]),
-        {
-          label: 'Save Memory Snapshot…',
-          click: () => saveMemorySnapshot(),
-        },
-        {
-          label: 'Record a Performance Profile (15 s)',
-          click: () => recordProfile(),
-        },
-        { type: 'separator' },
         {
           label: 'Claude Code Docs',
           click: () => shell.openExternal('https://docs.claude.com/en/docs/claude-code/overview'),
         },
+        { type: 'separator' },
+        {
+          // For when something is wrong: what to look at, and what to hand over.
+          label: 'Troubleshooting',
+          submenu: [
+            { role: 'toggleDevTools' },
+            { label: 'Save Memory Snapshot…', click: () => saveMemorySnapshot() },
+            { label: 'Record a Performance Profile (15 s)', click: () => recordProfile() },
+          ],
+        },
       ],
     },
   ];
-
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  return template;
 }
 
 /*
@@ -287,4 +306,4 @@ async function recordProfile(seconds = 15) {
   }
 }
 
-module.exports = { buildMenu, saveMemorySnapshot, recordProfile };
+module.exports = { buildMenu, menuTemplate, saveMemorySnapshot, recordProfile };
