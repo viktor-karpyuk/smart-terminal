@@ -18,10 +18,46 @@ const windowKind = (() => {
   return named === 'ide' || named === 'panel' ? named : 'main';
 })();
 
+/**
+ * A window of another of the person's computers (remote-client.js): every
+ * call goes there, but the few that only make sense here (remote-wire.js).
+ * The page is the app's own and never knows the difference, except for the
+ * strip that says which computer it is and whether it is connected.
+ */
+const remoteMachine = process.argv.find((arg) => arg.startsWith('--smart-terminal-remote='))?.split('=').slice(1).join('=') ?? '';
+if (remoteMachine) {
+  const { HERE } = require('./remote-wire');
+  const invokeHere = ipcRenderer.invoke.bind(ipcRenderer);
+  const sendHere = ipcRenderer.send.bind(ipcRenderer);
+  ipcRenderer.invoke = (channel, ...args) => (HERE.has(channel) ? invokeHere(channel, ...args) : invokeHere('remote-machine:invoke', channel, args));
+  ipcRenderer.send = (channel, ...args) => (HERE.has(channel) ? sendHere(channel, ...args) : sendHere('remote-machine:send', channel, args));
+  const label = decodeURIComponent(remoteMachine);
+  window.addEventListener('DOMContentLoaded', () => {
+    const strip = document.createElement('div');
+    strip.setAttribute('role', 'status');
+    strip.style.cssText = 'position:fixed;left:50%;bottom:30px;transform:translateX(-50%);z-index:2147483647;pointer-events:none;'
+      + 'font:500 11px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;letter-spacing:.02em;padding:5px 10px;border-radius:999px;'
+      + 'background:rgba(76,141,255,.16);color:#9fc2ff;border:1px solid rgba(76,141,255,.35);backdrop-filter:blur(6px);';
+    const show = (connected, reason) => {
+      strip.textContent = connected ? `● ${label}` : `○ ${label} — reconnecting…`;
+      strip.title = connected ? `This window is ${label}: everything in it runs there.` : String(reason || '');
+      strip.style.background = connected ? 'rgba(76,141,255,.16)' : 'rgba(255,170,60,.16)';
+      strip.style.color = connected ? '#9fc2ff' : '#ffc884';
+      strip.style.borderColor = connected ? 'rgba(76,141,255,.35)' : 'rgba(255,170,60,.4)';
+    };
+    show(true);
+    document.body.appendChild(strip);
+    ipcRenderer.on('remote-machine:state', (_event, state) => show(Boolean(state?.connected), state?.reason));
+  });
+}
+
 contextBridge.exposeInMainWorld('api', {
-  platform: process.platform,
+  // A window of another computer shows that computer's paths and keys.
+  platform: process.argv.find((arg) => arg.startsWith('--smart-terminal-remote-platform='))?.split('=')[1] || process.platform,
   windowId,
   windowKind,
+  /** The other computer this window is, or '' for this computer's own. */
+  remoteMachine: remoteMachine ? decodeURIComponent(remoteMachine) : '',
   /** A project, out into an IDE window of its own; back into the workbench; and what one window hands the next. */
   ideWindow: {
     open: (payload) => ipcRenderer.invoke('window:open-ide', payload),

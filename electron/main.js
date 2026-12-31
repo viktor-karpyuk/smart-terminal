@@ -5,6 +5,11 @@ const os = require('node:os');
 const { ResourceGovernor } = require('./resource-governor');
 const path = require('node:path');
 const { app, BrowserWindow, ipcMain, dialog, protocol, session, shell, net, Notification, safeStorage, clipboard, ClipboardItem, powerMonitor, webContents, utilityProcess, MessageChannelMain } = require('electron');
+// Before anything registers: what the app answers is kept by channel too, so a window on another of the person's computers is answered by the same code.
+const ipcRegistry = require('./ipc-registry');
+ipcRegistry.install(ipcMain);
+const { RemoteHost, isRemoteWindow } = require('./remote-host');
+const { RemoteClient } = require('./remote-client');
 const { DatabaseSync } = require('node:sqlite');
 const { createHash, randomUUID } = require('node:crypto');
 
@@ -679,19 +684,91 @@ function createRemoteServer() {
  * one for the app, made with the relay that carries them.
  */
 let deviceLinks = null;
+/** This computer, controlled from another one of the person's (remote-host.js); and the others, in windows here (remote-client.js). */
+let remoteHost = null;
+let remoteClient = null;
+
+/** What the page shows in Computers: the links, and who controls what. */
+function computersStatus() {
+  return { ...deviceLinks.status(), controlledBy: remoteHost?.list() ?? [], windows: remoteClient?.list() ?? [] };
+}
+
+/** A window of another computer: this app's own page, its calls sent there (preload.js, remote-client.js). */
+function makeRemoteWindow({ windowId, label, platform }) {
+  const win = new BrowserWindow({
+    width: 1500,
+    height: 950,
+    minWidth: 820,
+    minHeight: 520,
+    show: false,
+    title: `${label} — Smart Terminal`,
+    backgroundColor: '#11131a',
+    ...(process.platform === 'darwin' ? {} : { icon: path.join(__dirname, 'app-icon.png') }),
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    trafficLightPosition: { x: 14, y: 16 },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      additionalArguments: [
+        `--smart-terminal-window=${windowId}`,
+        '--smart-terminal-window-kind=main',
+        `--smart-terminal-remote=${encodeURIComponent(label)}`,
+        `--smart-terminal-remote-platform=${platform || process.platform}`,
+      ],
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      spellcheck: false,
+      backgroundThrottling: false,
+    },
+  });
+  win.once('ready-to-show', () => win.show());
+  if (isDev) win.loadURL(`http://localhost:${Number(process.env.SMART_TERMINAL_DEV_PORT) || 5173}`);
+  else win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+  // Links open in this computer's browser, never as a page inside the window.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  return win;
+}
+
 function createDeviceLinks() {
   try {
     deviceLinks = new DeviceLinksService({ dir: app.getPath('userData'), log: (line) => console.log(`[links] ${line}`) });
     deviceLinks.attach((m) => orgRelay?.sendLink(m));
     let drawn = null;
-    deviceLinks.on('changed', () => {
+    const changed = () => {
       // Many changes come together (a peers list, a link closing): the page hears once per turn.
       if (drawn) return;
       drawn = setImmediate(() => {
         drawn = null;
-        send('computers:changed', deviceLinks.status());
+        send('computers:changed', computersStatus());
       });
+    };
+    deviceLinks.on('changed', changed);
+    remoteHost = new RemoteHost({
+      registry: ipcRegistry,
+      info: () => ({ label: os.hostname().replace(/\.local$/, ''), platform: process.platform }),
+      log: (line) => console.log(`[remote-control] ${line}`),
     });
+    let notified = new Set();
+    remoteHost.on('changed', () => {
+      // Being controlled is never silent: said once each time a computer takes over, and shown in Computers while it lasts.
+      for (const one of remoteHost.list()) {
+        if (notified.has(one.windowId)) continue;
+        if (Notification.isSupported()) new Notification({ title: `${one.label} is controlling this computer`, body: 'Through Smart Terminal. Turn it off in Computers at any time.' }).show();
+      }
+      notified = new Set(remoteHost.list().map((one) => one.windowId));
+      changed();
+    });
+    deviceLinks.register('control', (link, first) => remoteHost.accept(link, first));
+    remoteClient = new RemoteClient({
+      service: deviceLinks,
+      makeWindow: ({ windowId, label, platform }) => makeRemoteWindow({ windowId, label, platform }),
+      label: () => os.hostname().replace(/\.local$/, ''),
+      log: (line) => console.log(`[remote-machine] ${line}`),
+    });
+    remoteClient.on('changed', changed);
   } catch (error) {
     console.error('[links] could not start:', error);
     deviceLinks = null;
@@ -1615,6 +1692,7 @@ function send(channel, payload) {
   for (const win of windows.values()) {
     if (!win.isDestroyed()) win.webContents.send(channel, payload);
   }
+  remoteHost?.broadcast(channel, payload);
 }
 
 /**
@@ -1698,7 +1776,17 @@ function sendToPtyOwner(channel, payload) {
     held.push({ channel, payload });
     return;
   }
-  const win = windows.get(windowByPty.get(payload.id));
+  const owner = windowByPty.get(payload.id);
+  /*
+   * A session of a window on another computer goes there, or nowhere while it
+   * is not connected: its recent output is kept, and is what it sees when it
+   * comes back. Never to this computer's own windows, which have no use for it.
+   */
+  if (isRemoteWindow(owner)) {
+    remoteHost?.deliver(owner, channel, payload);
+    return;
+  }
+  const win = windows.get(owner);
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
   else send(channel, payload);
 }
@@ -2172,6 +2260,8 @@ function setupDeps() {
 }
 
 function windowIdOf(event) {
+  // A window of this app open on another of the person's computers (remote-host.js).
+  if (event?.remoteWindowId) return event.remoteWindowId;
   const win = BrowserWindow.fromWebContents(event.sender);
   for (const [id, candidate] of windows) if (candidate === win) return id;
   return null;
@@ -2533,6 +2623,22 @@ async function offerWorktreeFor(cwd, { quiet = true, exceptPty = null } = {}) {
 
 function registerIpc() {
   ipcMain.handle('pty:create', (_e, options = {}) => {
+    /*
+     * A window of another computer that connects again asks to start the
+     * sessions it had. They never stopped: it is given the running one, and
+     * what it printed lately, instead of a second one.
+     */
+    const asking = windowIdOf(_e);
+    if (isRemoteWindow(asking) && options.sessionId) {
+      const running = [...sessionByPty].find(([ptyId, sessionId]) => sessionId === options.sessionId && windowByPty.get(ptyId) === asking && ptys.size(ptyId));
+      if (running) {
+        const [ptyId] = running;
+        const replay = recentOutput.get(ptyId);
+        if (replay) setTimeout(() => remoteHost?.deliver(asking, 'pty:data', { id: ptyId, data: replay }), 60);
+        if (options.cols && options.rows) ptys.resize(ptyId, options.cols, options.rows);
+        return { id: ptyId, pid: ptys.list().find((one) => one.id === ptyId)?.pid ?? null, cwd: cwdWatcher?.known?.get(ptyId)?.cwd ?? options.cwd ?? null };
+      }
+    }
     const profile = profiles.get(options.profileId);
     if (!profile) throw new Error(`Unknown profile: ${options.profileId}`);
     const kind = options.kind || 'claude';
@@ -2836,6 +2942,8 @@ function registerIpc() {
     // This window's renderer reloaded, so the ptys it started are unreachable.
     // Another window's sessions are none of its business.
     const windowId = windowIdOf(event);
+    // Not so for a window of another computer: its page starting again is it connecting again, and it takes them back.
+    if (isRemoteWindow(windowId)) return;
     for (const [ptyId, sessionId] of sessionByPty) {
       if (db.getSession(sessionId)?.windowId !== windowId) continue;
       ptys.kill(ptyId);
@@ -4165,6 +4273,15 @@ function registerIpc() {
     }
   });
 
+  /** A window of another computer: its calls, answered over there (remote-client.js). */
+  ipcMain.handle('remote-machine:invoke', (event, channel, args) => {
+    if (!remoteClient?.owns(event.sender.id)) throw new Error('Not a window of another computer.');
+    return remoteClient.invoke(event.sender.id, String(channel), Array.isArray(args) ? args : []);
+  });
+  ipcMain.on('remote-machine:send', (event, channel, args) => {
+    if (remoteClient?.owns(event.sender.id)) remoteClient.send(event.sender.id, String(channel), Array.isArray(args) ? args : []);
+  });
+
   /** Computers: this one's links to the person's other computers, pairing, and whether they may control it. */
   ipcMain.handle('computers:call', async (_e, { name, args } = {}) => {
     if (!deviceLinks) return { ok: false, error: 'Links to your other computers could not start on this one.' };
@@ -4172,7 +4289,7 @@ function registerIpc() {
     try {
       switch (name) {
         case 'status':
-          return { ok: true, ...deviceLinks.status() };
+          return { ok: true, ...computersStatus() };
         case 'pair':
           return { ok: true, pairing: await deviceLinks.pair(String(a.peerId ?? '')) };
         case 'confirm':
@@ -4194,6 +4311,8 @@ function registerIpc() {
         case 'allowControl':
           deviceLinks.setAllowControl(a.on === true);
           return { ok: true };
+        case 'openRemote':
+          return await remoteClient.open(String(a.key ?? ''));
         default:
           return { ok: false, error: `Unknown: ${name}` };
       }
@@ -5210,8 +5329,10 @@ if (isPrimaryInstance) app.whenReady().then(() => {
         lastOutputBySession.set(owner, Date.now());
       }
       // One buffer serves both Remote and Org: it is only dropped when neither is on.
-      if (remoteServer?.running || orgRelay?.target) recentOutput.add(payload.id, payload.data);
-      else if (recentOutput.byPty.size) recentOutput.clear();
+      // And for a session of a window on another computer: what it shows when that window connects again.
+      const keepAll = remoteServer?.running || orgRelay?.target;
+      if (keepAll || isRemoteWindow(windowByPty.get(payload.id))) recentOutput.add(payload.id, payload.data);
+      else if (recentOutput.byPty.size) for (const id of recentOutput.byPty.keys()) if (!isRemoteWindow(windowByPty.get(id))) recentOutput.forget(id);
       if (orgRelay?.target) orgRelay.output(payload.id, payload.data);
       if (remoteServer?.running) remoteServer.output(payload.id, payload.data);
     }
@@ -5411,7 +5532,9 @@ if (isPrimaryInstance) app.whenReady().then(() => {
 
   // Bring back every window that was open, the way an editor does.
   const previous = db.openWindows();
-  if (previous.length) previous.forEach(({ id, bounds, kind }) => createWindow(id, bounds, kind));
+  // Not a window of another computer: that one opens over there, when it connects.
+  const own = previous.filter(({ id }) => !isRemoteWindow(id));
+  if (own.length) own.forEach(({ id, bounds, kind }) => createWindow(id, bounds, kind));
   else createWindow();
   // After the windows: a review resumed from a previous launch must have somewhere to be seen.
   reviewService?.start();
