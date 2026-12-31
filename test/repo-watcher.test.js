@@ -113,8 +113,33 @@ test('nothing at all is nothing to report', () => {
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-watch-'));
 
+/**
+ * Wait until the watch is really delivering, and until what that took has died down.
+ *
+ * `fs.watch` returns before FSEvents has started delivering: a test that writes
+ * the instant it has a watcher is testing how busy the machine is, and under a
+ * full run its burst was simply never heard. So the tree is poked — once a
+ * settle, since a poke inside the quiet only restarts it — until a report comes
+ * back, then left alone until no more do, and what was heard is thrown away.
+ */
+async function awake(root, seen, settleMs) {
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  for (let tries = 0; tries < 10 && !seen.length; tries += 1) {
+    fs.writeFileSync(path.join(root, 'awake.txt'), String(Date.now()));
+    const until = Date.now() + settleMs + 1000;
+    while (!seen.length && Date.now() < until) await pause(20);
+  }
+  assert.ok(seen.length, 'the watcher never started delivering');
+  let count;
+  do {
+    count = seen.length;
+    await pause(settleMs + 300);
+  } while (seen.length !== count);
+  seen.length = 0;
+}
+
 /** Wait for the watcher to say something, or give up. */
-function heard(seen, count, ms = 2500) {
+function heard(seen, count, ms = 10000) {
   return new Promise((resolve) => {
     const started = Date.now();
     const check = () => {
@@ -132,6 +157,7 @@ test('a file appearing is reported once, after the writing stops', async () => {
   const watcher = new RepoWatcher({ emit: (r, kind) => seen.push(kind), settleMs: 700 });
   assert.equal(watcher.watch(root), true);
   try {
+    await awake(root, seen, 700);
     fs.writeFileSync(path.join(root, 'one.txt'), 'x');
     fs.writeFileSync(path.join(root, 'two.txt'), 'y');
     fs.writeFileSync(path.join(root, 'three.txt'), 'z');
@@ -155,6 +181,7 @@ test('a commit outranks the file changes it comes with', async () => {
   const watcher = new RepoWatcher({ emit: (_r, kind) => seen.push(kind), settleMs: 700 });
   watcher.watch(root);
   try {
+    await awake(root, seen, 700);
     fs.writeFileSync(path.join(root, 'file.txt'), 'x');
     fs.writeFileSync(path.join(root, '.git', 'HEAD'), 'ref: refs/heads/main');
 
@@ -224,11 +251,16 @@ test('a report names the folders that changed', async () => {
   const watcher = new RepoWatcher({ emit: (_r, kind, change) => seen.push({ kind, ...change }), settleMs: 700 });
   watcher.watch(root);
   try {
-    fs.writeFileSync(path.join(root, 'src', 'new.ts'), 'x');
-    // A loaded machine can deliver the folder's own creation late, as a burst of its own.
-    const deadline = Date.now() + 8000;
+    // A loaded machine can deliver the folder's own creation late, as a burst of its own —
+    // and a watch that is not delivering yet hears nothing of a file written the moment it
+    // was asked for. So a new file appears every so often until one is heard of.
+    const deadline = Date.now() + 15000;
     const named = () => seen.find((one) => one.dirs?.includes(path.join(root, 'src')));
-    while (!named() && Date.now() < deadline) await new Promise((done) => setTimeout(done, 100));
+    for (let n = 0; !named() && Date.now() < deadline; n += 1) {
+      fs.writeFileSync(path.join(root, 'src', `new-${n}.ts`), 'x');
+      const next = Date.now() + 1500;
+      while (!named() && Date.now() < next) await new Promise((done) => setTimeout(done, 50));
+    }
     const report = named();
     assert.ok(report, `src is among ${JSON.stringify(seen)}`);
     assert.equal(report.kind, 'tree');

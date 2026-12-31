@@ -1013,11 +1013,27 @@ test('five hundred consoles are indexed and searched quickly, and the index stay
 
 const took = async (fn) => { const began = process.hrtime.bigint(); const value = await fn(); return { ms: Number(process.hrtime.bigint() - began) / 1e6, value }; };
 
-/** The longest the event loop was kept from running while `fn` did its work, in ms. */
+/**
+ * The longest the event loop was kept from running while `fn` did its work, in ms.
+ *
+ * Kept by this code, that is. On the clock alone, a machine running the whole
+ * suite at once takes the processor away for a hundred milliseconds and the
+ * test fails for how busy the machine was. So each gap is also counted in the
+ * processor time this process used during it, and the smaller of the two is
+ * the gap: a loop that was really held burned the time it was held for, and
+ * one that was only waiting its turn did not.
+ */
 async function loopGap(fn) {
   let last = process.hrtime.bigint();
+  let used = process.cpuUsage();
   let worst = 0;
-  const timer = setInterval(() => { const now = process.hrtime.bigint(); worst = Math.max(worst, Number(now - last) / 1e6); last = now; }, 1);
+  const timer = setInterval(() => {
+    const now = process.hrtime.bigint();
+    const spent = process.cpuUsage(used);
+    worst = Math.max(worst, Math.min(Number(now - last) / 1e6, (spent.user + spent.system) / 1000));
+    last = now;
+    used = process.cpuUsage();
+  }, 1);
   try { await fn(); } finally { clearInterval(timer); }
   return worst;
 }

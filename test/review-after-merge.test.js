@@ -494,8 +494,9 @@ test('revert: to the live forge of a moved repository, never its archive; a take
   assert.equal(git(archive, 'rev-parse', 'refs/heads/main'), t.w.base);
   assert.match(t.fs.created[0].description, /Careful: 1 later commit on main touches the same files[\s\S]*Later on app\.js/);
   // The copy is gone once it is opened.
+  // Out of its place at once; its files are deleted in the background, from the bin it was moved to (remove-later.js).
   const scratch = path.join(t.w.root, 'code-review', 'aftermerge');
-  assert.equal(fs.existsSync(scratch) && fs.readdirSync(scratch).length, 0);
+  assert.deepEqual(fs.readdirSync(scratch).filter((name) => name !== '.removing'), []);
 });
 
 test('a "merge commit" that is the pull request\'s own head (its branch fast-forwarded) is not reverted with -m 1', { skip }, async () => {

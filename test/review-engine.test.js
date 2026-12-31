@@ -113,12 +113,14 @@ test('publishing, the thread, a reply detected, drafted and published, and verif
   assert.equal(view.threads[0].state, 'UNVERIFIED');
   assert.equal(view.replies.filter((r) => r.status !== 'PUBLISHED').length, 0, 'our own answer is not a reply waiting for an answer');
 
+  assert.equal(view.mergeBlocker, 'No new commits since the review.', 'we asked for something and no commit arrived');
+
   const verified = await service.call('verify', { repoId: repo.id, prId: 7 });
   assert.equal(verified.ok, true, verified.error);
   view = await service.call('pr', { repoId: repo.id, prId: 7 });
   assert.equal(view.findings[0].resolution, 'WONT_FIX');
   assert.equal(view.threads[0].state, 'OK');
-  assert.equal(view.mergeBlocker, 'No new commits since the review.', 'we asked for something and no commit arrived');
+  assert.equal(view.mergeBlocker, null, 'the one thing asked for was verified as settled: no commit is owed for it');
 });
 
 test('a fix: written in the workshop, committed by the tool, the finding closed, the thread told, handed back, pushed', { skip }, async () => {
