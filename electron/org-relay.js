@@ -40,8 +40,8 @@ class OrgRelay {
    * @param allowed   () => boolean — whether the person lets their browser open this machine's sessions
    * @param presence  () => { state: 'active'|'elsewhere'|'idle'|'away', idleSeconds }
    */
-  constructor({ WebSocketImpl = globalThis.WebSocket, sessions, attach, write, redraw = () => {}, resize = () => {}, isPrivate = () => false, allowed = () => true, presence = () => ({ state: 'active', idleSeconds: 0 }), onPush = () => {}, onWelcome = () => {}, notify = () => {}, changed = () => {}, log = () => {}, now = Date.now }) {
-    Object.assign(this, { WebSocketImpl, sessions, attach, write, redraw, resize, isPrivate, allowed, presence, onPush, onWelcome, notify, changed, log, now });
+  constructor({ WebSocketImpl = globalThis.WebSocket, sessions, attach, write, redraw = () => {}, resize = () => {}, isPrivate = () => false, allowed = () => true, presence = () => ({ state: 'active', idleSeconds: 0 }), onPush = () => {}, onWelcome = () => {}, linkKey = '', onLink = () => {}, notify = () => {}, changed = () => {}, log = () => {}, now = Date.now }) {
+    Object.assign(this, { WebSocketImpl, sessions, attach, write, redraw, resize, isPrivate, allowed, presence, onPush, onWelcome, linkKey, onLink, notify, changed, log, now });
     /** What the company says, from the server: whether its browser terminal is on. */
     this.companyAllows = true;
     this.lastPresence = '';
@@ -203,7 +203,7 @@ class OrgRelay {
       return;
     }
     this.ws = ws;
-    ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', token: this.target?.token }));
+    ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', token: this.target?.token, ...(this.linkKey ? { linkKey: this.linkKey } : {}) }));
     ws.onmessage = (event) => {
       let m;
       try { m = JSON.parse(String(event.data)); } catch { return; }
@@ -216,6 +216,7 @@ class OrgRelay {
       this.listTimer = null;
       this.#dropChannels();
       this.connected = false;
+      this.#toLinks({ t: 'gone' });
       if (event.code === 4001) {
         // Signed out or revoked: trying again cannot work until someone signs in.
         this.error = 'The server did not accept this device. Sign in again.';
@@ -257,6 +258,7 @@ class OrgRelay {
       clearInterval(this.listTimer);
       this.listTimer = setInterval(() => { this.#sendPresence(); this.#sendList(); }, 3000);
       this.changed();
+      this.#toLinks(m);
       // What waited for this computer while it was away (messages from other agents) is asked for now.
       Promise.resolve().then(() => this.onWelcome()).catch((error) => this.log(`welcome: ${error.message}`));
       return;
@@ -266,7 +268,10 @@ class OrgRelay {
       Promise.resolve().then(() => this.onPush(m)).catch((error) => this.log(`push: ${error.message}`));
       return;
     }
+    // Links to the person's other computers: theirs to read, sealed end to end (device-link.js).
+    if (m.t === 'peers' || (typeof m.t === 'string' && m.t.startsWith('link'))) return this.#toLinks(m);
     if (m.t === 'policy') {
+      this.#toLinks(m);
       this.companyAllows = m.webTerminal !== false;
       this.refresh();
       this.changed();
@@ -365,6 +370,17 @@ class OrgRelay {
 
   #send(m) {
     if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(m));
+  }
+
+  #toLinks(m) {
+    try { this.onLink(m); } catch (error) { this.log(`links: ${error.message}`); }
+  }
+
+  /** Out to the server for the links: false when not connected. */
+  sendLink(m) {
+    if (!this.connected) return false;
+    this.#send(m);
+    return true;
   }
 }
 
