@@ -770,6 +770,13 @@ function createDeviceLinks() {
       changed();
     });
     deviceLinks.register('control', (link, first) => remoteHost.accept(link, first));
+    // Work sent to another computer, sessions moved to it, and how they ended (remote-work.js): over the same links, only between paired computers.
+    attachWorkLinks({
+      links: deviceLinks.links,
+      paired: () => deviceLinks.paired(),
+      register: (name, handler) => deviceLinks.register(name, handler),
+      open: (peerId, key, name, first) => deviceLinks.open(peerId, key, name, first),
+    });
     remoteClient = new RemoteClient({
       service: deviceLinks,
       makeWindow: ({ windowId, label, platform }) => makeRemoteWindow({ windowId, label, platform }),
