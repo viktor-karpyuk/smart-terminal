@@ -21,7 +21,8 @@ audio, no video libraries — and links `helper.c` on top. The result is
 - **Linux:** `cmake`, a C compiler, `libssl-dev`, `zlib1g-dev`.
 
 It is built on the machine that packages: a Mac cannot build the Linux one.
-`electron-builder` copies `out/rc-rdp-helper` beside the app (`Resources/rdp`).
+`electron-builder` copies `out/rc-rdp-helper` beside the app (`Resources/rdp`). A Mac package made without it is refused, because it would
+come out without Remote Desktop and say nothing: build it first, or set `SMART_TERMINAL_WITHOUT_RDP=1` to leave it out on purpose.
 A build without it still does VNC, and says so when a Remote Desktop computer
 is connected to.
 
