@@ -10,7 +10,7 @@ const { EventEmitter } = require('node:events');
 const { DeviceLinksService } = require('../electron/device-links-service');
 const { RemoteHost, windowIdFor, isRemoteWindow } = require('../electron/remote-host');
 const { RemoteClient } = require('../electron/remote-client');
-const { encode, decode, NEVER } = require('../electron/remote-wire');
+const { encode, decode, never } = require('../electron/remote-wire');
 
 /** The server between two of one person's computers; it can drop every link at once, as a lost connection does. */
 function relayFor(services) {
@@ -174,8 +174,9 @@ test('what only the person in front of a computer may do is never done from anot
   const s = await setUp();
   s.services.pc.setAllowControl(true);
   await s.client.open(s.services.pc.key);
-  for (const channel of ['computers:call', 'updates:install', 'setup:export', 'remote-work:call', 'system:pick-directory']) {
-    assert.ok(NEVER.has(channel));
+  // setup:keep is not in the app yet: its family is refused already.
+  for (const channel of ['computers:call', 'updates:install', 'setup:export', 'setup:keep', 'remote-work:call', 'system:pick-directory']) {
+    assert.ok(never(channel));
     assert.equal(await s.client.invoke(7, channel, [{ name: 'allowControl', args: { on: true } }]), null);
   }
   // Even asked for directly over the link, the computer controlled says no.
@@ -183,7 +184,7 @@ test('what only the person in front of a computer may do is never done from anot
   const answer = new Promise((resolve) => link.on('message', (m) => m.op === 'result' && m.id === 'x' && resolve(m)));
   link.send({ op: 'invoke', id: 'x', channel: 'computers:call', args: [] });
   assert.match((await answer).error, /only done in front of this computer/);
-  assert.ok(!s.registry.seen.some(([, channel]) => NEVER.has(channel)));
+  assert.ok(!s.registry.seen.some(([, channel]) => never(channel)));
 });
 
 test('a dropped link says so, connects again by itself, and the page starts again to pick its sessions up', async () => {

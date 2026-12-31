@@ -94,4 +94,14 @@ const NEVER = new Set([
   'system:pick-directory', 'project:pick',
 ]);
 
-module.exports = { encode, decode, HERE, NEVER };
+/**
+ * Whole families, so a channel added to them later is covered before anybody
+ * remembers to list it: the app's own updates, and moving a setup, which seals
+ * every token, password and key of a computer, uploads it, or writes ~/.ssh.
+ */
+const NEVER_PREFIXES = ['updates:', 'setup:'];
+
+/** Whether a channel is never acted on from another computer. */
+const never = (channel) => NEVER.has(channel) || NEVER_PREFIXES.some((prefix) => String(channel).startsWith(prefix));
+
+module.exports = { encode, decode, HERE, NEVER, never };

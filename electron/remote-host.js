@@ -20,7 +20,7 @@
 
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
-const { encode, decode, NEVER } = require('./remote-wire');
+const { encode, decode, never } = require('./remote-wire');
 
 const PREFIX = 'remote-';
 /** A link this far behind on what it was told is closed: the window connects again and catches up from the sessions' recent output. */
@@ -120,7 +120,7 @@ class RemoteHost extends EventEmitter {
     const channel = String(m.channel ?? '');
     if (m.op === 'invoke') {
       const id = m.id;
-      if (NEVER.has(channel)) return viewer.link.send({ op: 'result', id, ok: false, error: 'That is only done in front of this computer.' });
+      if (never(channel)) return viewer.link.send({ op: 'result', id, ok: false, error: 'That is only done in front of this computer.' });
       try {
         const value = await this.registry.invoke(channel, this.#event(viewer), Array.isArray(m.args) ? m.args.map(decode) : []);
         viewer.link.send({ op: 'result', id, ok: true, value: encode(value) });
@@ -130,7 +130,7 @@ class RemoteHost extends EventEmitter {
       return;
     }
     if (m.op === 'send') {
-      if (NEVER.has(channel)) return;
+      if (never(channel)) return;
       this.registry.emit(channel, this.#event(viewer), Array.isArray(m.args) ? m.args.map(decode) : []);
     }
   }

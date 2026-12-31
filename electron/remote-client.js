@@ -16,7 +16,7 @@
  */
 
 const { EventEmitter } = require('node:events');
-const { encode, decode, NEVER, HERE } = require('./remote-wire');
+const { encode, decode, never, HERE } = require('./remote-wire');
 
 const WELCOME_MS = 20_000;
 const CALL_MS = 120_000;
@@ -150,7 +150,7 @@ class RemoteClient extends EventEmitter {
   invoke(contentsId, channel, args) {
     const s = this.byContents.get(contentsId);
     if (!s) return Promise.reject(new Error('Not a window of another computer.'));
-    if (NEVER.has(channel) || HERE.has(channel)) return Promise.resolve(null);
+    if (never(channel) || HERE.has(channel)) return Promise.resolve(null);
     if (!s.link) return Promise.reject(new Error(`Not connected to ${s.label} right now.`));
     const id = (this.calls += 1);
     return new Promise((resolve, reject) => {
@@ -165,7 +165,7 @@ class RemoteClient extends EventEmitter {
 
   send(contentsId, channel, args) {
     const s = this.byContents.get(contentsId);
-    if (!s?.link || NEVER.has(channel) || HERE.has(channel)) return;
+    if (!s?.link || never(channel) || HERE.has(channel)) return;
     s.link.send({ op: 'send', channel, args: (args ?? []).map((a) => encode(a)) });
   }
 
