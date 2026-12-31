@@ -110,6 +110,7 @@ const KUBE_WRITE = [
   'cordon',
   'cordonMany',
   'rollback',
+  'pause',
   'suspend',
   'trigger',
 ] as const;
