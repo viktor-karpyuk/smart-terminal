@@ -488,14 +488,24 @@ test('anything may ask the app to deliver, and nothing may send as somebody else
   test('every call an extension can make needs a permission that exists', () => {
     const names = ['status', 'push', 'kube.list', 'kube.remove', 'kube.follow', 'kube.forward', 'kube.drain', 'kube.shell',
       'helm.releases', 'helm.uninstall', 'build.tasks', 'build.run', 'spring.start', 'spring.ask', 'review.prs', 'review.merge',
-      'teams.saveSettings', 'deliver'];
+      'teams.saveSettings', 'deliver', 'rc.overview', 'rc.connect', 'rc.host', 'rc.paste', 'rc.share'];
     const got = Object.fromEntries(names.map((name) => [name, host.permissionFor(name)]));
     assert.deepEqual(got, {
       status: 'git.read', push: 'git.write', 'kube.list': 'kube.read', 'kube.remove': 'kube.write', 'kube.follow': 'kube.read',
       'kube.forward': 'kube.write', 'kube.drain': 'kube.write', 'kube.shell': 'terminal', 'helm.releases': 'helm.read',
       'helm.uninstall': 'helm.write', 'build.tasks': 'build', 'build.run': 'terminal', 'spring.start': 'spring', 'spring.ask': 'terminal',
       'review.prs': 'review', 'review.merge': 'review', 'teams.saveSettings': 'teams', deliver: 'deliver',
+      'rc.overview': 'rc.read', 'rc.connect': 'rc.write', 'rc.host': 'rc.read', 'rc.paste': 'rc.write', 'rc.share': 'rc.write',
     });
+    // The pointer, keys and "drawn" go down a panel's own port to the engine, not through the app: they are not calls any more.
+    for (const gone of ['rc.input', 'rc.drawn', 'rc.alive']) assert.equal(host.allowed(gone), false, gone);
+    // Sharing this computer's own screen is the app's to do and nobody else's, whatever an extension was granted.
+    assert.equal(host.permitted({ trusted: false, permissions: ['rc.read', 'rc.write'] }, 'rc.share'), false);
+    assert.equal(host.permitted({ trusted: false, permissions: ['rc.read', 'rc.write'] }, 'rc.connect'), true);
+    assert.equal(host.permitted({ trusted: true }, 'rc.share'), true);
+    assert.match(host.needsConsent('rc.share', { on: true }), /^Share this computer's screen\?/);
+    assert.match(host.needsConsent('rc.share', { on: false }), /^Stop sharing/);
+    assert.equal(host.needsConsent('rc.share', { open: true }), null, 'opening the system\'s own settings changes nothing by itself');
     for (const permission of Object.values(got)) assert.ok(permission in PERMISSIONS, permission);
   });
 

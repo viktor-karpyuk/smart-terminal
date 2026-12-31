@@ -1730,7 +1730,7 @@ function LauncherButton({ viewId, title, icon }: { viewId: string; title: string
       aria-pressed={showing}
       onClick={() => useStore.getState().launchExtensionView(viewId)}
     >
-      {icon === 'review' ? <ReviewIcon /> : icon === 'teams' ? <TeamsIcon /> : icon === 'send' ? <SendIcon /> : icon === 'jenkins' ? <JenkinsIcon /> : icon === 'remote' ? <RemoteIcon /> : icon === 'timelogbook' ? <TimelogbookIcon /> : icon === 'tasks' ? <TasksIcon /> : icon === 'kubrik' ? <KubrikIcon /> : icon === 'database' ? <DatabaseIcon /> : icon === 'forward' ? <ForwardIcon /> : icon === 'org' ? <OrgIcon /> : icon === 'team' ? <TeamIcon /> : <ExtensionsIcon />}
+      {icon === 'review' ? <ReviewIcon /> : icon === 'teams' ? <TeamsIcon /> : icon === 'send' ? <SendIcon /> : icon === 'jenkins' ? <JenkinsIcon /> : icon === 'remote' ? <RemoteIcon /> : icon === 'timelogbook' ? <TimelogbookIcon /> : icon === 'tasks' ? <TasksIcon /> : icon === 'kubrik' ? <KubrikIcon /> : icon === 'database' ? <DatabaseIcon /> : icon === 'forward' ? <ForwardIcon /> : icon === 'screen' ? <ScreenIcon /> : icon === 'org' ? <OrgIcon /> : icon === 'team' ? <TeamIcon /> : <ExtensionsIcon />}
       {remoteDot ? <span className={`activity-dot is-${remoteDot}`} aria-hidden="true" /> : null}
       {remote && remote.viewers.length > 0 && !remote.error ? <span className="remote-count" aria-hidden="true">{remote.viewers.length}</span> : null}
     </button>
@@ -1860,6 +1860,18 @@ function OrgIcon() {
     <svg width="17" height="17" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round">
       <path d="M2.2 12.4V2.6h5.6v9.8M7.8 5.4h4v7" />
       <path d="M1.2 12.4h11.6M4 4.6h1.6M4 6.8h1.6M4 9h1.6M9.6 7.4h.4M9.6 9.4h.4" />
+    </svg>
+  );
+}
+
+/** A screen with a pointer on it: somebody else's computer, in the stroke the rest use. */
+function ScreenIcon() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.95" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="3" y="4" width="18" height="12.5" rx="2" />
+      <path d="M8.5 20.5h7" />
+      <path d="M12 16.5v4" />
+      <path d="m10.5 7.5 4.6 2-2 .7-.7 2z" />
     </svg>
   );
 }

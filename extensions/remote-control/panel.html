@@ -1,0 +1,1857 @@
+<style>
+  /*
+   * Remote Control, drawn in a frame that cannot reach the network or the disk.
+   * The connection is the app's: this page names a computer by id and is
+   * handed a port for that one screen (`host.on('rc-port')`). Pictures come
+   * down the port and the pointer and keys go up it, straight to the process
+   * that holds the connection — not through the app's window, so a busy
+   * screen cannot make the rest of the app wait. It never holds an address it
+   * did not type into a form, and never a password after the form is sent.
+   * Nothing another computer says is read as markup: every name is set as text.
+   */
+  html { font-size: 12px; }
+  /* One row, as tall as the frame: without saying so, the layer for menus and forms below became a second row and took a share of the height. */
+  #app { display: grid; grid-template-columns: 232px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: 100%; min-height: 0; position: relative; transition: grid-template-columns 0.18s ease; }
+  #over { position: absolute; inset: 0; z-index: 20; pointer-events: none; }
+  #over > * { pointer-events: auto; }
+  #app.wide { grid-template-columns: 0 minmax(0, 1fr); }
+  #app.wide #side { visibility: hidden; }
+  .mono { font-family: ui-monospace, Menlo, monospace; }
+  .spacer { flex: 1; }
+  [hidden] { display: none !important; }
+  svg.i { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; padding: 2px 11px; border: 1px solid var(--border-strong); border-radius: 7px; color: var(--text); background: transparent; font: inherit; cursor: pointer; white-space: nowrap; transition: background 0.14s, border-color 0.14s, color 0.14s, transform 0.08s, box-shadow 0.14s; }
+  .btn:hover { border-color: var(--text-faint); background: var(--bg-elevated); }
+  .btn:active { transform: translateY(0.5px) scale(0.985); }
+  .btn:focus-visible, .ib:focus-visible, .nav:focus-visible, .card-pc:focus-visible, .seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .btn.primary { color: var(--on-accent); border-color: transparent; background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 92%, #fff), var(--accent)); font-weight: 600; box-shadow: 0 1px 0 rgba(255, 255, 255, 0.14) inset, 0 3px 10px color-mix(in srgb, var(--accent) 30%, transparent); }
+  .btn.primary:hover { background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 80%, #fff), color-mix(in srgb, var(--accent) 94%, #fff)); box-shadow: 0 1px 0 rgba(255, 255, 255, 0.2) inset, 0 5px 16px color-mix(in srgb, var(--accent) 40%, transparent); }
+  .btn.big { min-height: 36px; padding: 4px 18px; font-size: 1.08rem; border-radius: 9px; }
+  .btn.quiet { border-color: transparent; color: var(--text-dim); }
+  .btn.quiet:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
+  .btn.danger:hover { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 60%, transparent); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+  .btn.on { color: var(--text); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+  .btn[disabled] { opacity: 0.4; pointer-events: none; }
+  .ib { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: none; border-radius: 7px; color: var(--text-dim); transition: background 0.14s, color 0.14s, transform 0.08s; }
+  .ib:hover { background: color-mix(in srgb, var(--text) 9%, transparent); color: var(--text); }
+  .ib:active { transform: scale(0.94); }
+  .ib.on { color: var(--accent); background: var(--accent-soft); }
+  input[type="text"], input[type="password"] { min-height: 30px; padding: 3px 10px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg-input); color: var(--text); font: inherit; min-width: 0; width: 100%; transition: border-color 0.14s, box-shadow 0.14s; }
+  input[type="text"]:focus, input[type="password"]:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+  input::placeholder { color: var(--text-faint); }
+  input[type="checkbox"] { accent-color: var(--accent); }
+
+  /* A choice between a few things that are all in view: the one chosen is raised. */
+  .seg { display: inline-flex; flex: none; padding: 2px; border-radius: 8px; background: color-mix(in srgb, var(--text) 7%, transparent); }
+  .seg button { min-height: 24px; padding: 1px 10px; border-radius: 6px; color: var(--text-dim); white-space: nowrap; transition: background 0.14s, color 0.14s, box-shadow 0.14s; }
+  .seg button:hover { color: var(--text); }
+  .seg button.on { color: var(--text); background: var(--bg-elevated); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), 0 0 0 1px var(--border); font-weight: 600; }
+  .seg.wide { display: flex; }
+  .seg.wide button { flex: 1; min-height: 28px; }
+
+  .chip { display: inline-flex; align-items: center; gap: 5px; min-height: 20px; flex: none; padding: 0 8px; border-radius: 999px; font-size: 0.86rem; color: var(--text-dim); background: color-mix(in srgb, var(--text) 7%, transparent); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .chip.rdp { color: var(--info, #6cb6ff); background: color-mix(in srgb, var(--info, #6cb6ff) 14%, transparent); }
+  .chip.vnc { color: var(--violet, #a78bfa); background: color-mix(in srgb, var(--violet, #a78bfa) 14%, transparent); }
+  .chip.warn { color: var(--warn, #d9a441); background: color-mix(in srgb, var(--warn, #d9a441) 14%, transparent); }
+  .chip.held { color: var(--on-accent); background: var(--accent); font-weight: 600; cursor: pointer; }
+
+  /* ── the computers ── */
+  #side { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--bg-panel); border-right: 1px solid var(--border); }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 14px 14px 10px; }
+  .brand .mark { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 8px; color: var(--on-accent); background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 50%, var(--violet, #a78bfa))); box-shadow: 0 3px 10px color-mix(in srgb, var(--accent) 35%, transparent); }
+  .brand .mark svg { width: 16px; height: 16px; stroke-width: 2; }
+  .brand b { font-size: 1.1rem; font-weight: 650; letter-spacing: 0.01em; white-space: nowrap; }
+  .find { position: relative; margin: 0 10px 6px; }
+  .find svg { position: absolute; left: 9px; top: 8px; color: var(--text-faint); pointer-events: none; }
+  .find input { padding-left: 28px; }
+  #nav { flex: 1; overflow: auto; min-height: 0; padding: 0 8px 12px; }
+  .sec { margin: 10px 6px 5px; color: var(--text-faint); font-size: 0.78rem; font-weight: 650; letter-spacing: 0.1em; text-transform: uppercase; white-space: nowrap; }
+  .nav { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 42px; margin-bottom: 1px; padding: 4px 8px; border-radius: 8px; color: var(--text-dim); text-align: left; position: relative; transition: background 0.14s, color 0.14s; }
+  .nav:hover { background: color-mix(in srgb, var(--text) 6%, transparent); color: var(--text); }
+  .nav.on { background: var(--accent-soft); color: var(--text); }
+  .glyph { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: none; border-radius: 8px; color: var(--text-dim); background: color-mix(in srgb, var(--text) 8%, transparent); transition: background 0.14s, color 0.14s; }
+  .glyph svg { width: 15px; height: 15px; }
+  .glyph .dot { position: absolute; right: -2px; bottom: -2px; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--bg-panel); background: var(--border-strong); }
+  .glyph.connected { color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent); }
+  .glyph.connected .dot { background: var(--ok); }
+  .glyph.connecting .dot { background: var(--warn, #d9a441); animation: pulse 1s ease infinite; }
+  .glyph.failed .dot { background: var(--danger); }
+  @keyframes pulse { 50% { opacity: 0.3; } }
+  .nav .lb { flex: 1; min-width: 0; }
+  .nav .lb b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nav .lb span { display: block; font-size: 0.88rem; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .side-foot { display: flex; flex-direction: column; gap: 6px; padding: 10px; border-top: 1px solid var(--border); }
+  .side-foot .btn { width: 100%; }
+
+  /* ── one computer ── */
+  #main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .head { display: flex; align-items: center; gap: 7px; padding: 6px 10px 6px 8px; border-bottom: 1px solid var(--border); flex: none; min-height: 44px; background: var(--bg-panel); overflow: hidden; }
+  .head h1 { margin: 0 2px 0 4px; font-size: 1.1rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 40px; }
+  .head h1.name { cursor: text; padding: 2px 6px; margin-left: 0; border-radius: 6px; transition: background 0.14s; }
+  .head h1.name:hover, .head h1.name:focus-visible { background: color-mix(in srgb, var(--text) 8%, transparent); outline: none; }
+  .head input.rename { width: 220px; flex: 0 1 220px; min-height: 28px; font-size: 1.1rem; font-weight: 650; }
+  .head .sub { color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
+  .head .sep { width: 1px; height: 18px; margin: 0 3px; background: var(--border); flex: none; }
+  #body { flex: 1; min-height: 0; position: relative; display: flex; }
+
+  .page { flex: 1; overflow: auto; padding: 32px 28px; display: flex; flex-direction: column; align-items: center; animation: rise 0.22s ease; }
+  .page.mid { justify-content: center; text-align: center; gap: 10px; }
+  @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  .page h2 { margin: 0; font-size: 1.5rem; font-weight: 650; letter-spacing: -0.01em; }
+  .page p { margin: 0; max-width: 520px; color: var(--text-dim); line-height: 1.6; }
+  .page .bad { color: var(--danger); max-width: 560px; padding: 9px 14px; border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent); border-radius: 9px; background: color-mix(in srgb, var(--danger) 8%, transparent); line-height: 1.5; }
+  .page .acts { display: flex; gap: 8px; margin-top: 10px; align-items: center; justify-content: center; }
+  .hero { display: inline-flex; align-items: center; justify-content: center; width: 64px; height: 64px; flex: none; margin-bottom: 6px; border-radius: 18px; color: var(--accent); background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 22%, transparent), color-mix(in srgb, var(--violet, #a78bfa) 16%, transparent)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent) inset; }
+  .hero svg { width: 30px; height: 30px; stroke-width: 1.6; }
+  .hero.bad { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 28%, transparent) inset; }
+  .facts { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 2px; }
+  .spin { width: 22px; height: 22px; flex: none; border: 2px solid var(--border-strong); border-top-color: var(--accent); border-radius: 50%; animation: turn 0.7s linear infinite; }
+  @keyframes turn { to { transform: rotate(360deg); } }
+
+  /* The first thing seen: every computer as something to press. */
+  .home { width: 100%; max-width: 880px; }
+  .home .top { margin-bottom: 16px; }
+  .home .top p { margin-top: 4px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }
+  .card-pc { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-panel); text-align: left; position: relative; transition: transform 0.14s, border-color 0.14s, box-shadow 0.14s, background 0.14s; }
+  .card-pc:hover { transform: translateY(-2px); border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong)); box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22); background: var(--bg-elevated); }
+  .card-pc .row1 { display: flex; align-items: center; gap: 10px; }
+  .card-pc .names { min-width: 0; }
+  .card-pc .glyph { width: 36px; height: 36px; border-radius: 10px; }
+  .card-pc .glyph svg { width: 18px; height: 18px; }
+  .card-pc b { display: block; font-size: 1.05rem; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card-pc .addr { display: block; color: var(--text-faint); font-size: 0.9rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card-pc .row2 { display: flex; align-items: center; gap: 6px; color: var(--text-faint); font-size: 0.88rem; white-space: nowrap; }
+  .card-pc .go { margin-left: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--accent); font-weight: 600; opacity: 0; transform: translateX(-4px); transition: opacity 0.14s, transform 0.14s; }
+  .card-pc:hover .go, .card-pc:focus-visible .go { opacity: 1; transform: none; }
+  .card-pc.add { align-items: center; justify-content: center; gap: 6px; min-height: 104px; border-style: dashed; color: var(--text-dim); background: transparent; }
+  .card-pc.add:hover { color: var(--accent); }
+  .how { margin-top: 22px; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+  .how summary { padding: 10px 14px; cursor: pointer; color: var(--text-dim); font-weight: 600; list-style: none; display: flex; align-items: center; gap: 8px; }
+  .how summary::-webkit-details-marker { display: none; }
+  .how summary:hover { color: var(--text); }
+  .how[open] summary { border-bottom: 1px solid var(--border); }
+  .how .line { display: grid; grid-template-columns: 84px 1fr; gap: 12px; padding: 9px 14px; border-bottom: 1px solid var(--border); line-height: 1.55; color: var(--text-dim); }
+  .how .line:last-child { border-bottom: 0; }
+  .how .line b { color: var(--text); }
+
+  /* The other computer's screen: a monitor in a dark room. */
+  .stage { flex: 1; min-width: 0; min-height: 0; overflow: auto; display: flex; outline: none; position: relative; background: radial-gradient(120% 90% at 50% 0%, #17181d 0%, #0a0a0c 70%); }
+  .stage canvas { margin: auto; display: block; flex: none; background: #000; cursor: default; border-radius: 6px; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06), 0 18px 50px rgba(0, 0, 0, 0.55); transition: box-shadow 0.2s, filter 0.25s; }
+  .stage.fit { overflow: hidden; }
+  .stage.edge canvas { border-radius: 0; box-shadow: none; }
+  .stage:focus canvas { box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent), 0 18px 50px rgba(0, 0, 0, 0.55); }
+  .stage.edge:focus canvas { box-shadow: none; }
+  .stage.viewonly canvas { cursor: not-allowed; }
+  .stage.lost canvas { filter: grayscale(0.7) brightness(0.4) blur(1.5px); }
+  .lostnote { position: absolute; inset: 0; z-index: 4; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: #fff; text-align: center; }
+
+  .menu { position: absolute; z-index: 20; min-width: 216px; padding: 5px; border: 1px solid var(--border-strong); border-radius: 11px; background: color-mix(in srgb, var(--bg-elevated) 94%, transparent); backdrop-filter: blur(14px); box-shadow: 0 14px 40px rgba(0, 0, 0, 0.4); animation: pop 0.12s ease; transform-origin: top right; }
+  @keyframes pop { from { opacity: 0; transform: scale(0.96) translateY(-4px); } to { opacity: 1; transform: none; } }
+  .menu button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 28px; padding: 2px 9px; border-radius: 7px; text-align: left; transition: background 0.1s; }
+  .menu button:hover { background: var(--accent-soft); }
+  .menu button .tick { width: 14px; color: var(--accent); display: inline-flex; flex: none; }
+  .menu .sep { height: 1px; margin: 5px 4px; background: var(--border); }
+  .menu .cap { margin: 6px 9px 3px; color: var(--text-faint); font-size: 0.78rem; font-weight: 650; letter-spacing: 0.09em; text-transform: uppercase; }
+  .menu .note { margin: 4px 9px 6px; max-width: 250px; color: var(--text-faint); font-size: 0.9rem; line-height: 1.45; }
+
+  .toast { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 15; display: flex; align-items: center; gap: 10px; max-width: 80%; padding: 6px 8px 6px 14px; border: 1px solid var(--border-strong); border-radius: 999px; background: color-mix(in srgb, var(--bg-elevated) 92%, transparent); backdrop-filter: blur(14px); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4); animation: toast 0.18s ease; }
+  @keyframes toast { from { opacity: 0; transform: translate(-50%, 8px); } to { opacity: 1; transform: translateX(-50%); } }
+  .toast span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ── forms ── */
+  .veil { position: absolute; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.5); backdrop-filter: blur(3px); animation: fade 0.14s ease; }
+  @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+  .card { width: min(460px, calc(100% - 32px)); max-height: calc(100% - 32px); overflow: auto; padding: 20px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg-panel); box-shadow: 0 24px 70px rgba(0, 0, 0, 0.5); animation: card 0.18s ease; }
+  @keyframes card { from { opacity: 0; transform: translateY(10px) scale(0.985); } to { opacity: 1; transform: none; } }
+  .card h2 { margin: 0 0 4px; font-size: 1.25rem; font-weight: 650; }
+  .card .lead { margin: 0 0 14px; color: var(--text-dim); line-height: 1.55; }
+  .field { display: block; margin-top: 11px; }
+  .field > span { display: block; margin-bottom: 4px; color: var(--text-dim); font-weight: 600; }
+  .field small { display: block; margin-top: 4px; color: var(--text-faint); line-height: 1.45; }
+  .two { display: grid; grid-template-columns: minmax(0, 1fr) 96px; gap: 10px; }
+  .check { display: flex; align-items: flex-start; gap: 9px; margin-top: 12px; line-height: 1.45; cursor: pointer; }
+  .check input { margin: 2px 0 0; }
+  .check small { display: block; color: var(--text-faint); }
+  .card .err { margin-top: 12px; padding: 8px 12px; border-radius: 8px; color: var(--danger); background: color-mix(in srgb, var(--danger) 9%, transparent); line-height: 1.5; }
+  .card .foot { display: flex; gap: 8px; margin-top: 18px; }
+  /* This computer, as somebody else would reach it. */
+  .me { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+  .me .hero { width: 44px; height: 44px; margin: 0; border-radius: 12px; }
+  .me .hero svg { width: 22px; height: 22px; }
+  .me b { display: block; font-size: 1.1rem; }
+  .me span { color: var(--text-faint); }
+  .chip.live { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+  .steps { margin: 12px 0 0; padding: 0; list-style: none; counter-reset: step; }
+  .steps li { position: relative; padding: 5px 0 5px 28px; color: var(--text-dim); line-height: 1.5; counter-increment: step; }
+  .steps li::before { content: counter(step); position: absolute; left: 0; top: 5px; width: 19px; height: 19px; border-radius: 50%; background: color-mix(in srgb, var(--text) 9%, transparent); color: var(--text-dim); font-size: 0.86rem; font-weight: 650; display: flex; align-items: center; justify-content: center; }
+  .steps.one li { padding-left: 0; }
+  .steps.one li::before { display: none; }
+  .note { margin-top: 10px; color: var(--text-faint); line-height: 1.5; }
+  .give { margin-top: 14px; border: 1px solid color-mix(in srgb, var(--ok) 40%, var(--border)); border-radius: 11px; background: color-mix(in srgb, var(--ok) 6%, transparent); overflow: hidden; }
+  .give .cap { padding: 9px 12px; color: var(--text); font-weight: 650; border-bottom: 1px solid color-mix(in srgb, var(--ok) 22%, var(--border)); }
+  .give .line { display: grid; grid-template-columns: 92px minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: 34px; padding: 2px 6px 2px 12px; border-bottom: 1px solid var(--border); }
+  .give .line:last-child { border-bottom: 0; }
+  .give .line > span { color: var(--text-faint); }
+  .give .line > b { font: 600 1rem/1.4 ui-monospace, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: all; -webkit-user-select: all; }
+  /* Somebody else is on this computer's screen right now: said where it cannot be missed, with the way to end it. */
+  .onair { display: flex; align-items: center; gap: 8px; margin: 10px 10px 0; padding: 8px 10px; border-radius: 9px; color: #fff; background: var(--danger); font-weight: 600; line-height: 1.35; }
+  .onair .btn { margin-left: auto; min-height: 24px; color: #fff; border-color: rgba(255, 255, 255, 0.6); }
+  .onair .btn:hover { background: rgba(255, 255, 255, 0.18); border-color: #fff; }
+  .codebox { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding: 10px 8px 10px 12px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-input); }
+  .codebox b { flex: 1; min-width: 0; font: 600 0.98rem/1.5 ui-monospace, Menlo, monospace; word-break: break-all; user-select: all; -webkit-user-select: all; }
+  .waiting { display: flex; align-items: center; gap: 10px; margin-top: 14px; color: var(--text-dim); line-height: 1.5; }
+  .waiting .spin { width: 16px; height: 16px; }
+  .sect { margin: 18px 0 6px; padding-top: 14px; border-top: 1px solid var(--border); color: var(--text); font-weight: 650; }
+  .pasterow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin-top: 8px; }
+  .print { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: var(--bg-input); color: var(--text-dim); font: 0.86rem/1.5 ui-monospace, Menlo, monospace; word-break: break-all; }
+</style>
+
+<div id="app">
+  <aside id="side">
+    <div class="onair" id="onair" hidden></div>
+    <div class="brand"><span class="mark"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M8.5 20.5h7M12 16.5v4"/></svg></span><b>Remote Control</b></div>
+    <div class="find" id="findbox" hidden><svg class="i" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.2-4.2"/></svg><input type="text" id="find" placeholder="Find a computer" spellcheck="false"></div>
+    <div id="nav"></div>
+    <div class="side-foot">
+      <button class="btn" id="add"><svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Add a computer</button>
+      <button class="btn quiet" id="support"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.6 2.5 14.4 0 17M12 3.5c-2.5 2.6-2.5 14.4 0 17"/></svg>Help somebody remotely</button>
+      <button class="btn quiet" id="share"><svg class="i" viewBox="0 0 24 24"><path d="M12 15V4M8 8l4-4 4 4M5 13v5.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V13"/></svg>Share this computer</button>
+    </div>
+  </aside>
+  <section id="main">
+    <div class="head" id="head"></div>
+    <div id="body"></div>
+  </section>
+  <div id="over"></div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var MAC = /Mac/i.test(navigator.platform || '') || /Mac OS X/i.test(navigator.userAgent || '');
+  var $ = function (id) { return document.getElementById(id); };
+
+  var ICON = {
+    screen: 'M3 5.5A1.5 1.5 0 0 1 4.5 4h15A1.5 1.5 0 0 1 21 5.5v9.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 15zM8.5 20.5h7M12 16.5v4',
+    plus: 'M12 5v14M5 12h14',
+    arrow: 'M5 12h14M13 6l6 6-6 6',
+    back: 'M15 6l-6 6 6 6',
+    close: 'M6 6l12 12M18 6 6 18',
+    edit: 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4',
+    trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13',
+    keys: 'M3.5 7.5A1.5 1.5 0 0 1 5 6h14a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 19 18H5a1.5 1.5 0 0 1-1.5-1.5zM7.5 10h.01M11 10h.01M14.5 10h.01M8 14h8',
+    clip: 'M9 4h6v3H9zM7 5.5H5.5v14.5h13V5.5H17',
+    side: 'M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5zM9.5 4v16',
+    check: 'm5 12.5 4.5 4.5L19 7.5',
+    alert: 'M12 8v5M12 16.5v.01M10.3 3.9 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z',
+    shield: 'M12 3.5 5 6v5.5c0 4.2 2.9 7.6 7 9 4.1-1.4 7-4.8 7-9V6z',
+    help: 'M9.2 9.2a2.9 2.9 0 1 1 4.6 2.4c-.9.6-1.8 1.2-1.8 2.4M12 17.5v.01',
+    again: 'M20 11.5A8 8 0 1 0 17.5 18M20 5v6.5h-6.5'
+  };
+
+  var state = {
+    loaded: false,
+    computers: [],
+    picked: null,
+    /** What is being asked: a computer's details, a password, or whether to trust a new identity. */
+    form: null,
+    menu: null,
+    /** How the screen is drawn: 'fit' never larger than it is, 'fill' as large as there is room, 'real' pixel for pixel. */
+    zoom: 'fit',
+    /** The list of computers folded away, for the room. */
+    wide: false,
+    find: '',
+    /** The computer whose name is being typed in the title, if one is. */
+    naming: null,
+    /** A session this person is giving support in, across the internet: its code and where it stands. */
+    support: null,
+    /** A session this computer is being helped in. */
+    hosting: null,
+    signedIn: false,
+    toast: null
+  };
+  /** One for each screen this page is showing: its canvas, and what it owes the app. */
+  var viewers = {};
+  /** Connections that dropped and are being made again: how many times, and the timer for the next. */
+  var retries = {};
+  var showing = true;
+
+  // ── small things ─────────────────────────────────────────────────────────
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+  function icon(path) {
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'i');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    var p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', path);
+    svg.appendChild(p);
+    return svg;
+  }
+  function button(cls, label, path, act, title) {
+    var b = el('button', cls);
+    if (path) b.appendChild(icon(path));
+    if (label) b.appendChild(document.createTextNode(label));
+    if (title) { b.title = title; b.setAttribute('aria-label', title); }
+    b.addEventListener('click', act);
+    return b;
+  }
+  function call(name, args) {
+    return host.call('rc.' + name, args || {}).then(function (answer) {
+      return answer || { ok: false, error: 'the app did not answer' };
+    }, function (error) {
+      return { ok: false, error: error.message, refused: true };
+    });
+  }
+  function byId(id) {
+    for (var i = 0; i < state.computers.length; i += 1) if (state.computers[i].id === id) return state.computers[i];
+    return null;
+  }
+  function usualPort(protocol) {
+    return protocol === 'rdp' ? 3389 : 5900;
+  }
+  function addressOf(computer) {
+    return computer.port === usualPort(computer.protocol) ? computer.host : computer.host + ':' + computer.port;
+  }
+  function protocolName(protocol) {
+    return protocol === 'rdp' ? 'Remote Desktop' : 'VNC';
+  }
+
+  /** How long ago, in the fewest words: "Just now", "5 min ago", "3 days ago". */
+  function ago(then, now) {
+    if (!then) return 'Never connected';
+    var seconds = Math.max(0, Math.round((now - then) / 1000));
+    if (seconds < 90) return 'Just now';
+    var minutes = Math.round(seconds / 60);
+    if (minutes < 60) return minutes + ' min ago';
+    var hours = Math.round(minutes / 60);
+    if (hours < 24) return hours + (hours === 1 ? ' hour ago' : ' hours ago');
+    var days = Math.round(hours / 24);
+    if (days < 31) return days + (days === 1 ? ' day ago' : ' days ago');
+    var months = Math.round(days / 30);
+    return months < 12 ? months + (months === 1 ? ' month ago' : ' months ago') : 'Over a year ago';
+  }
+
+  /** Whether a computer is one a search is looking for: every word typed is in its name, its address, its user or its protocol. */
+  function matches(computer, query) {
+    var words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+    var text = (computer.name + ' ' + computer.host + ' ' + computer.username + ' ' + (computer.protocol === 'rdp' ? 'rdp remote desktop' : 'vnc')).toLowerCase();
+    for (var i = 0; i < words.length; i += 1) if (text.indexOf(words[i]) < 0) return false;
+    return true;
+  }
+
+  /** Which protocol an address says it is, when it says: a scheme, or the port everybody uses for one. */
+  function guessProtocol(address, port) {
+    var text = String(address || '').trim().toLowerCase();
+    if (/^rdp:\/\//.test(text)) return 'rdp';
+    if (/^vnc:\/\//.test(text)) return 'vnc';
+    var tail = /:(\d+)$/.exec(text);
+    var number = Number(String(port || '').trim() || (tail ? tail[1] : ''));
+    if (number === 3389) return 'rdp';
+    if (number >= 5900 && number <= 5999) return 'vnc';
+    return '';
+  }
+
+  // ── keys ─────────────────────────────────────────────────────────────────
+  /*
+   * The other computer is told which key, not which character came out: an X11
+   * keysym, which is what VNC carries, and beside it the physical key's name,
+   * which is what Remote Desktop wants. Named keys have their own keysym;
+   * a character is itself in Latin-1 and offset in the rest of Unicode.
+   */
+  var KEYSYMS = {
+    Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b, Delete: 0xffff, Insert: 0xff63,
+    Home: 0xff50, ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54,
+    PageUp: 0xff55, PageDown: 0xff56, End: 0xff57, CapsLock: 0xffe5, NumLock: 0xff7f, ScrollLock: 0xff14,
+    Pause: 0xff13, PrintScreen: 0xff61, ContextMenu: 0xff67, AltGraph: 0xfe03, Clear: 0xff0b,
+    F1: 0xffbe, F2: 0xffbf, F3: 0xffc0, F4: 0xffc1, F5: 0xffc2, F6: 0xffc3, F7: 0xffc4, F8: 0xffc5,
+    F9: 0xffc6, F10: 0xffc7, F11: 0xffc8, F12: 0xffc9
+  };
+  var MODIFIERS = { Shift: 0xffe1, Control: 0xffe3, Alt: 0xffe9, Meta: 0xffeb };
+
+  function charKeysym(text) {
+    var point = text.codePointAt(0);
+    if (point >= 0x20 && point <= 0x7e) return point;
+    if (point >= 0xa0 && point <= 0xff) return point;
+    if (point >= 0x100) return 0x01000000 + point;
+    return 0;
+  }
+
+  /**
+   * What one key press is to the other computer: `{ keysym, dropAlt }`, or
+   * null for a press that is not a key of its own (a dead key waiting for its
+   * letter).
+   *
+   * On a Mac, Option changes what a key types — Option+2 is @ on a Spanish
+   * keyboard, Option+F is ƒ on any. When what came out is plain ASCII it was
+   * typed on purpose, and is sent as that character with Option let go, so it
+   * arrives as @ whatever the other keyboard is. When it is not, Option was
+   * being held as Alt, and the key under it is sent instead.
+   */
+  function keyAction(event, mac) {
+    var key = String(event.key || '');
+    var code = String(event.code || '');
+    if (!key || key === 'Dead' || key === 'Unidentified' || key === 'Process') return null;
+    if (MODIFIERS[key]) return { keysym: MODIFIERS[key] + (/Right$/.test(code) ? 1 : 0), dropAlt: false };
+    if (KEYSYMS[key]) return { keysym: KEYSYMS[key], dropAlt: false };
+    if (Array.from(key).length !== 1) return null;
+    if (mac && event.altKey && !event.ctrlKey && !event.metaKey) {
+      var letter = /^Key([A-Z])$/.exec(code);
+      var digit = /^Digit(\d)$/.exec(code);
+      var plain = letter ? (event.shiftKey ? letter[1] : letter[1].toLowerCase()) : digit ? digit[1] : '';
+      var point = key.codePointAt(0);
+      if (point >= 0x21 && point <= 0x7e && key !== plain) return { keysym: point, dropAlt: true };
+      if (plain) return { keysym: plain.charCodeAt(0), dropAlt: false };
+    }
+    var keysym = charKeysym(key);
+    return keysym ? { keysym: keysym, dropAlt: false } : null;
+  }
+
+  /** The buttons held, as the protocol counts them: left, middle, right — not the browser's left, right, middle. */
+  function buttonMask(buttons) {
+    return (buttons & 1 ? 1 : 0) | (buttons & 4 ? 2 : 0) | (buttons & 2 ? 4 : 0);
+  }
+
+  /** Where on the other screen a place on this canvas is. */
+  function screenPoint(clientX, clientY, rect, width, height) {
+    if (!rect.width || !rect.height) return { x: 0, y: 0 };
+    var x = Math.floor(((clientX - rect.left) / rect.width) * width);
+    var y = Math.floor(((clientY - rect.top) / rect.height) * height);
+    return { x: Math.max(0, Math.min(width - 1, x)), y: Math.max(0, Math.min(height - 1, y)) };
+  }
+
+  /**
+   * How large a screen is drawn in the room there is. `fit` never draws it
+   * larger than it is; `fill` uses all the room, in proportion; `real` is one
+   * of its pixels for one of this screen's, room or no room.
+   */
+  function fitSize(width, height, roomWidth, roomHeight, mode) {
+    if (!width || !height || roomWidth <= 0 || roomHeight <= 0 || mode === 'real') return { width: width, height: height };
+    var scale = Math.min(roomWidth / width, roomHeight / height);
+    if (mode !== 'fill') scale = Math.min(1, scale);
+    return { width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)) };
+  }
+
+  /** A wheel's stream of pixels, counted into whole notches; what is left over waits for the next event. */
+  function wheelSteps(pending, delta, deltaMode) {
+    var total = pending + delta / (deltaMode === 1 ? 1 : 40);
+    var steps = total < 0 ? Math.ceil(total) : Math.floor(total);
+    // No more at once than a hand could mean: a flick is not three hundred lines.
+    if (steps > 10) steps = 10;
+    if (steps < -10) steps = -10;
+    var left = total - steps;
+    if (Math.abs(left) >= 1) left = 0;
+    return { steps: steps, left: left };
+  }
+
+  // ── a screen ─────────────────────────────────────────────────────────────
+  function viewerFor(id) {
+    if (viewers[id]) return viewers[id];
+    var stage = el('div', 'stage');
+    stage.tabIndex = 0;
+    var canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    stage.appendChild(canvas);
+    var viewer = {
+      id: id, stage: stage, canvas: canvas, ctx: canvas.getContext('2d', { alpha: false }),
+      width: 0, height: 0, owed: 0, queue: [], flushing: false, moveWaiting: false,
+      pressed: {}, held: {}, mask: 0, wheelX: 0, wheelY: 0, at: { x: 0, y: 0 }, viewOnly: false, cursor: '',
+      frames: 0, fps: 0, drawn: false, port: null, seq: 0, heard: 0
+    };
+    viewers[id] = viewer;
+    wire(viewer);
+    return viewer;
+  }
+
+  /** The pipe to the process that holds this screen's connection: its pictures arrive on it, and what is done here leaves by it. */
+  function plug(viewer, port) {
+    if (viewer.port) { try { viewer.port.close(); } catch (error) { /* already closed */ } }
+    viewer.port = port;
+    viewer.owed = 0;
+    port.onmessage = function (event) {
+      var message = event.data;
+      if (!message || typeof message !== 'object' || viewers[viewer.id] !== viewer) return;
+      if (message.type === 'frame') draw(viewer, message);
+      else if (message.type === 'cursor') wearCursor(viewer, message.cursor);
+      else if (message.type === 'size') resize(viewer, message.width, message.height);
+      else if (message.type === 'hello') { if (message.cursor) wearCursor(viewer, message.cursor); }
+    };
+    // What was pressed before the pipe was there goes now.
+    flush(viewer);
+  }
+
+  function say2(viewer, message) {
+    if (!viewer.port) return false;
+    try { viewer.port.postMessage(message); return true; } catch (error) { return false; }
+  }
+
+  function dropViewer(id) {
+    var viewer = viewers[id];
+    if (!viewer) return;
+    delete viewers[id];
+    if (viewer.port) { try { viewer.port.close(); } catch (error) { /* already closed */ } viewer.port = null; }
+    if (viewer.stage.parentNode) viewer.stage.parentNode.removeChild(viewer.stage);
+  }
+
+  function resize(viewer, width, height) {
+    if (viewer.width === width && viewer.height === height) return;
+    viewer.width = width;
+    viewer.height = height;
+    viewer.canvas.width = width;
+    viewer.canvas.height = height;
+    layout(viewer);
+  }
+
+  function layout(viewer) {
+    var canvas = viewer.canvas;
+    var stage = viewer.stage;
+    stage.classList.toggle('fit', state.zoom !== 'real');
+    stage.classList.toggle('viewonly', viewer.viewOnly);
+    if (!viewer.width) return;
+    var roomWidth = stage.clientWidth;
+    var roomHeight = stage.clientHeight;
+    // A little dark around the screen — unless the screen has to be shrunk to fit, when every pixel of room is its.
+    var gap = 14;
+    var size = fitSize(viewer.width, viewer.height, roomWidth - gap * 2, roomHeight - gap * 2, state.zoom);
+    var edge = false;
+    if (state.zoom === 'fit' && size.width < viewer.width) {
+      size = fitSize(viewer.width, viewer.height, roomWidth, roomHeight, 'fit');
+      edge = true;
+    } else if (state.zoom === 'real') {
+      edge = viewer.width >= roomWidth || viewer.height >= roomHeight;
+    }
+    stage.classList.toggle('edge', edge);
+    canvas.style.width = size.width + 'px';
+    canvas.style.height = size.height + 'px';
+    // Shrunk, it is smoothed; enlarged a lot, its pixels are left as pixels, which is what text wants.
+    canvas.style.imageRendering = size.width >= viewer.width * 2 ? 'pixelated' : 'auto';
+  }
+
+  function inFront(viewer) {
+    return showing && state.picked === viewer.id;
+  }
+
+  /** The picture was drawn: say so, which is what asks for the next one. Not while nobody is looking. */
+  function settle(viewer) {
+    if (!viewer.owed || !inFront(viewer)) return;
+    var seq = viewer.owed;
+    viewer.owed = 0;
+    say2(viewer, ['d', seq]);
+  }
+
+  function draw(viewer, frame) {
+    resize(viewer, frame.width, frame.height);
+    var ctx = viewer.ctx;
+    var rects = frame.rects || [];
+    for (var i = 0; i < rects.length; i += 1) {
+      var rect = rects[i];
+      if (rect.copy) {
+        ctx.drawImage(viewer.canvas, rect.copy.x, rect.copy.y, rect.width, rect.height, rect.x, rect.y, rect.width, rect.height);
+      } else if (rect.data) {
+        var bytes = rect.data;
+        if (bytes.byteLength !== rect.width * rect.height * 4) continue;
+        ctx.putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength), rect.width, rect.height), rect.x, rect.y);
+      }
+    }
+    viewer.frames += 1;
+    viewer.owed = frame.seq;
+    viewer.seq = frame.seq;
+    viewer.heard = Date.now();
+    if (!viewer.drawn && rects.length) {
+      // The first picture: the page stops saying "connecting" and shows it.
+      viewer.drawn = true;
+      if (state.picked === viewer.id) { drawBody(); return; }
+    }
+    settle(viewer);
+  }
+
+  var DOT_CURSOR = (function () {
+    var dot = document.createElement('canvas');
+    dot.width = 7;
+    dot.height = 7;
+    var ctx = dot.getContext('2d');
+    ctx.fillStyle = '#000';
+    ctx.fillRect(1, 1, 5, 5);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(2, 2, 3, 3);
+    return 'url(' + dot.toDataURL('image/png') + ') 3 3, crosshair';
+  })();
+
+  /** The other computer's pointer, worn by this one while it is over that screen. */
+  function wearCursor(viewer, cursor) {
+    if (!cursor) return;
+    if (!cursor.data || !cursor.width || !cursor.height) {
+      // A server with no pointer of its own to show still has one: a dot, so the pointer is never lost over its screen.
+      viewer.cursor = DOT_CURSOR;
+    } else {
+      var shape = document.createElement('canvas');
+      shape.width = cursor.width;
+      shape.height = cursor.height;
+      var bytes = cursor.data;
+      if (bytes.byteLength !== cursor.width * cursor.height * 4) return;
+      shape.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength), cursor.width, cursor.height), 0, 0);
+      var hotX = Math.max(0, Math.min(cursor.width - 1, cursor.x | 0));
+      var hotY = Math.max(0, Math.min(cursor.height - 1, cursor.y | 0));
+      viewer.cursor = 'url(' + shape.toDataURL('image/png') + ') ' + hotX + ' ' + hotY + ', default';
+    }
+    if (!viewer.viewOnly) viewer.canvas.style.cursor = viewer.cursor;
+  }
+
+  // ── what is sent back ────────────────────────────────────────────────────
+  function flush(viewer) {
+    viewer.moveWaiting = false;
+    if (!viewer.queue.length || !viewer.port) return;
+    // Posted, not asked: nothing here waits for an answer, so a key is on its way the moment it is pressed.
+    var events = viewer.queue;
+    viewer.queue = [];
+    if (!say2(viewer, ['i', events])) viewer.queue = [];
+  }
+
+  function sendPointer(viewer, now) {
+    var last = viewer.queue[viewer.queue.length - 1];
+    // A pointer that only moved replaces the move before it: where it is now is all the other side needs.
+    if (last && last[0] === 'p' && last[3] === viewer.mask) viewer.queue[viewer.queue.length - 1] = ['p', viewer.at.x, viewer.at.y, viewer.mask];
+    else viewer.queue.push(['p', viewer.at.x, viewer.at.y, viewer.mask]);
+    if (now) return flush(viewer);
+    if (viewer.moveWaiting) return;
+    viewer.moveWaiting = true;
+    requestAnimationFrame(function () { flush(viewer); });
+  }
+
+  function sendKey(viewer, keysym, down, code) {
+    viewer.queue.push(['k', keysym, down ? 1 : 0, code || '']);
+    flush(viewer);
+  }
+
+  /** Keys pressed together and let go in the opposite order: the ones this computer would keep for itself. */
+  function sendCombo(viewer, keysyms) {
+    var i;
+    for (i = 0; i < keysyms.length; i += 1) viewer.queue.push(['k', keysyms[i], 1, '']);
+    for (i = keysyms.length - 1; i >= 0; i -= 1) viewer.queue.push(['k', keysyms[i], 0, '']);
+    flush(viewer);
+  }
+
+  /** A modifier held down from the menu until it is pressed again: for what two hands cannot reach, or this computer would take. */
+  function toggleHeld(viewer, keysym) {
+    if (viewer.held[keysym]) delete viewer.held[keysym];
+    else viewer.held[keysym] = true;
+    sendKey(viewer, keysym, Boolean(viewer.held[keysym]), '');
+    drawHead();
+  }
+
+  function releaseAll(viewer) {
+    var codes = Object.keys(viewer.pressed);
+    for (var i = 0; i < codes.length; i += 1) viewer.queue.push(['k', viewer.pressed[codes[i]], 0, codes[i]]);
+    viewer.pressed = {};
+    if (viewer.mask) {
+      viewer.mask = 0;
+      viewer.queue.push(['p', viewer.at.x, viewer.at.y, 0]);
+    }
+    if (viewer.queue.length) flush(viewer);
+  }
+
+  function wire(viewer) {
+    var canvas = viewer.canvas;
+    var stage = viewer.stage;
+    function place(event) {
+      viewer.at = screenPoint(event.clientX, event.clientY, canvas.getBoundingClientRect(), viewer.width, viewer.height);
+    }
+    canvas.addEventListener('pointerdown', function (event) {
+      var entering = document.activeElement !== stage;
+      stage.focus({ preventScroll: true });
+      closeMenu();
+      if (viewer.viewOnly) return;
+      event.preventDefault();
+      // Clicked into from somewhere else: with the clipboard shared, what was copied here is there to paste.
+      if (entering) call('paste', { id: viewer.id, how: 'sync' });
+      try { canvas.setPointerCapture(event.pointerId); } catch (error) { /* a pointer that is already gone */ }
+      place(event);
+      viewer.mask = buttonMask(event.buttons);
+      sendPointer(viewer, true);
+    });
+    canvas.addEventListener('pointermove', function (event) {
+      if (viewer.viewOnly) return;
+      place(event);
+      viewer.mask = buttonMask(event.buttons);
+      sendPointer(viewer, false);
+    });
+    canvas.addEventListener('pointerup', function (event) {
+      if (viewer.viewOnly) return;
+      place(event);
+      viewer.mask = buttonMask(event.buttons);
+      sendPointer(viewer, true);
+    });
+    canvas.addEventListener('pointercancel', function () { releaseAll(viewer); });
+    canvas.addEventListener('contextmenu', function (event) { event.preventDefault(); });
+    canvas.addEventListener('wheel', function (event) {
+      if (viewer.viewOnly) return;
+      event.preventDefault();
+      place(event);
+      // A wheel is two buttons to the protocol, clicked once a notch.
+      var y = wheelSteps(viewer.wheelY, event.deltaY, event.deltaMode);
+      var x = wheelSteps(viewer.wheelX, event.deltaX, event.deltaMode);
+      viewer.wheelY = y.left;
+      viewer.wheelX = x.left;
+      var n;
+      for (n = 0; n < Math.abs(y.steps); n += 1) viewer.queue.push(['p', viewer.at.x, viewer.at.y, viewer.mask | (y.steps < 0 ? 8 : 16)], ['p', viewer.at.x, viewer.at.y, viewer.mask]);
+      for (n = 0; n < Math.abs(x.steps); n += 1) viewer.queue.push(['p', viewer.at.x, viewer.at.y, viewer.mask | (x.steps < 0 ? 32 : 64)], ['p', viewer.at.x, viewer.at.y, viewer.mask]);
+      if (y.steps || x.steps) flush(viewer);
+    }, { passive: false });
+
+    stage.addEventListener('keydown', function (event) {
+      if (viewer.viewOnly || state.form) return;
+      event.preventDefault();
+      event.stopPropagation();
+      var action = keyAction(event, MAC);
+      if (!action) return;
+      if (action.dropAlt) {
+        ['AltLeft', 'AltRight'].forEach(function (code) {
+          if (viewer.pressed[code]) { viewer.queue.push(['k', viewer.pressed[code], 0, code]); delete viewer.pressed[code]; }
+        });
+      }
+      viewer.pressed[event.code || event.key] = action.keysym;
+      // A character Option made is that character and no key's: sent with no key named, so it is typed as itself.
+      sendKey(viewer, action.keysym, true, action.dropAlt ? '' : event.code);
+    });
+    stage.addEventListener('keyup', function (event) {
+      if (viewer.viewOnly || state.form) return;
+      event.preventDefault();
+      var code = event.code || event.key;
+      var keysym = viewer.pressed[code];
+      if (keysym) {
+        delete viewer.pressed[code];
+        sendKey(viewer, keysym, false, event.code);
+      }
+      // A Mac never says a key came up if Command was down when it did, so Command coming up lets go of everything.
+      if (event.key === 'Meta') releaseAll(viewer);
+    });
+    stage.addEventListener('blur', function () { releaseAll(viewer); });
+  }
+
+  // ── drawing the page ─────────────────────────────────────────────────────
+  var STATE_WORDS = { off: 'Not connected', connecting: 'Connecting…', connected: 'Connected', failed: 'Could not connect' };
+  var MAX_RETRIES = 3;
+  var CTRL = 0xffe3, ALT = 0xffe9, SHIFT = 0xffe1, SUPER = 0xffeb;
+  var HELD_NAMES = {};
+  HELD_NAMES[CTRL] = 'Ctrl';
+  HELD_NAMES[ALT] = 'Alt';
+  HELD_NAMES[SHIFT] = 'Shift';
+  HELD_NAMES[SUPER] = 'Super';
+  var KEY_MENU = [
+    ['Ctrl + Alt + Delete', [CTRL, ALT, 0xffff]],
+    ['Super (Windows / Command)', [SUPER]],
+    ['Super + Tab', [SUPER, 0xff09]],
+    ['Alt + Tab', [ALT, 0xff09]],
+    ['Alt + F4', [ALT, 0xffc1]],
+    ['Super + L · lock', [SUPER, 0x6c]],
+    ['Super + D · desktop', [SUPER, 0x64]],
+    ['Ctrl + Shift + Escape', [CTRL, SHIFT, 0xff1b]],
+    ['Ctrl + Alt + T · terminal', [CTRL, ALT, 0x74]],
+    ['Escape', [0xff1b]],
+    ['Print Screen', [0xff61]]
+  ];
+
+  function glyph(computer) {
+    var node = el('span', 'glyph ' + computer.state);
+    node.appendChild(icon(ICON.screen));
+    node.appendChild(el('span', 'dot'));
+    return node;
+  }
+
+  function drawNav() {
+    var nav = $('nav');
+    nav.textContent = '';
+    $('app').classList.toggle('wide', state.wide);
+    $('findbox').hidden = state.computers.length < 6;
+    if (!state.loaded) return;
+    if (!state.computers.length) {
+      nav.appendChild(el('div', 'sec', 'No computers yet'));
+      return;
+    }
+    var shown = state.computers.filter(function (computer) { return matches(computer, state.find); });
+    var live = shown.filter(function (computer) { return computer.state === 'connected' || computer.state === 'connecting'; });
+    var rest = shown.filter(function (computer) { return live.indexOf(computer) < 0; });
+    function rows(title, list) {
+      if (!list.length) return;
+      nav.appendChild(el('div', 'sec', title));
+      list.forEach(function (computer) {
+        var row = el('button', 'nav' + (computer.id === state.picked ? ' on' : ''));
+        row.appendChild(glyph(computer));
+        var label = el('span', 'lb');
+        label.appendChild(el('b', null, computer.name));
+        // One nobody has named is called by its address: said once, with what it is underneath instead of twice.
+        if (computer.name === computer.host) label.appendChild(el('span', null, protocolName(computer.protocol) + ' · not named yet'));
+        else label.appendChild(el('span', 'mono', addressOf(computer)));
+        row.appendChild(label);
+        row.title = STATE_WORDS[computer.state] || '';
+        row.addEventListener('click', function () { pick(computer.id); });
+        row.addEventListener('dblclick', function () { if (computer.state === 'off' || computer.state === 'failed') connect(computer.id); });
+        nav.appendChild(row);
+      });
+    }
+    rows('Connected', live);
+    rows(live.length ? 'Others' : 'Computers', rest);
+    if (!shown.length) nav.appendChild(el('div', 'sec', 'Nothing matches'));
+  }
+
+  function drawHead() {
+    var head = $('head');
+    head.textContent = '';
+    var computer = byId(state.picked);
+    head.appendChild(button('ib' + (state.wide ? '' : ' on'), '', ICON.side, function () {
+      state.wide = !state.wide;
+      remember();
+      drawNav();
+      drawHead();
+    }, state.wide ? 'Show the computers' : 'Hide the computers'));
+    if (!computer) {
+      head.appendChild(el('h1', null, 'Remote Control'));
+      return;
+    }
+    head.appendChild(button('ib', '', ICON.back, function () { pick(null); }, 'All computers'));
+    head.appendChild(nameBox(computer));
+    head.appendChild(el('span', 'chip ' + computer.protocol, computer.protocol === 'rdp' ? 'RDP' : 'VNC'));
+    if (computer.viewOnly) head.appendChild(el('span', 'chip warn', 'View only'));
+    var viewer = viewers[computer.id];
+    if (computer.state === 'connected' && computer.width) {
+      head.appendChild(el('span', 'chip', computer.width + '×' + computer.height));
+      var fps = el('span', 'chip', '');
+      fps.id = 'fps';
+      fps.hidden = true;
+      head.appendChild(fps);
+    } else {
+      head.appendChild(el('span', 'sub mono', addressOf(computer)));
+    }
+    if (viewer) {
+      Object.keys(viewer.held).forEach(function (keysym) {
+        var name = HELD_NAMES[keysym] || 'Key';
+        var chip = el('span', 'chip held', name + ' held');
+        chip.title = 'Click to let go of ' + name;
+        chip.addEventListener('click', function () { toggleHeld(viewer, Number(keysym)); viewer.stage.focus({ preventScroll: true }); });
+        head.appendChild(chip);
+      });
+    }
+    head.appendChild(el('span', 'spacer'));
+    if (computer.state === 'connected') {
+      var seg = el('span', 'seg');
+      [['fit', 'Fit', 'Never larger than it is'], ['fill', 'Fill', 'As large as there is room'], ['real', '100%', 'Pixel for pixel, scrolling if it has to']].forEach(function (mode) {
+        var b = el('button', state.zoom === mode[0] ? 'on' : '', mode[1]);
+        b.title = mode[2];
+        b.addEventListener('click', function () {
+          state.zoom = mode[0];
+          remember();
+          drawHead();
+          if (viewer) { layout(viewer); viewer.stage.focus({ preventScroll: true }); }
+        });
+        seg.appendChild(b);
+      });
+      head.appendChild(seg);
+      head.appendChild(el('span', 'sep'));
+      if (!computer.viewOnly) {
+        head.appendChild(button('btn quiet' + (state.menu && state.menu.kind === 'keys' ? ' on' : ''), 'Keys', ICON.keys, function (event) { openMenu('keys', event.currentTarget); }, 'Keys this computer would keep for itself'));
+        head.appendChild(button('btn quiet' + (state.menu && state.menu.kind === 'clipboard' ? ' on' : ''), 'Clipboard', ICON.clip, function (event) { openMenu('clipboard', event.currentTarget); }, 'Send what is on this computer’s clipboard'));
+      }
+      head.appendChild(button('btn danger', 'Disconnect', ICON.close, function () { disconnect(computer.id); }));
+    } else if (computer.state !== 'connecting') {
+      head.appendChild(button('ib', '', ICON.edit, function () { openForm(computer); }, 'Edit'));
+      head.appendChild(button('ib', '', ICON.trash, function () { removeComputer(computer); }, 'Remove'));
+    }
+  }
+
+  /**
+   * The computer's name, which is also where it is changed: click it and type.
+   * Connected or not — naming one should not cost the connection to it.
+   */
+  function nameBox(computer) {
+    if (state.naming !== computer.id) {
+      var title = el('h1', 'name', computer.name);
+      title.title = 'Click to rename';
+      title.tabIndex = 0;
+      var start = function () { state.naming = computer.id; drawHead(); };
+      title.addEventListener('click', start);
+      title.addEventListener('keydown', function (event) { if (event.key === 'Enter' || event.key === 'F2') { event.preventDefault(); start(); } });
+      return title;
+    }
+    var input = textInput(computer.name === computer.host ? '' : computer.name, 'Name this computer');
+    input.className = 'rename';
+    input.maxLength = 120;
+    var done = false;
+    var finish = function (save) {
+      if (done) return;
+      done = true;
+      state.naming = null;
+      var name = input.value.trim();
+      if (!save || name === computer.name || (!name && computer.name === computer.host)) return drawHead();
+      call('options', { id: computer.id, name: name }).then(function (answer) {
+        if (answer.ok) update(answer.computer);
+        else { host.emit('notify', { text: answer.error || 'That name could not be saved.', kind: 'bad' }); drawHead(); }
+      });
+    };
+    input.addEventListener('keydown', function (event) {
+      event.stopPropagation();
+      if (event.key === 'Enter') { event.preventDefault(); finish(true); }
+      if (event.key === 'Escape') { event.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', function () { finish(true); });
+    setTimeout(function () { input.focus(); input.select(); }, 0);
+    return input;
+  }
+
+  function page(cls, children) {
+    var node = el('div', 'page ' + cls);
+    children.forEach(function (child) { if (child) node.appendChild(child); });
+    return node;
+  }
+  function hero(kind) {
+    var node = el('div', 'hero' + (kind ? ' ' + kind : ''));
+    node.appendChild(icon(kind === 'bad' ? ICON.alert : ICON.screen));
+    return node;
+  }
+
+  function howTo() {
+    var how = document.createElement('details');
+    how.className = 'how';
+    var summary = document.createElement('summary');
+    summary.appendChild(icon(ICON.help));
+    summary.appendChild(document.createTextNode('What the other computer needs switched on'));
+    how.appendChild(summary);
+    [
+      ['Linux', 'GNOME: Settings → System → Remote Desktop → Desktop Sharing, with a user name and password. That is Remote Desktop (RDP), port 3389. KDE: Krfb, which is VNC.'],
+      ['Windows', 'Settings → System → Remote Desktop, and sign in with a Windows account. That is Remote Desktop (RDP). Home editions need a VNC server instead — TightVNC or UltraVNC.'],
+      ['Mac', 'System Settings → General → Sharing → Screen Sharing. That is VNC; sign in with that Mac’s user name and password.']
+    ].forEach(function (line) {
+      var row = el('div', 'line');
+      row.appendChild(el('b', null, line[0]));
+      row.appendChild(el('span', null, line[1]));
+      how.appendChild(row);
+    });
+    return how;
+  }
+
+  function drawHome(body) {
+    var home = el('div', 'home');
+    var top = el('div', 'top');
+    top.appendChild(el('h2', null, state.computers.length ? 'Your computers' : 'Control another computer on your network'));
+    top.appendChild(el('p', null, state.computers.length ? 'Pick one to see its screen and use it from here.' : 'Its screen opens in this tab, and your mouse and keyboard become its mouse and keyboard.'));
+    home.appendChild(top);
+    var grid = el('div', 'grid');
+    var now = Date.now();
+    state.computers.filter(function (computer) { return matches(computer, state.find); }).forEach(function (computer) {
+      var card = el('button', 'card-pc');
+      var row1 = el('div', 'row1');
+      row1.appendChild(glyph(computer));
+      var names = el('div', 'names');
+      names.appendChild(el('b', null, computer.name));
+      names.appendChild(computer.name === computer.host ? el('span', 'addr', 'Not named yet') : el('span', 'addr mono', addressOf(computer)));
+      row1.appendChild(names);
+      card.appendChild(row1);
+      var row2 = el('div', 'row2');
+      row2.appendChild(el('span', 'chip ' + computer.protocol, computer.protocol === 'rdp' ? 'RDP' : 'VNC'));
+      row2.appendChild(el('span', null, computer.state === 'connected' ? 'Connected' : computer.state === 'connecting' ? 'Connecting…' : ago(computer.lastUsed, now)));
+      var go = el('span', 'go', computer.state === 'connected' ? 'Open' : 'Connect');
+      go.appendChild(icon(ICON.arrow));
+      row2.appendChild(go);
+      card.appendChild(row2);
+      card.addEventListener('click', function () {
+        if (computer.state === 'off' || computer.state === 'failed') connect(computer.id);
+        else pick(computer.id);
+      });
+      grid.appendChild(card);
+    });
+    var add = el('button', 'card-pc add');
+    add.appendChild(icon(ICON.plus));
+    add.appendChild(el('span', null, 'Add a computer'));
+    add.addEventListener('click', function () { openForm(null); });
+    grid.appendChild(add);
+    home.appendChild(grid);
+    home.appendChild(howTo());
+    var wrap = el('div', 'page');
+    wrap.appendChild(home);
+    body.appendChild(wrap);
+  }
+
+  function drawBody() {
+    var body = $('body');
+    var computer = byId(state.picked);
+    var retry = computer ? retries[computer.id] : null;
+    var viewer = computer && (computer.state === 'connected' || retry) ? viewers[computer.id] : null;
+    // Only once there is a picture: until then the page says what it is waiting for rather than showing a black box.
+    var show = viewer && viewer.drawn ? viewer : null;
+    // A screen that is up stays in the page while another is looked at: taking a canvas out and putting it back is free, drawing it again is not.
+    Array.prototype.slice.call(body.children).forEach(function (child) {
+      if (!show || child !== show.stage) body.removeChild(child);
+    });
+    if (show) {
+      // While it is being reconnected, what was last on its screen stays, dimmed, rather than the page going blank.
+      var lost = computer.state !== 'connected';
+      show.viewOnly = computer.viewOnly || lost;
+      if (!show.stage.parentNode) body.appendChild(show.stage);
+      show.stage.classList.toggle('lost', lost);
+      var note = show.stage.querySelector('.lostnote');
+      if (note) show.stage.removeChild(note);
+      if (lost) {
+        note = el('div', 'lostnote');
+        note.appendChild(el('div', 'spin'));
+        note.appendChild(el('b', null, 'The connection dropped'));
+        note.appendChild(el('span', null, 'Reconnecting — try ' + retry.n + ' of ' + MAX_RETRIES));
+        note.appendChild(button('btn', 'Stop', null, function () { stopRetry(computer.id); dropViewer(computer.id); disconnect(computer.id); }));
+        show.stage.appendChild(note);
+      }
+      layout(show);
+      show.canvas.style.cursor = show.viewOnly ? '' : show.cursor || 'default';
+      settle(show);
+      if (!state.form && !lost && !state.naming) show.stage.focus({ preventScroll: true });
+      drawToast();
+      return;
+    }
+    if (!state.loaded) {
+      body.appendChild(page('mid', [el('div', 'spin')]));
+      return;
+    }
+    if (!computer) return drawHome(body);
+    if (computer.state === 'connecting' || computer.state === 'connected' || retry) {
+      var stop = el('div', 'acts');
+      stop.appendChild(button('btn', 'Stop', null, function () { disconnect(computer.id); }));
+      body.appendChild(page('mid', [
+        hero(''), el('h2', null, computer.name),
+        el('p', null, retry ? 'Reconnecting — try ' + retry.n + ' of ' + MAX_RETRIES + '…' : computer.state === 'connected' ? 'Waiting for its screen…' : 'Connecting over ' + protocolName(computer.protocol) + '…'),
+        el('div', 'spin'), stop
+      ]));
+      return;
+    }
+    var failed = computer.state === 'failed' && computer.error;
+    var facts = el('div', 'facts');
+    facts.appendChild(el('span', 'chip ' + computer.protocol, protocolName(computer.protocol)));
+    facts.appendChild(el('span', 'chip mono', addressOf(computer)));
+    if (computer.username) facts.appendChild(el('span', 'chip', computer.username));
+    if (computer.viewOnly) facts.appendChild(el('span', 'chip warn', 'View only'));
+    var acts = el('div', 'acts');
+    acts.appendChild(button('btn primary big', failed ? 'Try again' : 'Connect', failed ? ICON.again : ICON.arrow, function () { connect(computer.id); }));
+    acts.appendChild(button('btn big', 'Edit', ICON.edit, function () { openForm(computer); }));
+    body.appendChild(page('mid', [
+      hero(failed ? 'bad' : ''),
+      el('h2', null, computer.name),
+      facts,
+      failed ? el('p', 'bad', computer.error) : el('p', null, computer.viewOnly ? 'Saved as view only: you will see its screen, and nothing you do here will reach it.' : computer.lastUsed ? 'Last connected ' + ago(computer.lastUsed, Date.now()).toLowerCase() + '.' : 'Connect to see its screen and control it from here.'),
+      acts
+    ]));
+  }
+
+  function drawToast() {
+    var body = $('body');
+    var old = body.querySelector('.toast');
+    if (old) old.parentNode.removeChild(old);
+    var toast = state.toast;
+    if (!toast || toast.id !== state.picked) return;
+    var node = el('div', 'toast');
+    node.appendChild(el('span', null, toast.text));
+    if (toast.copy) {
+      node.appendChild(button('btn primary', 'Copy here', null, function () {
+        host.emit('copy', { text: toast.copy });
+        state.toast = null;
+        drawToast();
+      }));
+    }
+    node.appendChild(button('ib', '', ICON.close, function () { state.toast = null; drawToast(); }, 'Dismiss'));
+    body.appendChild(node);
+  }
+
+  function say(id, text, copy) {
+    var toast = { id: id, text: text, copy: copy || '' };
+    state.toast = toast;
+    drawToast();
+    setTimeout(function () { if (state.toast === toast) { state.toast = null; drawToast(); } }, copy ? 12000 : 3200);
+  }
+
+  /** While somebody else is on this computer's screen, that is said above everything, with the way to end it. */
+  function drawOnAir() {
+    var bar = $('onair');
+    bar.textContent = '';
+    var live = state.hosting && state.hosting.state === 'connected';
+    bar.hidden = !live;
+    if (!live) return;
+    bar.appendChild(el('span', null, 'Somebody is seeing and controlling this computer'));
+    bar.appendChild(button('btn', 'Stop', null, function () { call('share', { leave: true }); }));
+  }
+
+  function render() {
+    drawOnAir();
+    drawNav();
+    drawHead();
+    drawBody();
+    drawOver();
+  }
+
+  // ── menus ────────────────────────────────────────────────────────────────
+  function closeMenu() {
+    if (!state.menu) return;
+    state.menu = null;
+    drawHead();
+    drawOver();
+  }
+
+  function openMenu(kind, anchor) {
+    if (state.menu && state.menu.kind === kind) return closeMenu();
+    var box = anchor.getBoundingClientRect();
+    var app = $('app').getBoundingClientRect();
+    state.menu = { kind: kind, right: Math.max(8, app.right - box.right), top: box.bottom - app.top + 5 };
+    drawHead();
+    drawOver();
+  }
+
+  function drawMenu(over) {
+    var viewer = viewers[state.picked];
+    var computer = byId(state.picked);
+    if (!state.menu || !viewer || !computer) return;
+    var menu = el('div', 'menu');
+    menu.style.right = state.menu.right + 'px';
+    menu.style.top = state.menu.top + 'px';
+    function item(label, act, opts) {
+      var b = el('button');
+      if (opts && opts.tick !== undefined) {
+        var tick = el('span', 'tick');
+        if (opts.tick) tick.appendChild(icon(ICON.check));
+        b.appendChild(tick);
+      }
+      b.appendChild(document.createTextNode(label));
+      b.addEventListener('click', function () {
+        if (!opts || !opts.stay) closeMenu();
+        act();
+        viewer.stage.focus({ preventScroll: true });
+      });
+      menu.appendChild(b);
+    }
+    if (state.menu.kind === 'keys') {
+      menu.appendChild(el('div', 'cap', 'Send'));
+      KEY_MENU.forEach(function (entry) { item(entry[0], function () { sendCombo(viewer, entry[1]); }); });
+      menu.appendChild(el('div', 'sep'));
+      menu.appendChild(el('div', 'cap', 'Hold down'));
+      [CTRL, ALT, SHIFT, SUPER].forEach(function (keysym) {
+        item(HELD_NAMES[keysym], function () { toggleHeld(viewer, keysym); drawOver(); }, { tick: Boolean(viewer.held[keysym]), stay: true });
+      });
+    } else {
+      item('Put this computer’s clipboard on that one', function () { paste(viewer.id, 'clipboard'); });
+      item('Type this computer’s clipboard there', function () { paste(viewer.id, 'type'); });
+      menu.appendChild(el('div', 'sep'));
+      item('Share the clipboard both ways', function () {
+        call('options', { id: computer.id, shareClipboard: !computer.shareClipboard }).then(function (answer) {
+          if (answer.ok) update(answer.computer);
+        });
+      }, { tick: computer.shareClipboard });
+      menu.appendChild(el('div', 'note', computer.protocol === 'vnc'
+        ? 'Shared, what you copy on either computer can be pasted on the other. It crosses the network unencrypted, like the rest of a VNC connection.'
+        : 'Shared, what you copy on either computer can be pasted on the other. Text only.'));
+    }
+    over.appendChild(menu);
+  }
+
+  function paste(id, how) {
+    call('paste', { id: id, how: how }).then(function (answer) {
+      if (!answer.ok) return host.emit('notify', { text: answer.error || 'That could not be sent.', kind: 'bad' });
+      say(id, how === 'type' ? 'Typed ' + answer.length + ' characters there.' : 'Its clipboard now has your text — paste it there.');
+    });
+  }
+
+  // ── forms ────────────────────────────────────────────────────────────────
+  function field(label, input, note) {
+    var wrap = el('label', 'field');
+    wrap.appendChild(el('span', null, label));
+    wrap.appendChild(input);
+    var small = el('small', null, note || '');
+    small.hidden = !note;
+    wrap.appendChild(small);
+    return wrap;
+  }
+  function textInput(value, placeholder, secret) {
+    var input = document.createElement('input');
+    input.type = secret ? 'password' : 'text';
+    input.value = value || '';
+    input.placeholder = placeholder || '';
+    input.spellcheck = false;
+    input.autocomplete = 'off';
+    return input;
+  }
+  function checkbox(label, on, note) {
+    var wrap = el('label', 'check');
+    var input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = Boolean(on);
+    wrap.appendChild(input);
+    var words = el('span', null, label);
+    if (note) words.appendChild(el('small', null, note));
+    wrap.appendChild(words);
+    return { wrap: wrap, input: input };
+  }
+
+  function openForm(computer) {
+    state.form = { kind: 'computer', computer: computer, error: '', busy: false };
+    state.menu = null;
+    drawOver();
+  }
+
+  function closeForm() {
+    state.form = null;
+    drawOver();
+    var viewer = viewers[state.picked];
+    if (viewer && viewer.stage.parentNode) viewer.stage.focus({ preventScroll: true });
+  }
+
+  function drawComputerForm(card, form) {
+    var computer = form.computer;
+    var protocol = computer ? computer.protocol : 'rdp';
+    var chosen = Boolean(computer);
+    card.appendChild(el('h2', null, computer ? 'Edit ' + computer.name : 'Add a computer'));
+    card.appendChild(el('p', 'lead', 'A computer on your internal network that shares its screen.'));
+    var seg = el('div', 'seg wide');
+    var rdpButton = el('button', null, 'Remote Desktop (RDP)');
+    var vncButton = el('button', null, 'VNC');
+    rdpButton.type = 'button';
+    vncButton.type = 'button';
+    seg.appendChild(rdpButton);
+    seg.appendChild(vncButton);
+    card.appendChild(seg);
+    var name = textInput(computer && computer.name, 'Studio');
+    var hostInput = textInput(computer && computer.host, '192.168.1.20 or studio.local');
+    var port = textInput(computer && computer.port !== usualPort(computer.protocol) ? String(computer.port) : '', '');
+    var user = textInput(computer && computer.username, '');
+    var pass = textInput('', '', true);
+    var viewOnly = checkbox('View only', computer && computer.viewOnly, 'See its screen, and send it nothing.');
+    var forget = computer && computer.hasPassword ? checkbox('Forget the saved password', false) : null;
+    card.appendChild(field('Name', name));
+    var two = el('div', 'two');
+    two.appendChild(field('Address', hostInput));
+    two.appendChild(field('Port', port));
+    card.appendChild(two);
+    var userField = field('User name', user, ' ');
+    var passField = field('Password', pass, 'Kept in this computer’s keychain, never shown again.');
+    card.appendChild(userField);
+    card.appendChild(passField);
+    card.appendChild(viewOnly.wrap);
+    if (forget) card.appendChild(forget.wrap);
+    function wear() {
+      rdpButton.className = protocol === 'rdp' ? 'on' : '';
+      vncButton.className = protocol === 'vnc' ? 'on' : '';
+      port.placeholder = String(usualPort(protocol));
+      user.placeholder = protocol === 'rdp' ? 'An account on that computer' : 'Only for a Mac’s own accounts';
+      pass.placeholder = computer && computer.hasPassword ? 'Saved — type to change it' : 'Asked when connecting if left empty';
+      userField.querySelector('small').textContent = protocol === 'rdp' ? 'The one set under Remote Desktop there. A Windows domain account is written DOMAIN\\user.' : 'A Mac signs you in with one of its accounts. Leave it empty for a VNC password.';
+    }
+    rdpButton.addEventListener('click', function () { protocol = 'rdp'; chosen = true; wear(); });
+    vncButton.addEventListener('click', function () { protocol = 'vnc'; chosen = true; wear(); });
+    // An address that names its protocol chooses it, until somebody chooses otherwise.
+    function guess() {
+      if (chosen) return;
+      var guessed = guessProtocol(hostInput.value, port.value);
+      if (guessed && guessed !== protocol) { protocol = guessed; wear(); }
+    }
+    hostInput.addEventListener('input', guess);
+    port.addEventListener('input', guess);
+    wear();
+    var error = el('div', 'err', form.error);
+    error.hidden = !form.error;
+    card.appendChild(error);
+    var foot = el('div', 'foot');
+    function save(thenConnect) {
+      if (form.busy) return;
+      form.busy = true;
+      call('save', {
+        computer: {
+          id: computer ? computer.id : undefined, protocol: protocol, name: name.value, host: hostInput.value, port: port.value,
+          username: user.value, password: pass.value, viewOnly: viewOnly.input.checked,
+          shareClipboard: computer ? computer.shareClipboard : false,
+          forgetPassword: forget ? forget.input.checked : false
+        }
+      }).then(function (answer) {
+        form.busy = false;
+        if (!answer.ok) {
+          error.textContent = answer.error || 'That could not be saved.';
+          error.hidden = false;
+          return;
+        }
+        state.form = null;
+        state.picked = answer.computer.id;
+        remember();
+        load().then(function () { if (thenConnect) connect(answer.computer.id); });
+      });
+    }
+    foot.appendChild(button('btn quiet', 'Cancel', null, closeForm));
+    foot.appendChild(el('span', 'spacer'));
+    var live = computer && computer.state === 'connected';
+    foot.appendChild(button(live ? 'btn primary' : 'btn', 'Save', null, function () { save(false); }));
+    if (!live) foot.appendChild(button('btn primary', 'Save and connect', ICON.arrow, function () { save(true); }));
+    card.appendChild(foot);
+    card.addEventListener('keydown', function (event) {
+      // Enter on a new computer is what the form is for: save it and connect. On one being edited it only saves.
+      if (event.key === 'Enter' && event.target.tagName === 'INPUT') { event.preventDefault(); save(!computer); }
+    });
+    setTimeout(function () { (computer ? name : hostInput).focus(); }, 0);
+  }
+
+  function drawPasswordForm(card, form) {
+    var computer = byId(form.id);
+    var wantsUser = form.needs.indexOf('username') >= 0;
+    card.appendChild(el('h2', null, 'Sign in to ' + (computer ? computer.name : 'that computer')));
+    card.appendChild(el('p', 'lead', form.message || (wantsUser ? 'It asks for a user name and password of that computer.' : 'It asks for its VNC password.')));
+    var user = wantsUser ? textInput(form.username || (computer && computer.username), 'User name on that computer') : null;
+    var pass = textInput('', 'Password', true);
+    var keep = checkbox('Remember it in this computer’s keychain', true);
+    if (user) card.appendChild(field('User name', user));
+    card.appendChild(field('Password', pass));
+    card.appendChild(keep.wrap);
+    var error = el('div', 'err', form.error);
+    error.hidden = !form.error;
+    card.appendChild(error);
+    var foot = el('div', 'foot');
+    function go() {
+      if (!pass.value || (user && !user.value.trim())) return;
+      state.form = null;
+      drawOver();
+      connect(form.id, { username: user ? user.value.trim() : undefined, password: pass.value, remember: keep.input.checked });
+    }
+    foot.appendChild(button('btn quiet', 'Cancel', null, closeForm));
+    foot.appendChild(el('span', 'spacer'));
+    foot.appendChild(button('btn primary', 'Connect', ICON.arrow, go));
+    card.appendChild(foot);
+    card.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); go(); } });
+    setTimeout(function () { (user && !user.value ? user : pass).focus(); }, 0);
+  }
+
+  /** A computer that is not showing the identity it showed before: said plainly, and not connected to until somebody decides. */
+  function drawTrustForm(card, form) {
+    var computer = byId(form.id);
+    card.appendChild(el('h2', null, 'This is not the ' + (computer ? computer.name : 'computer') + ' you connected to before'));
+    card.appendChild(el('p', 'lead', 'It is showing a different identity than the one remembered for it. That happens when a computer is reinstalled or its Remote Desktop is set up again — and also when something else answers in its place. If nothing was changed there, do not go on.'));
+    if (form.fingerprint) {
+      var label = el('div', 'field');
+      label.appendChild(el('span', null, 'The identity it shows now'));
+      card.appendChild(label);
+      card.appendChild(el('div', 'print', form.fingerprint));
+    }
+    var foot = el('div', 'foot');
+    foot.appendChild(button('btn danger', 'Trust it and connect', ICON.shield, function () {
+      state.form = null;
+      drawOver();
+      connect(form.id, null, true);
+    }));
+    foot.appendChild(el('span', 'spacer'));
+    foot.appendChild(button('btn primary', 'Do not connect', null, closeForm));
+    card.appendChild(foot);
+  }
+
+  // ── helping somebody across the internet ──────────────────────────────────
+  function openSupport() {
+    var form = { kind: 'support', error: '', busy: true, signin: false };
+    state.form = form;
+    state.menu = null;
+    drawOver();
+    call('support', { action: 'start' }).then(function (answer) {
+      if (state.form !== form) return;
+      form.busy = false;
+      if (answer.ok) state.support = answer.support;
+      else { form.error = answer.error || 'A session could not be started.'; form.signin = answer.code === 'signin'; }
+      drawOver();
+    });
+  }
+
+  /** The session moved on: somebody joined, their screen is ready, or it ended. */
+  function supportMoved(support) {
+    var before = state.support;
+    state.support = support;
+    var open = state.form && state.form.kind === 'support';
+    if (support && support.state === 'ready' && support.computerId && (!before || before.state !== 'ready')) {
+      // Their screen is a computer in the list now: the dialog has done its work, and the usual connection is made.
+      if (open) state.form = null;
+      return load().then(function () { connect(support.computerId); });
+    }
+    if (open) drawOver();
+    return undefined;
+  }
+
+  function drawSupportForm(card, form) {
+    var support = state.support;
+    card.appendChild(el('h2', null, 'Help somebody remotely'));
+    card.appendChild(el('p', 'lead', 'For a computer that is not on your network. It goes through your company’s server, which carries it and cannot read it.'));
+    var foot = el('div', 'foot');
+    foot.appendChild(button('btn quiet', 'Close', null, closeForm));
+    foot.appendChild(el('span', 'spacer'));
+    if (form.busy) {
+      card.appendChild(el('div', 'spin'));
+    } else if (form.error) {
+      card.appendChild(el('div', 'err', form.error));
+      if (!form.signin) foot.appendChild(button('btn primary', 'Try again', ICON.again, openSupport));
+    } else if (support && support.state === 'ended') {
+      card.appendChild(el('div', 'err', support.error || 'The session ended.'));
+      foot.appendChild(button('btn primary', 'Make a new code', ICON.again, function () { state.support = null; openSupport(); }));
+    } else if (support) {
+      var steps = el('ol', 'steps');
+      ['Send this code to the person you are helping.', 'They open Remote Control, choose Share this computer, and paste it.', 'Their screen opens here by itself.'].forEach(function (step) { steps.appendChild(el('li', null, step)); });
+      card.appendChild(steps);
+      var box = el('div', 'codebox');
+      box.appendChild(el('b', null, support.code));
+      box.appendChild(button('btn primary', 'Copy', ICON.clip, function () { host.emit('copy', { text: support.code }); host.emit('notify', { text: 'Code copied. Send it to the person you are helping.' }); }));
+      card.appendChild(box);
+      var line = el('div', 'waiting');
+      line.appendChild(el('div', 'spin'));
+      line.appendChild(el('span', null, support.state === 'paired' ? 'They joined. Getting their screen…' : 'Waiting for them to paste it. The code is good for 15 minutes, and for one use.'));
+      card.appendChild(line);
+      foot.appendChild(button('btn danger', 'Cancel the session', null, function () { call('support', { action: 'stop' }); closeForm(); }));
+    }
+    card.appendChild(foot);
+  }
+
+  // ── this computer, as the one being reached ───────────────────────────────
+  function openHost() {
+    var form = { kind: 'host', host: null, error: '', busy: false, details: null };
+    state.form = form;
+    state.menu = null;
+    drawOver();
+    call('host').then(function (answer) {
+      if (state.form !== form) return;
+      if (answer.ok) form.host = answer.host;
+      else form.error = answer.error || 'This computer could not be looked at.';
+      drawOver();
+    });
+  }
+
+  /** What to hand the person connecting, as one piece of text to paste into a message. */
+  function shareText(details, address) {
+    return [
+      'Remote Control — ' + (details.protocol === 'rdp' ? 'Remote Desktop (RDP)' : 'VNC'),
+      'Address: ' + address + (details.port === usualPort(details.protocol) ? '' : ':' + details.port),
+      details.username ? 'User name: ' + details.username : '',
+      details.password ? 'Password: ' + details.password : ''
+    ].filter(Boolean).join('\n');
+  }
+
+  function drawHostForm(card, form) {
+    var me = form.host;
+    card.appendChild(el('h2', null, 'Share this computer'));
+    card.appendChild(el('p', 'lead', 'Let somebody see this computer’s screen and control it from theirs.'));
+    if (!me && !form.error) {
+      card.appendChild(el('div', 'spin'));
+      return;
+    }
+    function act(label, cls, path, args, after) {
+      return button(cls, label, path, function () {
+        if (form.busy) return;
+        form.busy = true;
+        form.error = '';
+        drawOver();
+        call('share', args).then(function (answer) {
+          if (state.form !== form) return;
+          form.busy = false;
+          if (answer.refused) return drawOver();
+          if (!answer.ok) form.error = answer.error || 'That could not be done.';
+          else {
+            if (answer.host) form.host = answer.host;
+            form.details = answer.details || null;
+            if (after) after(answer);
+          }
+          drawOver();
+        });
+      });
+    }
+    function recheck() {
+      call('host').then(function (answer) {
+        if (state.form !== form || !answer.ok) return;
+        form.host = answer.host;
+        drawOver();
+      });
+    }
+    if (me) {
+      var row = el('div', 'me');
+      var badge = el('div', 'hero');
+      badge.appendChild(icon(ICON.screen));
+      row.appendChild(badge);
+      var words = el('div');
+      words.appendChild(el('b', null, me.name || 'This computer'));
+      words.appendChild(el('span', null, me.system + (me.addresses.length ? ' · ' + me.addresses[0].address : ' · no network address')));
+      row.appendChild(words);
+      row.appendChild(el('span', 'spacer'));
+      row.appendChild(el('span', 'chip' + (me.sharing ? ' live' : ''), me.sharing ? 'Sharing is on' : 'Sharing is off'));
+      card.appendChild(row);
+
+      var details = form.details;
+      if (details) {
+        // What was just made: shown now, and not kept anywhere by the app.
+        var give = el('div', 'give');
+        give.appendChild(el('div', 'cap', 'Give this to whoever is connecting'));
+        var address = details.addresses[0] || me.name;
+        function line(label, value) {
+          var node = el('div', 'line');
+          node.appendChild(el('span', null, label));
+          node.appendChild(el('b', null, value));
+          node.appendChild(button('ib', '', ICON.clip, function () { host.emit('copy', { text: value }); host.emit('notify', { text: 'Copied ' + label.toLowerCase() + '.' }); }, 'Copy ' + label.toLowerCase()));
+          give.appendChild(node);
+        }
+        line('Address', address + (details.port === usualPort(details.protocol) ? '' : ':' + details.port));
+        line('Connect with', details.protocol === 'rdp' ? 'Remote Desktop (RDP)' : 'VNC');
+        line('User name', details.username);
+        line('Password', details.password);
+        card.appendChild(give);
+        card.appendChild(el('div', 'note', details.answering === false
+          ? 'Sharing was switched on, but nothing is answering on that port yet. A firewall on this computer may be closing it.'
+          : 'The password is shown this once. Turn sharing on again to make a new one.'));
+      } else {
+        var steps = el('ol', 'steps' + (me.steps.length < 2 ? ' one' : ''));
+        me.steps.forEach(function (step) { steps.appendChild(el('li', null, step)); });
+        card.appendChild(steps);
+        if (me.sharing && me.addresses.length) {
+          var where = el('div', 'give');
+          where.appendChild(el('div', 'cap', 'Where to connect'));
+          var at = el('div', 'line');
+          at.appendChild(el('span', null, 'Address'));
+          var shown = me.addresses[0].address + (me.port === usualPort(me.protocol) ? '' : ':' + me.port);
+          at.appendChild(el('b', null, shown));
+          at.appendChild(button('ib', '', ICON.clip, function () { host.emit('copy', { text: shown }); host.emit('notify', { text: 'Copied address.' }); }, 'Copy address'));
+          where.appendChild(at);
+          var how = el('div', 'line');
+          how.appendChild(el('span', null, 'Connect with'));
+          how.appendChild(el('b', null, me.protocol === 'rdp' ? 'Remote Desktop (RDP)' : 'VNC'));
+          how.appendChild(el('span'));
+          where.appendChild(how);
+          card.appendChild(where);
+        }
+        if (me.note) card.appendChild(el('div', 'note', me.note));
+      }
+    }
+    if (me) {
+      // Somebody outside this network: they give a code, and this computer goes out to meet them.
+      card.appendChild(el('div', 'sect', 'Somebody is helping you over the internet?'));
+      var hosting = state.hosting;
+      if (hosting && hosting.state === 'connected') {
+        var on = el('div', 'waiting');
+        on.appendChild(icon(ICON.alert));
+        on.appendChild(el('span', null, 'They are connected: they see this screen and can use the mouse and keyboard.'));
+        card.appendChild(on);
+        card.appendChild(button('btn danger', 'Stop the session', ICON.close, function () { call('share', { leave: true }); }));
+      } else if (hosting && hosting.state === 'waiting') {
+        var wait = el('div', 'waiting');
+        wait.appendChild(el('div', 'spin'));
+        wait.appendChild(el('span', null, 'Waiting for them to connect…'));
+        card.appendChild(wait);
+        card.appendChild(button('btn', 'Cancel', null, function () { call('share', { leave: true }); }));
+      } else {
+        if (hosting && hosting.error) card.appendChild(el('div', 'err', hosting.error));
+        var pasted = textInput('', 'Paste the code they sent you');
+        var go = button('btn primary', 'Let them in', ICON.arrow, function () {
+          if (form.busy || !pasted.value.trim()) return;
+          // Said here, before the app asks whether to let anybody in: a question about a code that is not one would be a question about nothing.
+          if (!/^(st-rc:\/\/)?(https?:\/\/)?[a-z0-9.:-]+\/[a-z0-9]{16}#[a-z0-9]{20}$/i.test(pasted.value.replace(/\s+/g, ''))) {
+            form.error = 'That is not a support code. Paste all of what they sent you — it looks like team.example.com/…#…';
+            return drawOver();
+          }
+          form.busy = true;
+          form.error = '';
+          call('share', { code: pasted.value.trim() }).then(function (answer) {
+            if (state.form !== form) return;
+            form.busy = false;
+            if (answer.refused) return drawOver();
+            if (!answer.ok) form.error = answer.error || 'That code could not be used.';
+            else { if (answer.host) form.host = answer.host; state.hosting = answer.hosting || state.hosting; }
+            drawOver();
+          });
+        });
+        var row = el('div', 'pasterow');
+        row.appendChild(pasted);
+        row.appendChild(go);
+        card.appendChild(row);
+        pasted.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); go.click(); } });
+      }
+    }
+    var error = el('div', 'err', form.error);
+    error.hidden = !form.error;
+    card.appendChild(error);
+    var foot = el('div', 'foot');
+    foot.appendChild(button('btn quiet', 'Close', null, closeForm));
+    foot.appendChild(el('span', 'spacer'));
+    if (form.busy) foot.appendChild(el('div', 'spin'));
+    else if (me && form.details) {
+      var all = shareText(form.details, form.details.addresses[0] || me.name);
+      foot.appendChild(button('btn primary', 'Copy all of it', ICON.clip, function () { host.emit('copy', { text: all }); host.emit('notify', { text: 'Copied. Paste it to whoever is connecting.' }); }));
+    } else if (me && me.can === 'auto') {
+      if (me.sharing || me.enabled) foot.appendChild(act('Stop sharing', 'btn danger', null, { on: false }));
+      foot.appendChild(act(me.sharing ? 'New password' : 'Turn on sharing', me.sharing ? 'btn' : 'btn primary', me.sharing ? ICON.again : ICON.arrow, { on: true }));
+    } else if (me && me.can === 'guided') {
+      foot.appendChild(button('btn', 'Check again', ICON.again, recheck));
+      if (!me.sharing) foot.appendChild(act(me.kind === 'kde' ? 'Open Desktop Sharing' : 'Open Sharing settings', 'btn primary', ICON.arrow, { open: true }));
+    } else if (me) {
+      foot.appendChild(button('btn', 'Check again', ICON.again, recheck));
+    }
+    card.appendChild(foot);
+  }
+
+  function drawOver() {
+    var over = $('over');
+    over.textContent = '';
+    drawMenu(over);
+    var form = state.form;
+    if (!form) return;
+    var veil = el('div', 'veil');
+    var card = el('div', 'card');
+    veil.addEventListener('mousedown', function (event) { if (event.target === veil) closeForm(); });
+    card.addEventListener('keydown', function (event) { if (event.key === 'Escape') closeForm(); });
+    if (form.kind === 'computer') drawComputerForm(card, form);
+    else if (form.kind === 'host') drawHostForm(card, form);
+    else if (form.kind === 'support') drawSupportForm(card, form);
+    else if (form.kind === 'trust') drawTrustForm(card, form);
+    else drawPasswordForm(card, form);
+    veil.appendChild(card);
+    over.appendChild(veil);
+  }
+
+  // ── doing things ─────────────────────────────────────────────────────────
+  function remember() {
+    host.emit('remember', { picked: state.picked, zoom: state.zoom, wide: state.wide });
+  }
+
+  function pick(id) {
+    state.picked = id;
+    state.menu = null;
+    remember();
+    render();
+  }
+
+  function load() {
+    return call('overview').then(function (answer) {
+      state.loaded = true;
+      if (answer.ok) {
+        state.computers = answer.computers || [];
+        state.support = answer.support || null;
+        state.hosting = answer.hosting || null;
+        state.signedIn = Boolean(answer.signedIn);
+      }
+      else if (!state.computers.length) host.emit('notify', { text: answer.error || 'Remote Control could not be read.', kind: 'bad' });
+      if (state.picked && !byId(state.picked)) state.picked = null;
+      Object.keys(viewers).forEach(function (id) {
+        var computer = byId(id);
+        if (!computer || ((computer.state === 'off' || computer.state === 'failed') && !retries[id])) dropViewer(id);
+      });
+      // A screen connected before this page was — another tab's, or this one before it was reloaded — is joined.
+      state.computers.forEach(function (computer) {
+        if (computer.state === 'connected' && !viewers[computer.id]) attach(computer.id);
+      });
+      render();
+    });
+  }
+
+  function attach(id) {
+    viewerFor(id);
+    // The answer is only "yes": the screen itself arrives down the port the app sends after it.
+    call('attach', { id: id }).then(function (answer) {
+      if (!answer.ok) dropViewer(id);
+    });
+  }
+
+  function stopRetry(id) {
+    var retry = retries[id];
+    if (!retry) return;
+    clearTimeout(retry.timer);
+    delete retries[id];
+  }
+
+  /** A connection that was up and is not: made again, a few times, before anybody is asked to do anything. */
+  function retryLater(id) {
+    var retry = retries[id] || { n: 0, timer: null };
+    if (retry.n >= MAX_RETRIES) {
+      stopRetry(id);
+      dropViewer(id);
+      return false;
+    }
+    retry.n += 1;
+    clearTimeout(retry.timer);
+    retry.timer = setTimeout(function () { if (retries[id]) connect(id, null, false, true); }, 900 * retry.n);
+    retries[id] = retry;
+    return true;
+  }
+
+  function update(computer) {
+    var before = byId(computer.id);
+    if (!before) return load();
+    for (var i = 0; i < state.computers.length; i += 1) {
+      if (state.computers[i].id === computer.id) state.computers[i] = computer;
+    }
+    if (computer.state === 'connected') {
+      stopRetry(computer.id);
+      if (!viewers[computer.id]) attach(computer.id);
+    } else if (computer.state === 'failed' && before.state === 'connected' && viewers[computer.id] && computer.errorCode !== 'taken') {
+      // It was up a moment ago and nobody asked for it to stop. Not when somebody else took it: connecting again would only take it back.
+      if (!retryLater(computer.id)) host.emit('notify', { text: computer.name + ' — ' + (computer.error || 'the connection dropped.'), kind: 'bad' });
+    } else if (computer.state !== 'connecting' && !retries[computer.id]) {
+      dropViewer(computer.id);
+    }
+    render();
+  }
+
+  function connect(id, credentials, trust, again) {
+    var computer = byId(id);
+    if (!computer) return;
+    if (!again) {
+      stopRetry(id);
+      state.picked = id;
+    }
+    // The canvas is there before the first picture is, so none is dropped.
+    var viewer = viewerFor(id);
+    if (!again) viewer.drawn = false;
+    computer.state = 'connecting';
+    computer.error = '';
+    render();
+    var room = $('body').getBoundingClientRect();
+    var args = { id: id, width: Math.max(800, Math.round(room.width)), height: Math.max(600, Math.round(room.height)) };
+    if (credentials) {
+      args.username = credentials.username;
+      args.password = credentials.password;
+      args.remember = credentials.remember;
+    }
+    if (trust) args.trust = true;
+    call('connect', args).then(function (answer) {
+      if (answer.ok) return update(answer.computer);
+      if (answer.stopped) { stopRetry(id); dropViewer(id); return load(); }
+      // Being asked something ends the trying-again: it is a person's turn.
+      var asks = (answer.needs && answer.needs.length && (answer.code === 'needs' || answer.code === 'auth')) || answer.code === 'certificate';
+      if (again && !asks && retryLater(id)) return load();
+      stopRetry(id);
+      dropViewer(id);
+      if (answer.code === 'certificate') {
+        state.form = { kind: 'trust', id: id, fingerprint: answer.fingerprint || '' };
+      } else if (asks) {
+        state.form = {
+          kind: 'password', id: id, needs: answer.needs, username: credentials && credentials.username,
+          message: answer.code === 'needs' ? answer.error : '', error: answer.code === 'auth' ? answer.error : ''
+        };
+      }
+      load();
+    });
+  }
+
+  function disconnect(id) {
+    stopRetry(id);
+    // The computer a support session became: hanging up on it ends the session.
+    if (state.support && state.support.computerId === id) call('support', { action: 'stop' });
+    call('disconnect', { id: id }).then(function () { dropViewer(id); load(); });
+  }
+
+  function removeComputer(computer) {
+    call('remove', { id: computer.id, name: computer.name }).then(function (answer) {
+      if (answer.refused) return;
+      if (!answer.ok) return host.emit('notify', { text: answer.error || 'That could not be removed.', kind: 'bad' });
+      if (state.picked === computer.id) state.picked = null;
+      load();
+    });
+  }
+
+  // ── what the app says ────────────────────────────────────────────────────
+  host.on('rc', function (event) {
+    if (!event || typeof event !== 'object') return;
+    var viewer = event.id ? viewers[event.id] : null;
+    if (event.type === 'size') {
+      var sized = byId(event.id);
+      if (sized) { sized.width = event.width; sized.height = event.height; drawHead(); }
+      return;
+    }
+    if (event.type === 'clipboard') {
+      if (!viewer || !event.text) return;
+      if (event.shared) say(event.id, 'Copied there — it is on this computer’s clipboard too.');
+      else say(event.id, 'Text was copied on that computer.', String(event.text));
+      return;
+    }
+    if (event.type === 'support') return supportMoved(event.support || null);
+    if (event.type === 'hosting') {
+      state.hosting = event.hosting || null;
+      drawOnAir();
+      if (state.form && state.form.kind === 'host') drawOver();
+      return;
+    }
+    if (event.type === 'state' && event.computer) return update(event.computer);
+    if (event.type === 'saved') load();
+  });
+
+  host.on('showing', function (payload) {
+    showing = !payload || payload.showing !== false;
+    if (!showing) { Object.keys(viewers).forEach(function (id) { releaseAll(viewers[id]); }); return; }
+    var viewer = viewers[state.picked];
+    if (viewer) { layout(viewer); settle(viewer); }
+  });
+
+  // The pipe for a screen this panel asked to see.
+  host.on('rc-port', function (payload, ports) {
+    var id = payload && payload.id;
+    var port = ports && ports[0];
+    if (!port) return;
+    var viewer = id ? viewers[id] : null;
+    // A pipe for a screen this page is no longer showing is closed, which is what tells the other end nobody is here.
+    if (!viewer) { try { port.close(); } catch (error) { /* already closed */ } return; }
+    plug(viewer, port);
+  });
+
+  /*
+   * A screen in front that has heard nothing for a moment says so. Nearly
+   * always the other screen is simply still, and nothing comes back. But if a
+   * request or a "drawn" was ever lost on the way, this is what starts the
+   * pictures again — a picture must never stay stuck with nobody the wiser.
+   */
+  setInterval(function () {
+    var viewer = viewers[state.picked];
+    if (!viewer || !viewer.port || !showing || !viewer.drawn) return;
+    var now = Date.now();
+    if (now - viewer.heard < 2000) return;
+    viewer.heard = now;
+    say2(viewer, ['n', viewer.seq]);
+  }, 1000);
+
+  // How many pictures a second the screen in front is getting: a number that only shows while something moves.
+  setInterval(function () {
+    Object.keys(viewers).forEach(function (id) {
+      viewers[id].fps = viewers[id].frames;
+      viewers[id].frames = 0;
+    });
+    var chip = $('fps');
+    var front = viewers[state.picked];
+    if (!chip || !front || !showing) return;
+    chip.hidden = front.fps < 2;
+    if (front.fps >= 2) chip.textContent = front.fps + ' fps';
+  }, 1000);
+
+  new ResizeObserver(function () {
+    var viewer = viewers[state.picked];
+    if (viewer && viewer.stage.parentNode) layout(viewer);
+  }).observe($('body'));
+
+  document.addEventListener('mousedown', function (event) {
+    if (state.menu && !event.target.closest('.menu') && !event.target.closest('.head')) closeMenu();
+  });
+  document.addEventListener('keydown', function (event) {
+    if (state.form || event.target.closest('.stage')) return;
+    if (event.key === 'Escape' && state.menu) return closeMenu();
+    if (event.key === '/' && event.target.tagName !== 'INPUT' && !$('findbox').hidden) { event.preventDefault(); $('find').focus(); }
+  });
+  $('add').addEventListener('click', function () { openForm(null); });
+  $('share').addEventListener('click', openHost);
+  $('support').addEventListener('click', openSupport);
+  $('find').addEventListener('input', function (event) {
+    state.find = event.target.value;
+    drawNav();
+    if (!byId(state.picked)) drawBody();
+  });
+
+  host.on('context', function (payload) {
+    var resume = payload && payload.resume;
+    if (resume && typeof resume === 'object') {
+      if (typeof resume.picked === 'string') state.picked = resume.picked;
+      if (resume.zoom === 'fit' || resume.zoom === 'fill' || resume.zoom === 'real') state.zoom = resume.zoom;
+      if (typeof resume.wide === 'boolean') state.wide = resume.wide;
+    }
+    load();
+  });
+  render();
+  host.ready();
+})();
+</script>

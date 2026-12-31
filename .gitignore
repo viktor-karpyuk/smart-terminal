@@ -5,6 +5,10 @@ release/
 .DS_Store
 .test-build/
 
+# Remote Control's RDP helper: FreeRDP's source and build, and the program built from it.
+native/rdp-helper/.build/
+native/rdp-helper/out/
+
 # Working notes for the next session: names accounts and folders, and the repo is public.
 HANDOFF.md
 
