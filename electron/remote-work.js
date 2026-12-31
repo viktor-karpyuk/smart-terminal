@@ -271,13 +271,21 @@ class RemoteWork {
 
   // --- receiving, on this computer -----------------------------------------------------------
 
-  /** A link another paired computer opened to here. Whatever is said on it under this app's name is handled; the rest is not this module's. */
-  onLink(link) {
-    const from = { key: String(link.peer?.key ?? link.peer?.linkKey ?? ''), label: String(link.peer?.label ?? 'another computer') };
-    link.on('message', (message) => {
+  /**
+   * A link another paired computer opened to here. Whatever is said on it
+   * under this app's name is handled; the rest is not this module's. `first`
+   * is a message that was already read off it — by whatever looked at it to
+   * know the link was for this app — and is handled as the first one.
+   */
+  onLink(link, first = null) {
+    // The key the link's handshake proved. What the server says a computer's key is authorises nothing.
+    const from = { key: String(link.peer?.key ?? ''), label: String(link.peer?.label ?? 'another computer') };
+    const take = (message) => {
       if (message?.app !== APP) return;
       void this.received(link, from, message).catch((error) => this.log(`remote work: ${this.words(error)}`));
-    });
+    };
+    link.on('message', take);
+    if (first) take(first);
     link.on('close', () => {
       for (const [id, arriving] of this.arriving) if (arriving.link === link) this.arriving.delete(id);
     });

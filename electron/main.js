@@ -1835,13 +1835,16 @@ let workDevices = {
 /**
  * The links to the paired computers are up: work goes over them from now on.
  * Called once by whatever makes the DeviceLinks, with the computers this one
- * was paired with (`paired()` → `[{ key, label }]`, as stored when they paired).
+ * was paired with (`paired()` → `[{ key, label }]`, as stored when they paired)
+ * and, when it has one, its `register(app, handler)`.
  * Links are shared with whatever else rides them; what is not under this
  * app's name on one is left alone.
  */
-function attachWorkLinks({ links, paired }) {
+function attachWorkLinks({ links, paired, register = null }) {
   workDevices = workDevicesOver({ links, paired });
-  links.on('link', (link) => remoteWork?.onLink(link));
+  // Where links are handed out by what their first message is for, this app's are asked for by name, and that first message comes with the link.
+  if (register) register('work', (link, first) => remoteWork?.onLink(link, first));
+  else links.on('link', (link) => remoteWork?.onLink(link));
   // A computer came back: what it was not told while it was away is said now.
   links.on('peers', () => void remoteWork?.flush());
 }

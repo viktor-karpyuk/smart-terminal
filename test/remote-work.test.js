@@ -267,3 +267,26 @@ test('a folder that cannot be made there is said here, and no session is left be
   assert.deepEqual(x.opened, []);
   assert.equal(x.jobs()[0].state, 'failed');
 });
+
+test('a link handed over with its first message already read loses nothing: the request is taken from that message on', async () => {
+  const net = network();
+  const mac = computer('Mac', net);
+  const x = computer('Alienware', net);
+  net.pair(mac, x);
+  // What a registry of apps does: it reads the first message to see whose link it is, then hands over the link and that message.
+  mac.work.devices.connect = async () => {
+    const [mine, theirs] = linkPair(mac.me, x.me, net.said);
+    theirs.once('message', (first) => x.work.onLink(theirs, first));
+    return mine;
+  };
+  const sent = await mac.work.send({ to: 'Alienware', prompt: 'Do it.', folder: '/f' });
+  assert.equal(sent.state, 'working');
+  assert.equal(x.opened.length, 1);
+  // A link whose proven key is not known gets nothing done, whatever its first message says.
+  const [, nameless] = linkPair(mac.me, { key: '', label: 'who' }, []);
+  nameless.peer = { label: 'who' };
+  x.work.onLink(nameless, { app: 'work', t: 'offer', id: 'other', kind: 'new', prompt: 'x', repo: {} });
+  nameless.emit('message', { app: 'work', t: 'commit', id: 'other' });
+  await settle();
+  assert.equal(x.opened.length, 1);
+});
