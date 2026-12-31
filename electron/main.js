@@ -10,6 +10,7 @@ const { createHash, randomUUID } = require('node:crypto');
 
 const { PtyManager, claudeLaunchLine, quoteArg } = require('./pty-manager');
 const { OrgRelay } = require('./org-relay');
+const { DeviceLinksService } = require('./device-links-service');
 const { PtySizer } = require('./pty-sizer');
 const { presenceState } = require('./presence');
 const { TeamService } = require('./team-service');
@@ -673,8 +674,36 @@ function createRemoteServer() {
   }
 }
 
+/**
+ * This computer's links to the person's other computers (device-links-service.js):
+ * one for the app, made with the relay that carries them.
+ */
+let deviceLinks = null;
+function createDeviceLinks() {
+  try {
+    deviceLinks = new DeviceLinksService({ dir: app.getPath('userData'), log: (line) => console.log(`[links] ${line}`) });
+    deviceLinks.attach((m) => orgRelay?.sendLink(m));
+    let drawn = null;
+    deviceLinks.on('changed', () => {
+      // Many changes come together (a peers list, a link closing): the page hears once per turn.
+      if (drawn) return;
+      drawn = setImmediate(() => {
+        drawn = null;
+        send('computers:changed', deviceLinks.status());
+      });
+    });
+  } catch (error) {
+    console.error('[links] could not start:', error);
+    deviceLinks = null;
+  }
+  return deviceLinks;
+}
+
 function createOrgRelay() {
+  const links = deviceLinks ?? createDeviceLinks();
   return new OrgRelay({
+    linkKey: links?.key ?? '',
+    onLink: (m) => links?.handle(m),
     sessions: () => roster().filter((row) => ptyOfSession(row.id)).map((row) => ({ id: row.id, title: row.title, kind: row.kind, cwd: row.cwd })),
     attach: (sessionId) => {
       const ptyId = ptyOfSession(sessionId);
@@ -4131,6 +4160,43 @@ function registerIpc() {
       const handler = REMOTE_VERBS[String(name ?? '')];
       if (!handler) return { ok: false, error: `No such Remote action: ${name}` };
       return (await handler(remoteServer, args ?? {})) ?? { ok: true };
+    } catch (error) {
+      return { ok: false, error: String(error?.message ?? error) };
+    }
+  });
+
+  /** Computers: this one's links to the person's other computers, pairing, and whether they may control it. */
+  ipcMain.handle('computers:call', async (_e, { name, args } = {}) => {
+    if (!deviceLinks) return { ok: false, error: 'Links to your other computers could not start on this one.' };
+    const a = args ?? {};
+    try {
+      switch (name) {
+        case 'status':
+          return { ok: true, ...deviceLinks.status() };
+        case 'pair':
+          return { ok: true, pairing: await deviceLinks.pair(String(a.peerId ?? '')) };
+        case 'confirm':
+          deviceLinks.confirmPairing(String(a.id ?? ''));
+          return { ok: true };
+        case 'cancel':
+          deviceLinks.cancelPairing(String(a.id ?? ''));
+          return { ok: true };
+        case 'wait':
+          deviceLinks.waitForPairing();
+          return { ok: true };
+        case 'stopWaiting':
+          deviceLinks.stopWaiting();
+          return { ok: true };
+        case 'forget':
+          return { ok: deviceLinks.forget(String(a.key ?? '')) };
+        case 'rename':
+          return { ok: deviceLinks.rename(String(a.key ?? ''), a.label) };
+        case 'allowControl':
+          deviceLinks.setAllowControl(a.on === true);
+          return { ok: true };
+        default:
+          return { ok: false, error: `Unknown: ${name}` };
+      }
     } catch (error) {
       return { ok: false, error: String(error?.message ?? error) };
     }

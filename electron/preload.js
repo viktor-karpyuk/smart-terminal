@@ -388,6 +388,11 @@ contextBridge.exposeInMainWorld('api', {
     call: (name, args) => ipcRenderer.invoke('teams:call', { name, args }),
     onEvent: (handler) => on('teams:event', handler),
   },
+  /** The person's other computers: pairing, and whether they may control this one. */
+  computers: {
+    call: (name, args) => ipcRenderer.invoke('computers:call', { name, args }),
+    onChanged: (handler) => on('computers:changed', handler),
+  },
 
   /** Remote: the phone's server, one door for its panel, and one event for "read it again". */
   remote: {

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { DeviceLinks, loadIdentity, CHUNK } = require('../electron/device-link');
+const { DeviceLinks, loadIdentity, CHUNK, WINDOW } = require('../electron/device-link');
 
 /**
  * The server, as far as links go: it passes messages between devices, and a
@@ -241,4 +241,34 @@ test('a company that turns links off ends them, and offers nobody', async () => 
   assert.match(await closed, /turned off/);
   assert.deepEqual(both.mac.peers(), []);
   await assert.rejects(both.mac.open('pc', { key: both.pc.key }), /turned off/);
+});
+
+test('a large message waits for the reader: never more than the window is on the way', async () => {
+  const both = twoComputers();
+  await pairBoth(both);
+  const incoming = once(both.pc, 'link');
+  const link = await both.mac.open('pc', { key: both.pc.key });
+  const there = await incoming;
+  // The server holds what the PC has not read yet, and measures how much that is.
+  let held = [];
+  let release = false;
+  let most = 0;
+  const deliver = both.relay.to;
+  both.relay.to = (id, m) => {
+    if (id !== 'pc' || m.t !== 'link-data' || release) return deliver(id, m);
+    held.push(m);
+    most = Math.max(most, held.reduce((n, one) => n + one.data.length, 0));
+  };
+  const got = once(there, 'message');
+  link.send({ big: 'z'.repeat(20 * 1024 * 1024) });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(link.queued > 0, 'the rest waits on this side');
+  assert.ok(most <= (WINDOW + CHUNK) * 1.4, `at most a window on the way, sealed (${most})`);
+  release = true;
+  for (const m of held) deliver('pc', m);
+  held = [];
+  const drained = once(link, 'drain');
+  assert.equal((await got).big.length, 20 * 1024 * 1024);
+  await drained;
+  assert.equal(link.queued, 0);
 });
