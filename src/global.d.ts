@@ -787,6 +787,21 @@ export type SetupReport = Partial<
 
 type SetupFailure = { ok: false; error: string };
 
+/** The setup kept on the company's server: when it was left there, how big, and from which machine. Never the file. */
+export interface SetupKept {
+  updatedAt: number;
+  bytes: number;
+  device: string;
+}
+
+/** Whether this app is signed in to a company's server, and what is kept there. */
+export interface SetupServer {
+  signedIn: boolean;
+  server: string;
+  kept: SetupKept | null;
+  error: string | null;
+}
+
 export interface UpdateState {
   phase: 'idle' | 'checking' | 'available' | 'downloading' | 'ready' | 'installing' | 'handed-off' | 'error';
   current: { version: string; build: number | null };
@@ -1336,6 +1351,14 @@ interface Window {
         unlock(passphrase: string): Promise<SetupFailure | { ok: true; preview: SetupPreview }>;
         apply(sections: SetupSection[]): Promise<SetupFailure | { ok: true; result: SetupReport; settings: Record<string, unknown> | null }>;
         forget(): void;
+        server(): Promise<SetupServer>;
+        keep(options: { passphrase: string; sections: SetupSection[]; files: string[]; settings: Settings | null }): Promise<
+          | SetupFailure
+          | { ok: true; saved: true; name: string; kept: SetupKept | null; counts: Record<string, number>; left: Array<{ section: string; name: string; reason: string }> }
+        >;
+        fetch(): Promise<SetupFailure | { ok: true; name: string; createdAt: string; app: string; platform: string }>;
+        unkeep(): Promise<SetupFailure | { ok: true }>;
+        onOffer(handler: (kept: SetupKept & { server: string }) => void): () => void;
         onProgress(handler: (step: SetupProgress) => void): () => void;
       };
       profiles: {

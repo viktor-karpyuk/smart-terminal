@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useStore } from '../state/store';
 import { formatBytes } from '../lib/labels';
 import type { Settings } from '../state/types';
-import type { SetupInventory, SetupItem, SetupPreview, SetupProgress, SetupReport, SetupSection } from '../global';
+import type { SetupInventory, SetupItem, SetupKept, SetupPreview, SetupProgress, SetupReport, SetupSection, SetupServer } from '../global';
 import { Group, Toggle } from './AppearancePanel';
 
 /**
@@ -46,12 +46,22 @@ const LABEL: Record<SetupSection, string> = {
 const ORDER: SetupSection[] = ['accounts', 'files', 'repos', 'review', 'jenkins', 'databases', 'forwards', 'settings'];
 
 export function TransferSection() {
+  // Asked once per visit: whether the company's server is there to keep the file, and whether it already holds one.
+  const [server, setServer] = useState<SetupServer | null>(null);
+  const refresh = () => window.api.setup.server().then(setServer, () => setServer(null));
+  useEffect(() => {
+    refresh();
+  }, []);
   return (
     <>
-      <ExportGroup />
-      <ImportGroup />
+      <ExportGroup server={server} onKept={refresh} />
+      <ImportGroup server={server} />
     </>
   );
+}
+
+function whenKept(kept: SetupKept) {
+  return `${new Date(kept.updatedAt).toLocaleString()}${kept.device ? `, from ${kept.device}` : ''}`;
 }
 
 function count(inventory: SetupInventory | null, id: SetupSection): string {
@@ -60,7 +70,7 @@ function count(inventory: SetupInventory | null, id: SetupSection): string {
   return n === null ? '' : ` — ${n}`;
 }
 
-function ExportGroup() {
+function ExportGroup({ server, onKept }: { server: SetupServer | null; onKept(): void }) {
   const [inventory, setInventory] = useState<SetupInventory | null>(null);
   const [parts, setParts] = useState<Set<SetupSection>>(() => new Set(PARTS.map((part) => part.id)));
   const [files, setFiles] = useState<Set<string>>(() => new Set());
@@ -68,7 +78,7 @@ function ExportGroup() {
   const [again, setAgain] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState<{ name: string; left: Array<{ section: string; name: string; reason: string }> } | null>(null);
+  const [done, setDone] = useState<{ name: string; kept: boolean; left: Array<{ section: string; name: string; reason: string }> } | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -89,22 +99,35 @@ function ExportGroup() {
   const differs = passphrase !== again;
   const nothing = parts.size === 0 && files.size === 0;
 
-  const save = async () => {
+  const save = async (where: 'file' | 'server') => {
     setBusy(true);
     setError(null);
     setDone(null);
-    const answer = await window.api.setup.export({
+    const options = {
       passphrase,
       sections: [...parts, ...(files.size ? (['files'] as SetupSection[]) : [])],
       files: [...files],
       settings: parts.has('settings') ? useStore.getState().settings : null,
-    });
+    };
+    const answer = where === 'server' ? await window.api.setup.keep(options) : await window.api.setup.export(options);
     setBusy(false);
     if (!answer.ok) return setError(answer.error);
-    if (answer.canceled) return;
+    // Cancelled at the save dialog: nothing was made.
+    if (!('name' in answer)) return;
     setPassphrase('');
     setAgain('');
-    setDone({ name: answer.name, left: answer.left });
+    setDone({ name: answer.name, kept: where === 'server', left: answer.left });
+    if (where === 'server') onKept();
+  };
+
+  const [removing, setRemoving] = useState(false);
+  const remove = async () => {
+    if (!removing) return setRemoving(true);
+    setRemoving(false);
+    const answer = await window.api.setup.unkeep();
+    if (!answer.ok) return setError(answer.error);
+    setDone(null);
+    onKept();
   };
 
   return (
@@ -160,9 +183,14 @@ function ExportGroup() {
           value={again}
           onChange={(event) => setAgain(event.target.value)}
         />
-        <button className="primary-btn" disabled={busy || short || differs || nothing} onClick={save}>
+        <button className="primary-btn" disabled={busy || short || differs || nothing} onClick={() => save('file')}>
           {busy ? 'Sealing…' : 'Export…'}
         </button>
+        {server?.signedIn && (
+          <button className="ghost-btn" disabled={busy || short || differs || nothing} onClick={() => save('server')}>
+            Keep on {server.server}
+          </button>
+        )}
       </div>
       <p className="form-hint">
         {passphrase && short
@@ -174,12 +202,30 @@ function ExportGroup() {
       {error && <p className="form-hint transfer-error">{error}</p>}
       {done && (
         <p className="form-hint transfer-done">
-          Saved as <code>{done.name}</code>.
+          {done.kept ? 'Kept on' : 'Saved as'} <code>{done.name}</code>.
           {done.left.map((one) => (
             <span key={`${one.section}:${one.name}`} className="transfer-left">
               {one.name}: {one.reason}.
             </span>
           ))}
+        </p>
+      )}
+      {server?.signedIn && (
+        <p className="form-hint">
+          {server.kept ? (
+            <>
+              A setup is kept on <code>{server.server}</code> since {whenKept(server.kept)}. Keeping another replaces it.{' '}
+              <button className={`ghost-btn tiny${removing ? ' is-danger' : ''}`} onClick={remove}>
+                {removing ? 'Sure? Remove' : 'Remove it'}
+              </button>
+            </>
+          ) : (
+            <>
+              Kept on <code>{server.server}</code>, it is there when you sign in on another computer. It is sealed here first: the
+              server stores it and cannot read it.
+            </>
+          )}
+          {server.error ? <span className="transfer-left">{server.error}</span> : null}
         </p>
       )}
     </Group>
@@ -188,7 +234,7 @@ function ExportGroup() {
 
 type Chosen = { name: string; createdAt: string; app: string; platform: string };
 
-function ImportGroup() {
+function ImportGroup({ server }: { server: SetupServer | null }) {
   const [file, setFile] = useState<Chosen | null>(null);
   const [passphrase, setPassphrase] = useState('');
   const [preview, setPreview] = useState<SetupPreview | null>(null);
@@ -210,12 +256,12 @@ function ImportGroup() {
     setError(null);
   };
 
-  const choose = async () => {
+  const choose = async (from: 'file' | 'server' = 'file') => {
     reset();
     setReport(null);
-    const answer = await window.api.setup.pick();
+    const answer = from === 'server' ? await window.api.setup.fetch() : await window.api.setup.pick();
     if (!answer.ok) return setError(answer.error);
-    if (answer.canceled) return;
+    if (!('name' in answer)) return;
     setFile({ name: answer.name, createdAt: answer.createdAt, app: answer.app, platform: answer.platform });
   };
 
@@ -255,9 +301,14 @@ function ImportGroup() {
     >
       {!file && (
         <div className="settings-foot transfer-start">
-          <button className="ghost-btn" onClick={choose}>
+          <button className="ghost-btn" onClick={() => choose('file')}>
             Choose a setup file…
           </button>
+          {server?.signedIn && server.kept && (
+            <button className="primary-btn" onClick={() => choose('server')}>
+              Bring it from {server.server}
+            </button>
+          )}
         </div>
       )}
 

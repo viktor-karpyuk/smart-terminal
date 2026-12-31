@@ -269,6 +269,41 @@ class OrgService {
     return { ok: true, ...this.overview() };
   }
 
+  // --- the person's own setup: sealed here, kept there ------------------------------
+  /*
+   * The setup file from Settings → Move, kept on the company's server so a new
+   * machine can bring it down after signing in. It is sealed on this machine
+   * before it leaves, with a passphrase the server never has — which is the
+   * whole reason it may go there at all: what the notice promises never leaves
+   * (credentials among it) still never leaves in any form the server can read.
+   */
+  setupToken() {
+    const token = this.token();
+    if (!token || !this.state.user) throw new Error('Sign in to your company\'s server first.');
+    return token;
+  }
+
+  /** Whether one is kept there, since when and from which machine. Never the file. */
+  async setupInfo() {
+    const data = await this.call('GET', '/api/app/setup?meta=1', { token: this.setupToken() });
+    return data.setup ?? null;
+  }
+
+  async putSetup(sealed) {
+    const data = await this.call('PUT', '/api/app/setup', { token: this.setupToken(), body: { sealed } });
+    return data.setup ?? null;
+  }
+
+  /** The sealed text, exactly as it was left. */
+  async getSetup() {
+    const data = await this.call('GET', '/api/app/setup', { token: this.setupToken() });
+    return data.setup ?? null;
+  }
+
+  async dropSetup() {
+    await this.call('DELETE', '/api/app/setup', { token: this.setupToken() });
+  }
+
   setPaused(paused) {
     this.save({ paused: Boolean(paused) });
     // Said at once, so the company sees the pause now rather than in a few minutes.

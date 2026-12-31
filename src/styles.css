@@ -1906,7 +1906,7 @@ input[type='range'] { width: 100%; accent-color: var(--accent); padding: 0; bord
 .settings-foot { display: flex; justify-content: flex-end; }
 
 /* Moving to another computer: what goes into the file, and what came out of one. */
-.transfer-start { justify-content: flex-start; }
+.transfer-start { justify-content: flex-start; gap: 8px; }
 .transfer-pass { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .transfer-pass .settings-input { flex: 1 1 180px; width: auto; max-width: 260px; }
 .transfer-files { display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--bg-input); }
