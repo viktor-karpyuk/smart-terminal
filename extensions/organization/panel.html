@@ -20,7 +20,7 @@
   .spacer { flex: 1; }
   .or { text-align: center; color: var(--text-faint); font-size: 11px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-faint); display: inline-block; }
-  .dot.on { background: var(--ok); } .dot.paused { background: var(--git-new); } .dot.bad { background: var(--danger); }
+  .dot.on { background: var(--ok); } .dot.bad { background: var(--danger); }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th { text-align: left; color: var(--text-dim); font-weight: 500; padding: 4px 6px; border-bottom: 1px solid var(--border); }
   td { padding: 5px 6px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
@@ -95,7 +95,7 @@
       '<li>Which sessions are open, their titles, and whether they are working.</li>' +
       '<li>The folder, repository and branch each one is in, and the tickets those names mention.</li>' +
       '<li>How much of each Claude account\'s session and week is used.</li></ul>' +
-      '<p class="dim">Never the contents of a file, a conversation or a command. Full folder paths only if your company turns that on. You can pause it whenever you like, and name folders that are never shared; the company sees only that it is paused, or how many sessions are private.</p></div>';
+      '<p class="dim">Never the contents of a file, a conversation or a command. Full folder paths only if your company turns that on. It is sent for as long as you are signed in. You can name folders that are never shared; the company sees only how many sessions are private.</p></div>';
   }
 
   /** Before anything is sent: what this company collects, said once per version, and a yes or a sign-out. */
@@ -114,12 +114,10 @@
     var o = state.overview;
     if (o.notice) return drawNotice();
     var p = o.policy || {};
-    var status = o.paused ? '<span class="dot paused"></span> Sharing paused'
-      : o.lastError ? '<span class="dot bad"></span> <span class="bad">' + esc(o.lastError) + '</span>'
+    var status = o.lastError ? '<span class="dot bad"></span> <span class="bad">' + esc(o.lastError) + '</span>'
       : '<span class="dot on"></span> Sharing every ' + esc(p.reportEveryMinutes || 2) + ' min · last sent ' + esc(ago(o.lastSentAt));
     var html = '<div class="row"><div><h1>' + esc(p.orgName || 'Your company') + '</h1><p class="dim">' + esc(o.user ? (o.user.name ? o.user.name + ' · ' : '') + o.user.email : '') + ' · ' + esc(o.server) + '</p></div><span class="spacer"></span>' +
-      '<button class="btn" data-act="pause"' + (state.busy ? ' disabled' : '') + '>' + (o.paused ? 'Resume sharing' : 'Pause sharing') + '</button>' +
-      '<button class="btn" data-act="send"' + (state.busy || o.paused ? ' disabled' : '') + '>Send now</button>' +
+      '<button class="btn" data-act="send"' + (state.busy ? ' disabled' : '') + '>Send now</button>' +
       '<button class="btn" data-act="logout"' + (state.busy ? ' disabled' : '') + '>Sign out</button></div>';
     html += '<p>' + status + '</p>';
     if (state.error) html += '<p class="bad">' + esc(state.error) + '</p>';
@@ -131,7 +129,6 @@
     var r = o.lastReport;
     html += '<div class="card"><h2>Exactly what was sent last</h2>';
     if (!r) html += '<p class="dim">Nothing yet.</p>';
-    else if (r.paused) html += '<p class="dim">Only that sharing is paused.</p>';
     else {
       if (!r.sessions.length) html += '<p class="dim">No sessions open.</p>';
       else {
@@ -150,7 +147,7 @@
           meter('Session', a.sessionUsed, a.sessionResets) + meter('Week', a.weekUsed, a.weekResets) + '</div>';
       });
     }
-    if (r && !r.paused && r.hiddenSessions) html += '<p class="dim">And ' + r.hiddenSessions + ' private session' + (r.hiddenSessions === 1 ? '' : 's') + ': counted, nothing else said about ' + (r.hiddenSessions === 1 ? 'it' : 'them') + '.</p>';
+    if (r && r.hiddenSessions) html += '<p class="dim">And ' + r.hiddenSessions + ' private session' + (r.hiddenSessions === 1 ? '' : 's') + ': counted, nothing else said about ' + (r.hiddenSessions === 1 ? 'it' : 'them') + '.</p>';
     html += '</div>';
     html += drawWeb();
     html += drawPrivate();
@@ -319,7 +316,6 @@
     else if (what === 'password') act(call('loginPassword', { server: state.server, email: $('email').value, password: $('password').value }));
     else if (what === 'sso') { state.waiting = true; act(call('loginProvider', { server: state.server, provider: b.getAttribute('data-id') })); }
     else if (what === 'cancel') call('cancelSignIn');
-    else if (what === 'pause') act(call('pause', { paused: !state.overview.paused }));
     else if (what === 'acceptNotice') act(call('acceptNotice'));
     else if (what === 'week') { var sh = Number(b.getAttribute('data-shift')); state.weekShift = sh === 0 ? 0 : (state.weekShift || 0) + sh; state.questions = null; state.loadResults = null; loadWeekView(); }
     else if (what === 'resolveWeek') { state.busy = true; draw(); call('resolveWeek', weekArgs()).then(function (r) { state.week = r; state.questions = r.questions; state.targets = r.targets; }, function (e) { state.error = e.message; }).then(function () { state.busy = false; draw(); }); }
