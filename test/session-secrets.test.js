@@ -206,3 +206,25 @@ test('the bridge opens its socket for its owner only, in a directory for its own
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('work on another computer is asked for only by the session that can prove it is itself: it runs code there', async () => {
+  const secrets = new SessionSecrets();
+  const one = secrets.issue('sess-1');
+  const two = secrets.issue('sess-2');
+  const seen = [];
+  const instance = new MessageBridge({
+    socketPath: 'unused', reach: () => 'all', roster: () => [{ id: 'sess-1', name: 'the fixer' }, { id: 'sess-2', name: 'the other' }], write: () => true, isFree: () => true, store: {},
+    verifySession: (id, secret) => secrets.verify(id, secret),
+    onWork: async (request) => { seen.push(request); return { ok: true, detail: 'Being sent.' }; },
+  });
+  const ask = (from, secret) => instance.handle({ op: 'work', action: 'send', computer: 'Alienware', work: 'Take POS-9999.', from, secret });
+  assert.deepEqual(await ask('sess-1', one), { ok: true, detail: 'Being sent.' });
+  assert.deepEqual([seen[0].session, seen[0].action, seen[0].computer, 'secret' in seen[0]], [{ id: 'sess-1', name: 'the fixer' }, 'send', 'Alienware', false]);
+  for (const [from, secret] of [['sess-1', undefined], ['sess-1', two], ['sess-2', one], ['nobody', one]]) {
+    assert.equal((await ask(from, secret)).ok, false, `${from} with ${String(secret).slice(0, 6)}`);
+  }
+  assert.equal(seen.length, 1, 'nothing was sent for any of them');
+  // An app built without it says so rather than pretending.
+  const without = new MessageBridge({ socketPath: 'unused', reach: () => 'all', roster: () => [{ id: 'sess-1', name: 'x' }], write: () => true, isFree: () => true, store: {} });
+  assert.match((await without.handle({ op: 'work', action: 'computers', from: 'sess-1' })).error, /not available/);
+});
