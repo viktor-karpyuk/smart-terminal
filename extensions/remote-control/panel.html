@@ -446,16 +446,69 @@
     return { width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)) };
   }
 
-  /** A wheel's stream of pixels, counted into whole notches; what is left over waits for the next event. */
-  function wheelSteps(pending, delta, deltaMode) {
-    var total = pending + delta / (deltaMode === 1 ? 1 : 40);
-    var steps = total < 0 ? Math.ceil(total) : Math.floor(total);
+  /*
+   * A wheel, however it is turned, is counted in one unit: 120 to a notch,
+   * down and to the right positive. A trackpad's pixels are a fraction of a
+   * notch each; a mouse's click is a whole one, whatever the system it is
+   * plugged into chose to call it.
+   */
+  var NOTCH = 120;
+  /** A pause this long and the hand has stopped: what it did is one gesture, and the next is another. */
+  var WHEEL_REST_MS = 90;
+
+  /** How far one wheel event turned. `wheelDelta` is the browser's own count: 120 to a mouse's click, on the systems that count clicks. */
+  function wheelUnits(delta, deltaMode, wheelDelta) {
+    if (!delta) return 0;
+    var units;
+    if (deltaMode === 1) units = delta * NOTCH;
+    else if (deltaMode === 2) units = delta * NOTCH * 5;
+    // The browser's count is taken only where it is plainly a mouse's clicks: whole notches, for a turn large enough to be one.
+    else if (wheelDelta && wheelDelta % NOTCH === 0 && Math.abs(delta) >= 30 && (wheelDelta < 0) !== (delta < 0)) units = -wheelDelta;
+    else units = delta * 3;
+    /*
+     * A Mac says a mouse wheel's slow click is a tenth of a line — four pixels
+     * and a hair, never a round number, which is how it is told from a
+     * trackpad. A click of a wheel is a notch to the computer it is turned at.
+     */
+    var near = Math.round(delta);
+    if (deltaMode === 0 && near !== delta && Math.abs(delta - near) < 0.02 && near % 4 === 0 && Math.abs(units) < NOTCH) units = delta < 0 ? -NOTCH : NOTCH;
+    return units;
+  }
+
+  /**
+   * What to send of a wheel's turning, and what waits for the next event.
+   * Smooth, every unit goes as it comes, for a computer that scrolls by the
+   * pixel. Otherwise whole notches go, and the rest is kept. Turned back the
+   * other way, what was kept of the old direction is forgotten: the screen
+   * answers the hand at once.
+   */
+  function wheelTake(pending, units, smooth) {
+    if (pending && units && (pending < 0) !== (units < 0)) pending = 0;
+    var total = pending + units;
+    var grain = smooth ? 1 : NOTCH;
+    var send = (total < 0 ? Math.ceil(total / grain) : Math.floor(total / grain)) * grain;
     // No more at once than a hand could mean: a flick is not three hundred lines.
-    if (steps > 10) steps = 10;
-    if (steps < -10) steps = -10;
-    var left = total - steps;
-    if (Math.abs(left) >= 1) left = 0;
-    return { steps: steps, left: left };
+    if (Math.abs(send) > NOTCH * 10) return { send: send < 0 ? -NOTCH * 10 : NOTCH * 10, left: 0 };
+    return { send: send, left: total - send };
+  }
+
+  /**
+   * The hand stopped having turned less than a notch: a small turn is still a
+   * turn, so it is rounded up to one rather than thrown away — along the way
+   * it was mostly going, and only if nothing went that way already.
+   */
+  function wheelRest(seenX, seenY, sentX, sentY) {
+    var x = Math.abs(seenX);
+    var y = Math.abs(seenY);
+    var out = { x: 0, y: 0 };
+    if (y >= x) { if (!sentY && y >= 6) out.y = seenY < 0 ? -NOTCH : NOTCH; }
+    else if (!sentX && x >= 6) out.x = seenX < 0 ? -NOTCH : NOTCH;
+    return out;
+  }
+
+  /** Whether a computer scrolls by the pixel when told a part of a notch. Remote Desktop on GNOME and on Windows do; others take any part for a whole click. */
+  function smoothWheel(computer) {
+    return Boolean(computer) && computer.protocol === 'rdp' && (computer.system === 'gnome' || computer.system === 'windows');
   }
 
   // ── a screen ─────────────────────────────────────────────────────────────
@@ -469,8 +522,8 @@
     stage.appendChild(canvas);
     var viewer = {
       id: id, stage: stage, canvas: canvas, ctx: canvas.getContext('2d', { alpha: false }),
-      width: 0, height: 0, owed: 0, queue: [], flushing: false, moveWaiting: false,
-      pressed: {}, held: {}, mask: 0, wheelX: 0, wheelY: 0, at: { x: 0, y: 0 }, viewOnly: false, cursor: '',
+      width: 0, height: 0, owed: 0, queue: [], flushing: false, moveWaiting: false, movedAt: 0,
+      pressed: {}, held: {}, mask: 0, wheel: { x: 0, y: 0, seenX: 0, seenY: 0, sentX: false, sentY: false, timer: 0 }, at: { x: 0, y: 0 }, viewOnly: false, cursor: '',
       frames: 0, fps: 0, drawn: false, port: null, seq: 0, heard: 0
     };
     viewers[id] = viewer;
@@ -613,8 +666,12 @@
   }
 
   // ── what is sent back ────────────────────────────────────────────────────
+  /** No more pointer moves than this far apart: twice as often as a screen is drawn, and no flood on a mouse that reports a thousand times a second. */
+  var MOVE_GAP_MS = 8;
+
   function flush(viewer) {
     viewer.moveWaiting = false;
+    viewer.movedAt = performance.now();
     if (!viewer.queue.length || !viewer.port) return;
     // Posted, not asked: nothing here waits for an answer, so a key is on its way the moment it is pressed.
     var events = viewer.queue;
@@ -629,8 +686,15 @@
     else viewer.queue.push(['p', viewer.at.x, viewer.at.y, viewer.mask]);
     if (now) return flush(viewer);
     if (viewer.moveWaiting) return;
+    /*
+     * A move goes at once — the other screen answers the hand, not the next
+     * frame of this one — unless one went a moment ago, when it waits out the
+     * rest of that moment and takes with it wherever the pointer got to.
+     */
+    var since = performance.now() - viewer.movedAt;
+    if (since >= MOVE_GAP_MS) return flush(viewer);
     viewer.moveWaiting = true;
-    requestAnimationFrame(function () { flush(viewer); });
+    setTimeout(function () { flush(viewer); }, MOVE_GAP_MS - since);
   }
 
   function sendKey(viewer, keysym, down, code) {
@@ -663,6 +727,26 @@
       viewer.queue.push(['p', viewer.at.x, viewer.at.y, 0]);
     }
     if (viewer.queue.length) flush(viewer);
+  }
+
+  /** The wheel turned that far at where the pointer is: sent at once, like a key. */
+  function turnWheel(viewer, dx, dy) {
+    if (!dx && !dy) return;
+    viewer.queue.push(['w', viewer.at.x, viewer.at.y, dx, dy]);
+    flush(viewer);
+  }
+
+  /** The hand has stopped: a turn too small to have sent anything is sent as one notch, and the next gesture starts from nothing. */
+  function restWheel(viewer, smooth) {
+    var wheel = viewer.wheel;
+    var rest = smooth ? { x: 0, y: 0 } : wheelRest(wheel.seenX, wheel.seenY, wheel.sentX, wheel.sentY);
+    wheel.timer = 0;
+    wheel.seenX = 0;
+    wheel.seenY = 0;
+    wheel.sentX = false;
+    wheel.sentY = false;
+    if (!smooth) { wheel.x = 0; wheel.y = 0; }
+    if (!viewer.viewOnly && viewers[viewer.id] === viewer) turnWheel(viewer, rest.x, rest.y);
   }
 
   function wire(viewer) {
@@ -702,15 +786,21 @@
       if (viewer.viewOnly) return;
       event.preventDefault();
       place(event);
-      // A wheel is two buttons to the protocol, clicked once a notch.
-      var y = wheelSteps(viewer.wheelY, event.deltaY, event.deltaMode);
-      var x = wheelSteps(viewer.wheelX, event.deltaX, event.deltaMode);
-      viewer.wheelY = y.left;
-      viewer.wheelX = x.left;
-      var n;
-      for (n = 0; n < Math.abs(y.steps); n += 1) viewer.queue.push(['p', viewer.at.x, viewer.at.y, viewer.mask | (y.steps < 0 ? 8 : 16)], ['p', viewer.at.x, viewer.at.y, viewer.mask]);
-      for (n = 0; n < Math.abs(x.steps); n += 1) viewer.queue.push(['p', viewer.at.x, viewer.at.y, viewer.mask | (x.steps < 0 ? 32 : 64)], ['p', viewer.at.x, viewer.at.y, viewer.mask]);
-      if (y.steps || x.steps) flush(viewer);
+      var wheel = viewer.wheel;
+      var smooth = smoothWheel(byId(viewer.id));
+      var ux = wheelUnits(event.deltaX, event.deltaMode, event.wheelDeltaX);
+      var uy = wheelUnits(event.deltaY, event.deltaMode, event.wheelDeltaY);
+      var x = wheelTake(wheel.x, ux, smooth);
+      var y = wheelTake(wheel.y, uy, smooth);
+      wheel.x = x.left;
+      wheel.y = y.left;
+      wheel.seenX += ux;
+      wheel.seenY += uy;
+      if (x.send) wheel.sentX = true;
+      if (y.send) wheel.sentY = true;
+      turnWheel(viewer, x.send, y.send);
+      clearTimeout(wheel.timer);
+      wheel.timer = setTimeout(function () { restWheel(viewer, smooth); }, WHEEL_REST_MS);
     }, { passive: false });
 
     stage.addEventListener('keydown', function (event) {

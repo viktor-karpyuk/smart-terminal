@@ -17,6 +17,12 @@ builds it static with nothing but its codecs and OpenSSL — no window system, n
 audio, no video libraries — and links `helper.c` on top. The result is
 `out/rc-rdp-helper`: one executable that depends only on the system.
 
+On a Mac H.264 is one of those codecs, decoded by the system itself
+(VideoToolbox): against GNOME's server a scrolling screen came to a third of the
+bytes and more than twice the pictures a second. Starting the app with
+`RC_RDP_NO_H264=1` connects without it, to tell whether a wrong picture is the
+decoder's doing.
+
 - **Mac:** `brew install cmake openssl@3`.
 - **Linux:** `cmake`, a C compiler, `libssl-dev`, `zlib1g-dev`.
 

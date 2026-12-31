@@ -428,8 +428,8 @@ class RcEngine {
 
   /**
    * What a panel says down its port. `['d', seq]` — it drew that picture.
-   * `['i', events]` — the pointer and keys: `['p', x, y, buttons]` and
-   * `['k', keysym, down, code]`. `['f']` — send the whole screen again.
+   * `['i', events]` — the pointer, the wheel and keys: `['p', x, y, buttons]`,
+   * `['w', x, y, right, down]` and `['k', keysym, down, code]`. `['f']` — send the whole screen again.
    * `['n', seq]` — "I am here, I have drawn up to that one, and nothing has
    * come for a while": whatever was lost on the way — a request, a "drawn" —
    * the screen is asked for again, so a picture can never stay stuck.
@@ -458,6 +458,8 @@ class RcEngine {
       for (const event of value.slice(0, MAX_INPUT_EVENTS)) {
         if (!Array.isArray(event)) continue;
         if (event[0] === 'p') client.pointer(event[1], event[2], event[3]);
+        // The wheel, in 120ths of a notch: a client that cannot turn one by parts turns it by whole notches.
+        else if (event[0] === 'w') client.wheel?.(event[1], event[2], event[3], event[4]);
         // The physical key, when the panel knows it: Remote Desktop is told keys, not only characters.
         else if (event[0] === 'k') client.key(event[1], event[2] === true || event[2] === 1, typeof event[3] === 'string' ? event[3].slice(0, 32) : '');
       }

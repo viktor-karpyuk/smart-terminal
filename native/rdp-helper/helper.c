@@ -876,6 +876,15 @@ int main(void)
 		return 2;
 	}
 	rdpSettings* settings = context->settings;
+	/*
+	 * A Mac decodes H.264 itself, so FreeRDP is built with it there and nowhere else.
+	 * RC_RDP_NO_H264 is for finding out whether a wrong picture is the decoder's doing.
+	 */
+#ifdef __APPLE__
+	const BOOL h264 = getenv("RC_RDP_NO_H264") == NULL;
+#else
+	const BOOL h264 = FALSE;
+#endif
 	BOOL fine = freerdp_settings_set_string(settings, FreeRDP_ServerHostname, host) &&
 	            freerdp_settings_set_uint32(settings, FreeRDP_ServerPort, port) &&
 	            freerdp_settings_set_string(settings, FreeRDP_Username, username) &&
@@ -886,10 +895,14 @@ int main(void)
 	            freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32) &&
 	            freerdp_settings_set_uint32(settings, FreeRDP_TcpConnectTimeout, 8000) &&
 	            freerdp_settings_set_uint32(settings, FreeRDP_ConnectionType, CONNECTION_TYPE_LAN) &&
-	            /* The graphics pipeline, which GNOME's server will not talk without — in the codecs built in here. */
+	            /*
+	             * The graphics pipeline, which GNOME's server will not talk without — in the codecs
+	             * built in here. H.264 is one of them where the system decodes it itself: a screen
+	             * that scrolls is a third of the bytes and more than twice the pictures a second.
+	             */
 	            set(settings, FreeRDP_SupportGraphicsPipeline, TRUE) && set(settings, FreeRDP_GfxProgressive, TRUE) &&
-	            set(settings, FreeRDP_GfxProgressiveV2, TRUE) && set(settings, FreeRDP_GfxH264, FALSE) &&
-	            set(settings, FreeRDP_GfxAVC444, FALSE) && set(settings, FreeRDP_GfxAVC444v2, FALSE) &&
+	            set(settings, FreeRDP_GfxProgressiveV2, TRUE) && set(settings, FreeRDP_GfxH264, h264) &&
+	            set(settings, FreeRDP_GfxAVC444, h264) && set(settings, FreeRDP_GfxAVC444v2, h264) &&
 	            set(settings, FreeRDP_RemoteFxCodec, TRUE) && set(settings, FreeRDP_NSCodec, TRUE) &&
 	            set(settings, FreeRDP_FastPathOutput, TRUE) && set(settings, FreeRDP_SupportDynamicChannels, TRUE) &&
 	            /*

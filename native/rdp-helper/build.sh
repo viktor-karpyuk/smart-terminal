@@ -20,9 +20,10 @@ SRC="$BUILD/FreeRDP-$VERSION"
 [ "${1:-}" = "--clean" ] && rm -rf "$BUILD/build" "$PREFIX"
 mkdir -p "$BUILD" "$HERE/out"
 
+# H.264 is decoded by the system on a Mac (VideoToolbox), so it costs no library; elsewhere it is left out.
 case "$(uname -s)" in
-  Darwin) OPENSSL="${OPENSSL_ROOT_DIR:-$(brew --prefix openssl@3)}" ;;
-  *) OPENSSL="${OPENSSL_ROOT_DIR:-/usr}" ;;
+  Darwin) OPENSSL="${OPENSSL_ROOT_DIR:-$(brew --prefix openssl@3)}"; VIDEOTOOLBOX=ON ;;
+  *) OPENSSL="${OPENSSL_ROOT_DIR:-/usr}"; VIDEOTOOLBOX=OFF ;;
 esac
 
 if [ ! -d "$SRC" ]; then
@@ -45,6 +46,7 @@ if [ ! -f "$PREFIX/lib/libfreerdp3.a" ]; then
     -DWITH_OPUS=OFF -DWITH_OPENH264=OFF -DWITH_DSP_FFMPEG=OFF -DWITH_VIDEO_FFMPEG=OFF -DWITH_LIBSYSTEMD=OFF \
     -DWITH_TIMEZONE_ICU=OFF -DWITH_ALSA=OFF -DWITH_PULSE=OFF -DWITH_OSS=OFF \
     -DCHANNEL_URBDRC=OFF -DCHANNEL_URBDRC_CLIENT=OFF \
+    -DWITH_APPLE_VIDEOTOOLBOX="$VIDEOTOOLBOX" \
     -DOPENSSL_ROOT_DIR="$OPENSSL" -DOPENSSL_USE_STATIC_LIBS=TRUE >"$BUILD/configure.log" 2>&1
   cmake --build "$BUILD/build" -j 8 >"$BUILD/build.log" 2>&1
   cmake --install "$BUILD/build" >/dev/null

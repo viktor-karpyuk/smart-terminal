@@ -187,6 +187,32 @@ function pointerEvents(x, y, mask, before) {
   return events;
 }
 
+/** No more of a wheel in one message from a panel than ten notches. */
+const MAX_WHEEL = 1200;
+
+/**
+ * A wheel turned, in 120ths of a notch — down and to the right positive, as a
+ * browser counts — as what Remote Desktop is told: up and to the right
+ * positive, and no more than a notch to an event. A server that scrolls by
+ * the pixel adds the parts up; one that cannot takes each event for a click,
+ * which is why whoever sends parts has to know which kind it is talking to.
+ */
+function wheelEvents(x, y, right, down) {
+  const events = [];
+  const turn = (flag, value) => {
+    let left = Math.max(-MAX_WHEEL, Math.min(MAX_WHEEL, Math.trunc(Number(value) || 0)));
+    while (left) {
+      const step = Math.max(-120, Math.min(120, left));
+      // Nine bits, two's complement: the ninth is the one that says "negative".
+      events.push({ flags: flag | (step & 0x1ff), x, y });
+      left -= step;
+    }
+  };
+  turn(PTR_WHEEL, -(Number(down) || 0));
+  turn(PTR_HWHEEL, right);
+  return events;
+}
+
 /**
  * Bytes that are the whole of the memory they sit in, copied out if they are
  * a window onto something larger. See `listen`.
@@ -382,6 +408,18 @@ class RdpClient {
     this.mask = mask;
   }
 
+  wheel(x, y, right, down) {
+    const px = Math.max(0, Math.min(Math.max(0, this.width - 1), Math.round(Number(x) || 0)));
+    const py = Math.max(0, Math.min(Math.max(0, this.height - 1), Math.round(Number(y) || 0)));
+    for (const event of wheelEvents(px, py, right, down)) {
+      const body = Buffer.alloc(6);
+      body.writeUInt16LE(event.flags, 0);
+      body.writeUInt16LE(event.x, 2);
+      body.writeUInt16LE(event.y, 4);
+      this.#send(frame('m', body));
+    }
+  }
+
   key(keysym, down, code) {
     const value = Number(keysym);
     if (!Number.isInteger(value) || value <= 0 || value > 0x1fffffff) return;
@@ -435,4 +473,4 @@ class RdpClient {
   }
 }
 
-module.exports = { RdpClient, own, keyEvents, pointerEvents, connectMessage, helperError, codeForKeysym, usKey, SCANCODES, frame };
+module.exports = { RdpClient, own, keyEvents, pointerEvents, wheelEvents, connectMessage, helperError, codeForKeysym, usKey, SCANCODES, frame };
