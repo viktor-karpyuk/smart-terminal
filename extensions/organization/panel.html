@@ -21,6 +21,14 @@
   .or { text-align: center; color: var(--text-faint); font-size: 11px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-faint); display: inline-block; }
   .dot.on { background: var(--ok); } .dot.bad { background: var(--danger); }
+  .dot.active { background: var(--ok); } .dot.elsewhere { background: var(--accent); } .dot.idle { background: var(--git-new); } .dot.away, .dot.offline { background: var(--text-faint); }
+  .people { display: grid; gap: 2px; }
+  .person { display: grid; grid-template-columns: 8px minmax(0, 1.2fr) minmax(0, 1fr) 110px; gap: 10px; align-items: center; padding: 6px 8px; border-radius: 6px; }
+  .person:hover { background: var(--bg-elevated); }
+  .person > span { text-align: left; justify-self: start; } .person > span:last-child { justify-self: end; }
+  .person .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .person.off { opacity: .55; }
+  .tag { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-dim); }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th { text-align: left; color: var(--text-dim); font-weight: 500; padding: 4px 6px; border-bottom: 1px solid var(--border); }
   td { padding: 5px 6px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
@@ -110,18 +118,52 @@
       '<div class="row"><button class="btn primary" data-act="acceptNotice">I understand, start sharing</button><button class="btn" data-act="logout">Not now, sign out</button></div></div>';
   }
 
+  /** Administrator, Team lead of Backend, or Developer — and the team they are in. */
+  function drawWho(u) {
+    if (!u) return '';
+    var leads = u.leads || [];
+    var role = u.role === 'admin' ? 'Administrator' : leads.length ? 'Team lead of ' + leads.join(', ') : 'Developer';
+    return '<p class="row" style="margin-top:6px"><span class="tag">' + esc(role) + '</span>' +
+      (u.team ? '<span class="tag">Team ' + esc(u.team) + '</span>' : '<span class="faint small">In no team yet: an administrator sets it.</span>') + '</p>';
+  }
+
+  var PRESENCE = { active: 'Active', elsewhere: 'In another app', idle: 'Idle', away: 'Away', offline: 'Offline' };
+  var PRESENCE_RANK = { active: 0, elsewhere: 1, idle: 2, away: 3, offline: 4 };
+  function presenceOf(p) { var st = p.online ? (p.presence && p.presence.state) || 'active' : 'offline'; return PRESENCE[st] ? st : 'active'; }
+
+  /** The people this person is shown: everyone for an administrator, the teams they lead, or their own team. */
+  function drawTeam() {
+    var t = state.team;
+    if (!t || t.scope === 'none') return '';
+    var title = t.scope === 'everyone' ? 'Everyone signed in' : t.scope === 'leads' ? 'Your teams · ' + t.teams.join(', ') : 'Your team · ' + t.teams.join(', ');
+    var here = t.people.filter(function (p) { return p.online; }).length;
+    var html = '<div class="card"><div class="row"><h2 style="margin:0">' + esc(title) + '</h2><span class="spacer"></span><span class="faint small">' + here + ' of ' + t.people.length + ' connected</span></div>';
+    if (!t.people.length) return html + '<p class="dim">' + (t.scope === 'everyone' ? 'Nobody else has signed in yet.' : 'Nobody else of your team has signed in yet.') + '</p></div>';
+    html += '<div class="people">';
+    t.people.slice().sort(function (a, b) { return PRESENCE_RANK[presenceOf(a)] - PRESENCE_RANK[presenceOf(b)] || a.name.localeCompare(b.name); }).forEach(function (p) {
+      var st = presenceOf(p);
+      var busy = p.sessions.filter(function (s) { return s.busy; }).length;
+      var doing = !p.online ? '' : !p.sessions.length ? 'No sessions open' : p.sessions.length + ' session' + (p.sessions.length === 1 ? '' : 's') + (busy ? ' · ' + busy + ' working' : '');
+      html += '<div class="person' + (p.online ? '' : ' off') + '" title="' + esc(p.email) + '"><span class="dot ' + st + '"></span>' +
+        '<span class="name">' + esc(p.name) + (t.scope !== 'team' && p.team ? ' <span class="faint small">' + esc(p.team) + '</span>' : '') + '</span>' +
+        '<span class="dim small">' + esc(doing) + '</span><span class="small ' + (p.online ? '' : 'faint') + '">' + PRESENCE[st] + '</span></div>';
+    });
+    return html + '</div></div>';
+  }
+
   function drawSignedIn() {
     var o = state.overview;
     if (o.notice) return drawNotice();
     var p = o.policy || {};
     var status = o.lastError ? '<span class="dot bad"></span> <span class="bad">' + esc(o.lastError) + '</span>'
       : '<span class="dot on"></span> Sharing every ' + esc(p.reportEveryMinutes || 2) + ' min · last sent ' + esc(ago(o.lastSentAt));
-    var html = '<div class="row"><div><h1>' + esc(p.orgName || 'Your company') + '</h1><p class="dim">' + esc(o.user ? (o.user.name ? o.user.name + ' · ' : '') + o.user.email : '') + ' · ' + esc(o.server) + '</p></div><span class="spacer"></span>' +
+    var html = '<div class="row"><div><h1>' + esc(p.orgName || 'Your company') + '</h1><p class="dim">' + esc(o.user ? (o.user.name ? o.user.name + ' · ' : '') + o.user.email : '') + ' · ' + esc(o.server) + '</p>' + drawWho(o.user) + '</div><span class="spacer"></span>' +
       '<button class="btn" data-act="send"' + (state.busy ? ' disabled' : '') + '>Send now</button>' +
       '<button class="btn" data-act="logout"' + (state.busy ? ' disabled' : '') + '>Sign out</button></div>';
     html += '<p>' + status + '</p>';
     if (state.error) html += '<p class="bad">' + esc(state.error) + '</p>';
 
+    html += drawTeam();
     html += drawActivity();
     html += drawWeek();
     html += drawStats();
@@ -351,7 +393,8 @@
       state.overview = o;
       if (!state.server) state.server = o.server || '';
       draw();
-      if (!o.signedIn) { state.stats = null; state.activity = null; return; }
+      if (!o.signedIn) { state.stats = null; state.activity = null; state.team = null; return; }
+      if (!o.notice) call('myTeam').then(function (t) { state.team = t; if (t.user) state.overview.user = t.user; draw(); }, function () { /* the page does not wait for the others */ });
       call('activity').then(function (a) { state.activity = a; draw(); }, function () { /* the rest of the page does not wait for it */ });
       return call('stats', { days: state.days }).then(function (s) { state.stats = s; draw(); }, function () { /* the report is what matters; the numbers can wait */ });
     }, function (e) { state.error = e.message; draw(); });

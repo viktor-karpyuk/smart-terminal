@@ -25,6 +25,9 @@ const SSO_TIMEOUT_MS = 5 * 60_000;
 // Long enough for the restored tabs to be running; short enough that opening the app is being seen online.
 const FIRST_REPORT_MS = 5_000;
 
+/** How often the server is asked again who this person is. */
+const ME_EVERY_MS = 5 * 60_000;
+
 class OrgService {
   /**
    * @param file        where the non-secret state lives (JSON)
@@ -162,6 +165,18 @@ class OrgService {
       throw error;
     }
     return data;
+  }
+
+  /**
+   * Role, team and the teams led are set on the server and can change after the
+   * sign-in: asked again when the panel wants them, five minutes apart at most.
+   */
+  async refreshMe() {
+    const token = this.token();
+    if (!token || (this.askedMeAt != null && this.now() - this.askedMeAt < ME_EVERY_MS)) return;
+    this.askedMeAt = this.now();
+    const answer = await this.call('GET', '/api/app/me', { token });
+    if (answer.user) this.save({ user: answer.user, policy: answer.policy ?? this.state.policy });
   }
 
   /** What the sign-in screen offers: the company's name and its identity providers. */
@@ -436,4 +451,22 @@ class OrgService {
   }
 }
 
-module.exports = { OrgService };
+// Teams are typed by hand on the server: "plataforma" and "Plataforma " are the same team.
+const teamKey = (name) => String(name ?? '').trim().toLowerCase();
+
+/**
+ * Whom this person is shown in their own panel, out of the company's people:
+ * an administrator everyone, a team lead the teams they lead (and their own),
+ * anybody else the team they are in. Never themselves.
+ */
+function peopleFor(user, people = []) {
+  const others = people.filter((p) => p.id !== user?.id);
+  if (user?.role === 'admin') return { scope: 'everyone', teams: [], people: others };
+  const leads = (user?.leads ?? []).filter((t) => teamKey(t));
+  const own = teamKey(user?.team) ? [user.team.trim()] : [];
+  const teams = [...new Map([...leads, ...own].map((t) => [teamKey(t), t])).values()];
+  const keys = new Set(teams.map(teamKey));
+  return { scope: leads.length ? 'leads' : own.length ? 'team' : 'none', teams, people: others.filter((p) => keys.has(teamKey(p.team))) };
+}
+
+module.exports = { OrgService, peopleFor };

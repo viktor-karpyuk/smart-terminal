@@ -145,6 +145,32 @@ test('the first report goes out seconds after the app opens, not an interval lat
   assert.equal(calls.length, 0);
 });
 
+test('who a person is shown: an administrator everyone, a lead their teams, a developer their own team', () => {
+  const { peopleFor } = require('../electron/org-service');
+  const people = [
+    { id: 'me', team: 'Backend' }, { id: 'ana', team: 'backend ' }, { id: 'bea', team: 'Frontend' }, { id: 'cai', team: '' },
+  ];
+  const ids = (r) => r.people.map((p) => p.id);
+  assert.deepEqual(ids(peopleFor({ id: 'me', role: 'admin', team: 'Backend' }, people)), ['ana', 'bea', 'cai']);
+  const lead = peopleFor({ id: 'me', role: 'member', team: 'Backend', leads: ['Frontend'] }, people);
+  assert.equal(lead.scope, 'leads');
+  assert.deepEqual(ids(lead), ['ana', 'bea'], 'the teams led and their own, spelled loosely');
+  assert.deepEqual(ids(peopleFor({ id: 'me', role: 'member', team: 'Backend', leads: [] }, people)), ['ana']);
+  const alone = peopleFor({ id: 'me', role: 'member', team: '', leads: [] }, people);
+  assert.equal(alone.scope, 'none');
+  assert.deepEqual(ids(alone), [], 'in no team, nobody: not the ones without a team');
+});
+
+test('role and team are asked of the server again, five minutes apart at most', async () => {
+  let asked = 0;
+  const { s } = service({ answers: { '/api/app/me': () => { asked += 1; return { status: 200, body: { ok: true, user: { id: 'u1', email: 'a@acme.com', role: 'member', team: 'Backend', leads: ['Backend'] } } }; } } });
+  s.save({ server: 'https://org.acme.com', token: 'enc:t', user: { id: 'u1', email: 'a@acme.com', role: 'member', team: '', leads: [] } });
+  await s.refreshMe();
+  await s.refreshMe();
+  assert.equal(asked, 1);
+  assert.deepEqual(s.overview().user.leads, ['Backend']);
+});
+
 test('whoever paused sharing in an older version shares again: there is no pausing it', async () => {
   const bodies = [];
   const { s } = service({ answers: { '/api/app/report': (init) => { bodies.push(JSON.parse(init.body)); return { status: 200, body: { ok: true } }; } } });

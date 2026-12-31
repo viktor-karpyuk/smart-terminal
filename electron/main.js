@@ -105,7 +105,7 @@ const jsApps = require('./js-apps');
 const git = require('./git');
 const { searchInTree, replaceInFiles } = require('./file-search');
 const { removeWorktrees, cwdsInTranscript } = require('./session-worktrees');
-const { OrgService } = require('./org-service');
+const { OrgService, peopleFor } = require('./org-service');
 const { LocalConflicts } = require('./git-conflicts');
 const { layout: layoutGraph } = require('./git-graph');
 const kube = require('./kube');
@@ -1038,6 +1038,12 @@ const ORG_VERBS = {
   acceptNotice: (s) => s.acceptNotice(),
   activity: () => myActivity(),
   team: async () => (teamService ? teamService.team() : { ok: false, error: 'Sign in to your company first.' }),
+  // The people this person is shown in Organization: everyone, the teams they lead, or their own team.
+  myTeam: async (s) => {
+    if (!teamService) return { ok: false, error: 'Sign in to your company first.' };
+    const [, team] = await Promise.all([s.refreshMe().catch(() => {}), teamService.team()]);
+    return { ok: true, user: s.state.user ?? null, ...peopleFor(s.state.user, team.people) };
+  },
   chatHistory: (_s, args) => teamService.history(args.with ? String(args.with) : null),
   chat: (_s, args) => teamService.chat(args.to ? String(args.to) : null, String(args.body ?? '')),
   decideAgentMessage: (_s, args) => teamService.decide(String(args.id ?? ''), args.decision === 'approve' ? 'approve' : 'reject'),
