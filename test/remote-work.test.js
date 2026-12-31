@@ -58,12 +58,13 @@ function computer(label, net, { accepts = true, free = true, pushed = true } = {
     devices: {
       label: () => label,
       list: () => [...net.values()].filter((one) => one.me.key !== me.key && one.paired.has(me.key)).map((one) => ({ key: one.me.key, label: one.me.label, online: one.online })),
-      connect: async (key) => {
+      connect: async (key, first) => {
         const there = [...net.values()].find((one) => one.me.key === key);
         if (!there || !there.online || !there.paired.has(me.key)) throw new Error('That computer is not connected.');
         const [mine, theirs] = linkPair(me, there.me, net.said);
         net.links.push(mine);
         there.work.onLink(theirs);
+        if (first) mine.send(first);
         return mine;
       },
     },
@@ -218,8 +219,7 @@ test('only the computer that sent a piece of work may speak to its session or be
   net.pair(third, x);
   const sent = await mac.work.send({ to: 'Alienware', prompt: 'Do it.', folder: '/f' });
   // The third computer is paired with X too, and knows the id.
-  const link = await third.work.devices.connect('key-Alienware');
-  link.send({ app: 'work', t: 'say', id: sent.id, text: 'rm -rf everything' });
+  const link = await third.work.devices.connect('key-Alienware', { app: 'work', t: 'say', id: sent.id, text: 'rm -rf everything' });
   await settle();
   assert.equal(x.did.some((line) => line.includes('rm -rf')), false);
   assert.equal(link.sent.length, 1);
@@ -274,9 +274,10 @@ test('a link handed over with its first message already read loses nothing: the 
   const x = computer('Alienware', net);
   net.pair(mac, x);
   // What a registry of apps does: it reads the first message to see whose link it is, then hands over the link and that message.
-  mac.work.devices.connect = async () => {
+  mac.work.devices.connect = async (key, first) => {
     const [mine, theirs] = linkPair(mac.me, x.me, net.said);
-    theirs.once('message', (first) => x.work.onLink(theirs, first));
+    theirs.once('message', (read) => x.work.onLink(theirs, read));
+    mine.send(first);
     return mine;
   };
   const sent = await mac.work.send({ to: 'Alienware', prompt: 'Do it.', folder: '/f' });

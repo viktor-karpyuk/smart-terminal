@@ -84,9 +84,29 @@ function split(buffer) {
   return parts;
 }
 
+/**
+ * What has arrived on a link for this app and nobody has taken yet. A link is
+ * listened to from the moment it is had, so an answer that comes back before
+ * the code that wants it has asked is waiting for it rather than lost.
+ */
+function inboxOf(link) {
+  if (!link.workInbox) {
+    link.workInbox = [];
+    link.on('message', (message) => {
+      if (message?.app !== APP) return;
+      link.workInbox.push(message);
+      if (link.workInbox.length > 64) link.workInbox.shift();
+    });
+  }
+  return link.workInbox;
+}
+
 /** One answer on a link, or the reason there was none. */
 function reply(link, accept, ms, setTimer, clearTimer) {
   return new Promise((resolve, reject) => {
+    const inbox = inboxOf(link);
+    const waiting = inbox.findIndex((message) => accept(message));
+    if (waiting >= 0) return resolve(inbox.splice(waiting, 1)[0]);
     let timer = null;
     const done = (fn, value) => {
       if (timer) clearTimer(timer);
@@ -95,7 +115,10 @@ function reply(link, accept, ms, setTimer, clearTimer) {
       fn(value);
     };
     const onMessage = (message) => {
-      if (message?.app === APP && accept(message)) done(resolve, message);
+      if (message?.app !== APP || !accept(message)) return;
+      const at = inbox.indexOf(message);
+      if (at >= 0) inbox.splice(at, 1);
+      done(resolve, message);
     };
     const onClose = (reason) => done(reject, new Error(String(reason || 'The link to the other computer closed.')));
     timer = setTimer(() => done(reject, new Error('The other computer did not answer in time.')), ms);
@@ -109,7 +132,7 @@ class RemoteWork {
   /**
    * @param {object} deps
    * @param {{ get(): object, set(next: object): void }} deps.store where the jobs are kept
-   * @param {{ list(): Array<{key, label, online}>, connect(key): Promise<object>, label(): string }} deps.devices the paired computers
+   * @param {{ list(): Array<{key, label, online}>, connect(key, first): Promise<object>, label(): string }} deps.devices the paired computers; `connect` opens a link and sends `first` as its first message
    * @param {object} deps.files git and the disk: describe, patch, conversation (here); prepare, applyPatch, placeConversation (there)
    * @param {object} deps.sessions isFree, folderOf, titleOf, open, tell, close, note
    * @param {() => boolean} deps.accepts whether this computer takes work from its paired ones
@@ -222,9 +245,10 @@ class RemoteWork {
     let link = null;
     try {
       if (total > MAX_TRANSFER_BYTES) throw new Error('That conversation is too large to send. Compact it first, then hand it over.');
-      link = await this.devices.connect(job.to.key);
       const pieces = blobs.flatMap((blob) => split(blob.data).map((piece, seq) => ({ what: blob.what, seq, piece })));
-      link.send({ app: APP, t: 'offer', id: job.id, ...offer, from: { label: this.devices.label() }, parts: pieces.length, bytes: total });
+      // The request is the link's first message: it is what says whose link this is, and it is sent as the link is opened.
+      link = await this.devices.connect(job.to.key, { app: APP, t: 'offer', id: job.id, ...offer, from: { label: this.devices.label() }, parts: pieces.length, bytes: total });
+      inboxOf(link);
       let refused = null;
       for (const [n, one] of pieces.entries()) {
         // One at a time: the next goes when this one is there. A refusal in the middle ends it.
@@ -257,11 +281,9 @@ class RemoteWork {
     if (!job || job.direction !== 'out') throw new Error('That is not work this computer sent.');
     const words = String(text ?? '').trim().slice(0, PROMPT_MAX);
     if (!words) throw new Error('Say something.');
-    const link = await this.devices.connect(job.to.key);
+    const link = await this.devices.connect(job.to.key, { app: APP, t: 'say', id, text: words });
     try {
-      const answered = reply(link, (m) => m.id === id && (m.t === 'ack' || m.t === 'refused'), ACK_MS, this.setTimer, this.clearTimer);
-      link.send({ app: APP, t: 'say', id, text: words });
-      const answer = await answered;
+      const answer = await reply(link, (m) => m.id === id && (m.t === 'ack' || m.t === 'refused'), ACK_MS, this.setTimer, this.clearTimer);
       if (answer.t === 'refused') throw new Error(String(answer.reason ?? 'It could not be told.'));
     } finally {
       link.close();
@@ -417,11 +439,12 @@ class RemoteWork {
         if (!online) continue;
         let link = null;
         try {
-          link = await this.devices.connect(job.from.key);
           for (const status of job.outbox) {
-            const acked = reply(link, (m) => m.id === job.id && m.t === 'ack' && m.seq === status.seq, ACK_MS, this.setTimer, this.clearTimer);
-            link.send({ app: APP, t: 'status', id: job.id, ...status });
-            await acked;
+            const news = { app: APP, t: 'status', id: job.id, ...status };
+            // The first piece of news opens the link; any other goes on it.
+            if (link) link.send(news);
+            else link = await this.devices.connect(job.from.key, news);
+            await reply(link, (m) => m.id === job.id && m.t === 'ack' && m.seq === status.seq, ACK_MS, this.setTimer, this.clearTimer);
           }
           const now = this.job(job.id);
           if (now) this.put({ ...now, outbox: (now.outbox ?? []).filter((one) => !job.outbox.some((sent) => sent.seq === one.seq)) });

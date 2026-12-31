@@ -130,3 +130,29 @@ test('a computer that is connected but was never paired cannot send work here, w
   assert.equal(x.jobs().length, 0);
   await assert.rejects(third.work.send({ to: 'Alienware', prompt: 'x', folder: '/a' }), /Pair them first/);
 });
+
+test('where the app opens the links itself, the request is the first message it sends, and it is sent once', async (t) => {
+  const { mac, x, pair, paired } = setup(t);
+  await pair(mac, x);
+  // The app's own way of opening a link: it keeps a record of it, and sends the first message under the app's name.
+  const opened = [];
+  const viaService = workDevicesOver({
+    links: mac.links,
+    paired: () => paired.mac,
+    open: async (peerId, key, app, first) => {
+      opened.push([peerId, app, first.t]);
+      const link = await mac.links.open(peerId, { key });
+      link.send({ ...first, app });
+      return link;
+    },
+  });
+  mac.work.devices.connect = viaService.connect;
+  const offers = [];
+  x.links.on('link', (link) => link.on('message', (m) => { if (m.t === 'offer') offers.push(m.id); }));
+  const sent = await mac.work.send({ to: 'Alienware', prompt: 'Do it.', folder: '/a' });
+  assert.equal(sent.state, 'working');
+  assert.deepEqual(opened, [['x', 'work', 'offer']]);
+  assert.deepEqual(offers, [sent.id], 'once, not once by each');
+  // A key that was never paired is not even tried.
+  await assert.rejects(viaService.connect('not-a-paired-key', { t: 'offer' }), /not paired/);
+});

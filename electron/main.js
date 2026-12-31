@@ -1836,12 +1836,13 @@ let workDevices = {
  * The links to the paired computers are up: work goes over them from now on.
  * Called once by whatever makes the DeviceLinks, with the computers this one
  * was paired with (`paired()` → `[{ key, label }]`, as stored when they paired)
- * and, when it has one, its `register(app, handler)`.
+ * and, when it has them, its `register(app, handler)` and its
+ * `open(peerId, key, app, first)`.
  * Links are shared with whatever else rides them; what is not under this
  * app's name on one is left alone.
  */
-function attachWorkLinks({ links, paired, register = null }) {
-  workDevices = workDevicesOver({ links, paired });
+function attachWorkLinks({ links, paired, register = null, open = null }) {
+  workDevices = workDevicesOver({ links, paired, open });
   // Where links are handed out by what their first message is for, this app's are asked for by name, and that first message comes with the link.
   if (register) register('work', (link, first) => remoteWork?.onLink(link, first));
   else links.on('link', (link) => remoteWork?.onLink(link));
@@ -1940,7 +1941,7 @@ function createRemoteWork() {
     files,
     devices: {
       list: () => workDevices.list(),
-      connect: (key) => workDevices.connect(key),
+      connect: (key, first) => workDevices.connect(key, first),
       label: () => orgService?.deviceName() ?? os.hostname(),
     },
     accepts: () => store.get().accepts !== false,
