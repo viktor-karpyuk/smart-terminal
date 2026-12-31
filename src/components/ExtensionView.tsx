@@ -438,8 +438,14 @@ function Frame({
         } else if (message.name === 'openBeside') {
           // Where the copy starts is the panel's business and opaque here, as
           // with `remember`; where it goes is the app's, and only these two.
-          const side = message.payload?.side === 'bottom' ? 'bottom' : 'right';
-          useStore.getState().openExtensionBeside(panelId, message.payload?.resume ?? null, side);
+          // A tab of its own is the third place, and only a shipped panel names it: a tab's name is what a
+          // person reads to know what they are about to type into.
+          const side = message.payload?.side === 'bottom' ? 'bottom' : message.payload?.side === 'tab' ? 'tab' : 'right';
+          const title = view.trusted && typeof message.payload?.title === 'string' ? message.payload.title.trim().slice(0, 60) : '';
+          useStore.getState().openExtensionBeside(panelId, message.payload?.resume ?? null, side, title || undefined);
+        } else if (message.name === 'title' && view.trusted && typeof message.payload?.text === 'string') {
+          const title = message.payload.text.trim().slice(0, 60);
+          if (title) useStore.getState().titleExtension(panelId, title);
         } else if (message.name === 'openClusterAt' && view.trusted && typeof message.payload?.context === 'string') {
           // Services' Kubernetes node: one cluster's own tab, at the kind of resource picked there.
           const kind = typeof message.payload.kind === 'string' && /^[a-z]{2,40}$/.test(message.payload.kind) ? message.payload.kind : null;
