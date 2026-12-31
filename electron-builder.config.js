@@ -105,10 +105,11 @@ module.exports = {
     'electron/jenkins-index-worker.js', 'electron/jenkins-extras.js', 'electron/jenkins-redact.js',
     // A cluster's big reads are run and shaped in a thread of their own.
     'electron/kube-worker.js', 'electron/kube.js', 'electron/kube-map.js', 'electron/kube-edit.js', 'electron/cli-env.js'],
-  // Remote Control's Remote Desktop helper (native/rdp-helper/build.sh): started as a program, so it sits beside the
-  // archive. Built on the machine that packages — a Mac cannot build the Linux one — and simply absent when it was not.
-  extraResources: [{ from: 'native/rdp-helper/out', to: 'rdp', filter: ['rc-rdp-helper'] }],
   mac: {
+    // Remote Control's Remote Desktop helper (native/rdp-helper/build.sh): started as a program, so it sits beside the
+    // archive. Under `mac` because the one a Mac builds is a Mac program: the Linux and Windows packages are made from
+    // this same folder, and would otherwise carry a helper they cannot run. Absent when it was not built.
+    extraResources: [{ from: 'native/rdp-helper/out', to: 'rdp', filter: ['rc-rdp-helper'] }],
     target: [
       { target: 'dmg', arch: ['arm64'] },
       { target: 'dir', arch: ['arm64'] },
