@@ -253,6 +253,8 @@ const unsavedByWindow = new Map();
 /** Windows whose unsaved edits the person agreed to lose: their refusal to unload is overruled. */
 const discardingWindows = new Set();
 let discardAll = false;
+/** Restart, rather than quit: the app opens again once the quit has gone through. Undone by a quit that is cancelled. */
+let relaunchRequested = false;
 
 /** "2 files have changes that were not saved" — asked before anything is ended. True to go on and lose them. */
 async function confirmDiscarding(parent, count, scope) {
@@ -1906,8 +1908,34 @@ function drawMenu() {
   buildMenu(sendToFocused, () => createWindow(), () => {
     const found = db.lastClosedWindow([...windows.keys()]);
     if (found) createWindow(found.id, found.bounds);
-  }, () => offerWorktreeCleanup(), groups);
+  }, () => offerWorktreeCleanup(), groups, appOps);
 }
+
+/*
+ * What the app menu does to the app and its windows. Every close goes through
+ * the window's own close, so each still asks about unsaved files and running
+ * sessions; restart is a quit, with the same questions, that opens again.
+ */
+const appOps = {
+  restart() {
+    relaunchRequested = true;
+    app.quit();
+  },
+  reloadWindow() {
+    const win = BrowserWindow.getFocusedWindow();
+    if (win && !win.isDestroyed()) win.webContents.reload();
+  },
+  closeWindow() {
+    BrowserWindow.getFocusedWindow()?.close();
+  },
+  closeOtherWindows() {
+    const front = BrowserWindow.getFocusedWindow();
+    for (const win of BrowserWindow.getAllWindows()) if (win !== front && !win.isDestroyed()) win.close();
+  },
+  closeAllWindows() {
+    for (const win of BrowserWindow.getAllWindows()) if (!win.isDestroyed()) win.close();
+  },
+};
 
 function drawMenuSoon() {
   clearTimeout(menuTimer);
@@ -6436,14 +6464,16 @@ async function confirmClosing(parent, { total, claude, spring: apps = 0 }, scope
 
   const { response } = await dialog.showMessageBox(parent ?? undefined, {
     type: 'warning',
-    buttons: [scope === 'window' ? 'Close window' : 'Quit', 'Keep working'],
+    buttons: [scope === 'window' ? 'Close window' : scope === 'restart' ? 'Restart' : 'Quit', 'Keep working'],
     defaultId: 1,
     cancelId: 1,
     message:
       scope === 'window'
         ? `Close this window and end ${sessions}?`
-        : `Quit and end ${sessions}?`,
-    detail: `Whatever those terminals are running stops.${kept}`,
+        : scope === 'restart'
+          ? `Restart and end ${sessions}?`
+          : `Quit and end ${sessions}?`,
+    detail: `Whatever those terminals are running stops.${scope === 'restart' ? ' The windows open again as they were.' : ''}${kept}`,
   });
   return response === 0;
 }
@@ -6606,6 +6636,7 @@ app.on('will-quit', () => {
  */
 function quitFailed(error) {
   console.warn(`[quit] a step failed: ${error?.stack ?? error}`);
+  relaunchRequested = false;
   updates?.quitCancelled();
 }
 
@@ -6615,7 +6646,7 @@ app.on('before-quit', (event) => {
   if (unsaved) {
     event.preventDefault();
     settleUnsaved([...windows.entries()], 'app').then((confirmed) => {
-      if (!confirmed) { updates?.quitCancelled(); return; }
+      if (!confirmed) { relaunchRequested = false; updates?.quitCancelled(); return; }
       discardAll = true;
       setImmediate(() => app.quit());
     }).catch(quitFailed);
@@ -6627,8 +6658,9 @@ app.on('before-quit', (event) => {
     running.spring = springRuns.liveCount;
     if (running.total || running.spring) {
       event.preventDefault();
-      confirmClosing(BrowserWindow.getFocusedWindow(), running, 'app').then((confirmed) => {
+      confirmClosing(BrowserWindow.getFocusedWindow(), running, relaunchRequested ? 'restart' : 'app').then((confirmed) => {
         if (!confirmed) {
+          relaunchRequested = false;
           // An install asked for this quit and the quit was refused, so the
           // install is not happening. The script waiting outside works that out
           // for itself and leaves; the panel has to be told.
@@ -6671,6 +6703,8 @@ app.on('before-quit', (event) => {
   if (isQuitting) return;
 
   isQuitting = true;
+  // Asked for from the menu: the new copy starts once this one has exited.
+  if (relaunchRequested) app.relaunch();
   // Re-assert every window still on screen as open. Relying on the close handler
   // to skip itself is one flag away from losing a window on the next launch, and
   // a window that does not come back takes its whole layout with it.
