@@ -1730,7 +1730,7 @@ function LauncherButton({ viewId, title, icon }: { viewId: string; title: string
       aria-pressed={showing}
       onClick={() => useStore.getState().launchExtensionView(viewId)}
     >
-      {icon === 'review' ? <ReviewIcon /> : icon === 'teams' ? <TeamsIcon /> : icon === 'send' ? <SendIcon /> : icon === 'jenkins' ? <JenkinsIcon /> : icon === 'remote' ? <RemoteIcon /> : icon === 'timelogbook' ? <TimelogbookIcon /> : icon === 'tasks' ? <TasksIcon /> : icon === 'kubrik' ? <KubrikIcon /> : icon === 'database' ? <DatabaseIcon /> : icon === 'forward' ? <ForwardIcon /> : icon === 'screen' ? <ScreenIcon /> : icon === 'org' ? <OrgIcon /> : icon === 'team' ? <TeamIcon /> : <ExtensionsIcon />}
+      {icon === 'review' ? <ReviewIcon /> : icon === 'teams' ? <TeamsIcon /> : icon === 'send' ? <SendIcon /> : icon === 'jenkins' ? <JenkinsIcon /> : icon === 'remote' ? <RemoteIcon /> : icon === 'timelogbook' ? <TimelogbookIcon /> : icon === 'tasks' ? <TasksIcon /> : icon === 'kubrik' ? <KubrikIcon /> : icon === 'database' ? <DatabaseIcon /> : icon === 'forward' ? <ForwardIcon /> : icon === 'screen' ? <ScreenIcon /> : icon === 'computers' ? <ComputersIcon /> : icon === 'org' ? <OrgIcon /> : icon === 'team' ? <TeamIcon /> : <ExtensionsIcon />}
       {remoteDot ? <span className={`activity-dot is-${remoteDot}`} aria-hidden="true" /> : null}
       {remote && remote.viewers.length > 0 && !remote.error ? <span className="remote-count" aria-hidden="true">{remote.viewers.length}</span> : null}
     </button>
@@ -1872,6 +1872,18 @@ function ScreenIcon() {
       <path d="M8.5 20.5h7" />
       <path d="M12 16.5v4" />
       <path d="m10.5 7.5 4.6 2-2 .7-.7 2z" />
+    </svg>
+  );
+}
+
+/** Two computers, one behind the other: the person's other computers. */
+function ComputersIcon() {
+  return (
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.95" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M7 4.5h12a2 2 0 0 1 2 2v7.5" />
+      <rect x="3" y="8" width="14" height="9.5" rx="2" />
+      <path d="M7 21h6" />
+      <path d="M10 17.5V21" />
     </svg>
   );
 }

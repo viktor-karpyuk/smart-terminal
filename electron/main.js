@@ -690,7 +690,15 @@ let remoteClient = null;
 
 /** What the page shows in Computers: the links, and who controls what. */
 function computersStatus() {
-  return { ...deviceLinks.status(), controlledBy: remoteHost?.list() ?? [], windows: remoteClient?.list() ?? [] };
+  return {
+    ...deviceLinks.status(),
+    // Whether this computer is signed in to a team server and connected to it: links ride that connection.
+    connected: Boolean(orgRelay?.connected),
+    allowed: deviceLinks.links.allowed !== false,
+    name: os.hostname().replace(/\.local$/, ''),
+    controlledBy: remoteHost?.list() ?? [],
+    windows: remoteClient?.list() ?? [],
+  };
 }
 
 /** A window of another computer: this app's own page, its calls sent there (preload.js, remote-client.js). */
@@ -4313,6 +4321,11 @@ function registerIpc() {
           return { ok: true };
         case 'openRemote':
           return await remoteClient.open(String(a.key ?? ''));
+        case 'endControl':
+          // From in front of this computer: one that controls it, or every one.
+          if (a.windowId) remoteHost?.viewers.get(String(a.windowId))?.link.close('Stopped from that computer.');
+          else remoteHost?.closeAll('Stopped from that computer.');
+          return { ok: true };
         default:
           return { ok: false, error: `Unknown: ${name}` };
       }

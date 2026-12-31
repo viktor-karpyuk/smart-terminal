@@ -1,0 +1,22 @@
+{
+  "id": "computers",
+  "name": "Computers",
+  "version": "1.0.0",
+  "author": "Smart Terminal",
+  "summary": "Your other computers: pair them once, then open one in a window here and work in it as if you were there.",
+  "description": "Every computer where you are signed in to your team server shows up here. Pair two of them once, in front of both: each shows a six-digit code, and you say they match. From then on they talk end to end encrypted, through the team server, which passes on what they say and cannot read it. Open a paired computer and it comes up in a window of its own here: its sessions, its Claude, its files, git and extensions, all running over there, and still running when you close the window or the connection drops. A computer is only ever controlled when you turn that on in front of it, it says so while it happens, and you can stop it from either side.",
+  "contributes": {
+    "panels": [
+      {
+        "id": "computers",
+        "title": "Computers",
+        "summary": "Your other computers: pair one, let it be controlled, open it in a window.",
+        "needs": null,
+        "launcher": true,
+        "icon": "computers",
+        "listens": ["computers"],
+        "render": "panel.html"
+      }
+    ]
+  }
+}
