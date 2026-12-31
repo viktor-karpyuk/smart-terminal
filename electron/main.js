@@ -27,6 +27,7 @@ const setupBundle = require('./setup-bundle');
 const setupTransfer = require('./setup-transfer');
 const { RemoteWork } = require('./remote-work');
 const { RemoteWorkFiles, remoteKey } = require('./remote-work-files');
+const { workDevicesOver } = require('./remote-work-devices');
 const { trustFolder } = require('./claude-trust');
 const { Database } = require('./database');
 const { sizeReader } = require('./db-sizes');
@@ -1831,6 +1832,20 @@ let workDevices = {
   list: () => [],
   connect: async () => { throw new Error('No other computer of yours is paired with this one.'); },
 };
+/**
+ * The links to the paired computers are up: work goes over them from now on.
+ * Called once by whatever makes the DeviceLinks, with the computers this one
+ * was paired with (`paired()` → `[{ key, label }]`, as stored when they paired).
+ * Links are shared with whatever else rides them; what is not under this
+ * app's name on one is left alone.
+ */
+function attachWorkLinks({ links, paired }) {
+  workDevices = workDevicesOver({ links, paired });
+  links.on('link', (link) => remoteWork?.onLink(link));
+  // A computer came back: what it was not told while it was away is said now.
+  links.on('peers', () => void remoteWork?.flush());
+}
+
 /** Sessions the other computer asked this one to open, waiting for a window to open them: id → what to open, and who is waiting to hear. */
 const remoteOpens = new Map();
 const REMOTE_OPEN_MS = 2 * 60 * 1000;
