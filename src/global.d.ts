@@ -1251,6 +1251,8 @@ interface TreeChange {
 interface Window {
     api: {
       platform: string;
+      /** The other computer this window is, or '' in this computer's own windows. */
+      remoteMachine: string;
       windowId: string;
       /** The whole workbench, or one project in an IDE window of its own. */
       windowKind: 'main' | 'ide' | 'panel';
@@ -1259,6 +1261,10 @@ interface Window {
         giveBack(payload: { panels: Panel[]; buffers: EditorBuffer[]; sessions: IdeHandoffSession[] }): Promise<{ ok: boolean; error?: string }>;
         take(): Promise<IdeHandoff | null>;
         onHandoff(handler: () => void): () => void;
+        giveSessions(payload: { to: string; sessions: IdeHandoffSession[] }): Promise<{ ok: boolean; error?: string }>;
+        sessionsElsewhere(): Promise<{ id: string; title: string; kind: string; cwd: string; windowId: string; window: string }[]>;
+        takeSessions(sessionIds: string[]): Promise<{ ok: boolean; error?: string }>;
+        onGive(handler: (payload: { sessionIds: string[]; to: string }) => void): () => void;
         showing(sessionId: string, active: string | null, open: string[]): void;
       };
       newWindow(): void;

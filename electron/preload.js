@@ -27,27 +27,20 @@ const windowKind = (() => {
 const remoteMachine = process.argv.find((arg) => arg.startsWith('--smart-terminal-remote='))?.split('=').slice(1).join('=') ?? '';
 if (remoteMachine) {
   const { HERE } = require('./remote-wire');
+  const ui = require('./remote-window-ui');
   const invokeHere = ipcRenderer.invoke.bind(ipcRenderer);
   const sendHere = ipcRenderer.send.bind(ipcRenderer);
-  ipcRenderer.invoke = (channel, ...args) => (HERE.has(channel) ? invokeHere(channel, ...args) : invokeHere('remote-machine:invoke', channel, args));
-  ipcRenderer.send = (channel, ...args) => (HERE.has(channel) ? sendHere(channel, ...args) : sendHere('remote-machine:send', channel, args));
   const label = decodeURIComponent(remoteMachine);
+  const invokeThere = (channel, ...args) => invokeHere('remote-machine:invoke', channel, args);
+  ipcRenderer.invoke = (channel, ...args) => {
+    // A native picker would open on that computer's screen, for nobody: this one walks its folders here.
+    if (channel === 'system:pick-directory') return ui.pick({ label, invoke: invokeThere, startIn: args[0] }).then((r) => r?.path ?? null);
+    if (channel === 'project:pick') return ui.pick({ label, invoke: invokeThere, startIn: args[0]?.startIn, title: 'Open Project', files: true });
+    return HERE.has(channel) ? invokeHere(channel, ...args) : invokeThere(channel, ...args);
+  };
+  ipcRenderer.send = (channel, ...args) => (HERE.has(channel) ? sendHere(channel, ...args) : sendHere('remote-machine:send', channel, args));
   window.addEventListener('DOMContentLoaded', () => {
-    const strip = document.createElement('div');
-    strip.setAttribute('role', 'status');
-    strip.style.cssText = 'position:fixed;left:50%;bottom:30px;transform:translateX(-50%);z-index:2147483647;pointer-events:none;'
-      + 'font:500 11px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;letter-spacing:.02em;padding:5px 10px;border-radius:999px;'
-      + 'background:rgba(76,141,255,.16);color:#9fc2ff;border:1px solid rgba(76,141,255,.35);backdrop-filter:blur(6px);';
-    const show = (connected, reason) => {
-      strip.textContent = connected ? `● ${label}` : `○ ${label} — reconnecting…`;
-      strip.title = connected ? `This window is ${label}: everything in it runs there.` : String(reason || '');
-      strip.style.background = connected ? 'rgba(76,141,255,.16)' : 'rgba(255,170,60,.16)';
-      strip.style.color = connected ? '#9fc2ff' : '#ffc884';
-      strip.style.borderColor = connected ? 'rgba(76,141,255,.35)' : 'rgba(255,170,60,.4)';
-    };
-    show(true);
-    document.body.appendChild(strip);
-    ipcRenderer.on('remote-machine:state', (_event, state) => show(Boolean(state?.connected), state?.reason));
+    ui.install({ label, invoke: invokeThere, onState: (handler) => ipcRenderer.on('remote-machine:state', (_event, state) => handler(state)) });
   });
 }
 
@@ -64,6 +57,11 @@ contextBridge.exposeInMainWorld('api', {
     giveBack: (payload) => ipcRenderer.invoke('window:return-ide', payload),
     take: () => ipcRenderer.invoke('window:take-handoff'),
     onHandoff: (handler) => on('window:handoff', handler),
+    /** Running sessions, moved as tabs: given to another window, and taken from this computer's other windows. */
+    giveSessions: (payload) => ipcRenderer.invoke('window:give-sessions', payload),
+    sessionsElsewhere: () => ipcRenderer.invoke('window:sessions-elsewhere'),
+    takeSessions: (sessionIds) => ipcRenderer.invoke('window:take-sessions', { sessionIds }),
+    onGive: (handler) => on('window:give', handler),
     /** What a folder shows, told to its project's session. */
     showing: (sessionId, active, open) => ipcRenderer.send('ide:showing', { sessionId, active, open }),
   },

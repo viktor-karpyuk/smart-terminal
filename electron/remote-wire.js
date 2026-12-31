@@ -70,6 +70,8 @@ const HERE = new Set([
   'system:save-text',
   'app:set-badge',
   'window:focus',
+  // A panel's document is staged where its frame loads it: in this window, here. It came from over there.
+  'extensions:stage-panel',
 ]);
 
 /**

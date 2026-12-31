@@ -132,7 +132,9 @@ const { KubrikService } = require('./kubrik-service');
 const { ForgeMcp } = require('./forge-mcp');
 const { SessionSecrets } = require('./session-secrets');
 const { ensurePrivateDir } = require('./socket-guard');
-const { serveMedia } = require('./media');
+const { serveMedia, pathFrom: mediaPathFrom } = require('./media');
+/** The most of a media file a window of another computer is sent at once. */
+const MEDIA_PIECE = 8 * 1024 * 1024;
 const { TeamsBot } = require('./teams-bot');
 const { resolvedPath } = require('./cli-env');
 
@@ -702,7 +704,24 @@ function computersStatus() {
 }
 
 /** A window of another computer: this app's own page, its calls sent there (preload.js, remote-client.js). */
-function makeRemoteWindow({ windowId, label, platform }) {
+/**
+ * Each other computer's windows in a session of their own: what their pages
+ * keep is kept apart, and their media comes from that computer, not this one.
+ * Panels are staged here, by the page: their documents came from over there.
+ */
+const remotePartitions = new Set();
+function remotePartition(key) {
+  const name = `persist:remote-${createHash('sha256').update(String(key)).digest('hex').slice(0, 24)}`;
+  if (!remotePartitions.has(name)) {
+    remotePartitions.add(name);
+    const ses = session.fromPartition(name);
+    ses.protocol.handle('panel', (request) => servePanel(request));
+    ses.protocol.handle('media', (request) => remoteClient.media(key, request));
+  }
+  return name;
+}
+
+function makeRemoteWindow({ windowId, label, platform, key }) {
   const win = new BrowserWindow({
     width: 1500,
     height: 950,
@@ -722,6 +741,7 @@ function makeRemoteWindow({ windowId, label, platform }) {
         `--smart-terminal-remote=${encodeURIComponent(label)}`,
         `--smart-terminal-remote-platform=${platform || process.platform}`,
       ],
+      partition: remotePartition(key),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
@@ -779,7 +799,7 @@ function createDeviceLinks() {
     });
     remoteClient = new RemoteClient({
       service: deviceLinks,
-      makeWindow: ({ windowId, label, platform }) => makeRemoteWindow({ windowId, label, platform }),
+      makeWindow: ({ windowId, label, platform, key }) => makeRemoteWindow({ windowId, label, platform, key }),
       label: () => os.hostname().replace(/\.local$/, ''),
       log: (line) => console.log(`[remote-machine] ${line}`),
     });
@@ -4939,6 +4959,57 @@ function registerIpc() {
    * the workbench has taken it, not before, so its terminals are never left
    * with nobody to belong to.
    */
+  /*
+   * Running sessions moved between windows as tabs.
+   *
+   * Made for a window of another computer: it takes the sessions this
+   * computer's own windows have open, and gives them back, the way a project
+   * goes into an IDE window and back — the process never stops, its screen and
+   * what it printed on the way go with it. The window that has a session is
+   * the one that gives it: it holds the screen.
+   */
+  ipcMain.handle('window:sessions-elsewhere', (event) => {
+    const me = windowIdOf(event);
+    const out = [];
+    for (const id of liveSessions) {
+      const row = db.getSession(id);
+      if (!row?.windowId || row.windowId === me || isRemoteWindow(row.windowId)) continue;
+      const win = windows.get(row.windowId);
+      if (!win || win.isDestroyed()) continue;
+      out.push({ id, title: row.title ?? '', kind: row.kind, cwd: row.lastCwd || row.startCwd || '', windowId: row.windowId, window: win.getTitle() });
+    }
+    return out;
+  });
+  ipcMain.handle('window:take-sessions', (event, { sessionIds } = {}) => {
+    const me = windowIdOf(event);
+    if (!me || !Array.isArray(sessionIds) || !sessionIds.length) return { ok: false, error: 'Nothing to take.' };
+    const byWindow = new Map();
+    for (const id of sessionIds.map(String)) {
+      const owner = db.getSession(id)?.windowId;
+      if (!owner || owner === me || !windows.has(owner)) continue;
+      byWindow.set(owner, [...(byWindow.get(owner) ?? []), id]);
+    }
+    if (!byWindow.size) return { ok: false, error: 'Those sessions are not open in a window here any more.' };
+    for (const [owner, ids] of byWindow) {
+      const win = windows.get(owner);
+      if (win && !win.isDestroyed()) win.webContents.send('window:give', { sessionIds: ids, to: me });
+    }
+    return { ok: true };
+  });
+  ipcMain.handle('window:give-sessions', (event, { to, sessions } = {}) => {
+    const from = windowIdOf(event);
+    if (!from || !Array.isArray(sessions) || !sessions.length) return { ok: false, error: 'Nothing to move.' };
+    // Back to where this computer's own work is: its workbench last in front.
+    const target = to === 'workbench' ? lastWorkbenchWindow() : String(to ?? '');
+    const local = Boolean(target && windows.has(target) && !windows.get(target).isDestroyed());
+    const remote = isRemoteWindow(target) && Boolean(remoteHost?.connected(target));
+    if (!target || target === from || (!local && !remote)) return { ok: false, error: 'That window is not open.' };
+    holdHandoff(target, { from, buffers: [], sessions: sessions.map((one) => ({ ...one, panelId: '', slot: 'tab' })) });
+    if (local) windows.get(target).webContents.send('window:handoff');
+    else remoteHost.deliver(target, 'window:handoff');
+    return { ok: true };
+  });
+
   ipcMain.handle('window:return-ide', (event, payload = {}) => {
     const from = windowIdOf(event);
     if (!from || !Array.isArray(payload.panels) || !payload.panels.length) return { ok: false, error: 'Nothing to move back.' };
@@ -5169,6 +5240,28 @@ function registerIpc() {
   });
   ipcMain.handle('system:homedir', () => os.homedir());
   ipcMain.handle('system:paths', () => ({ home: os.homedir(), accountsRoot: accountsRoot() }));
+  /*
+   * A picture or a video a window of another computer shows, read here: the
+   * media protocol there asks for it over the link. One piece at a time, at
+   * most 8 MB, so a film is played as it is asked for and never sent whole.
+   */
+  ipcMain.handle('media:fetch', async (_e, { url, range } = {}) => {
+    const file = mediaPathFrom(String(url ?? ''));
+    if (!file) return { status: 400, headers: {}, body: null };
+    let asked = range ? String(range) : null;
+    if (!asked) {
+      try {
+        if (fs.statSync(file).size > MEDIA_PIECE) asked = `bytes=0-${MEDIA_PIECE - 1}`;
+      } catch { /* the answer says it is not there */ }
+    } else {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(asked);
+      if (m && (!m[2] || Number(m[2]) - Number(m[1]) >= MEDIA_PIECE)) asked = `bytes=${m[1]}-${Number(m[1]) + MEDIA_PIECE - 1}`;
+    }
+    const answer = await serveMedia(new Request(String(url), { headers: asked ? { range: asked } : {} }));
+    const body = answer.body ? Buffer.from(await answer.arrayBuffer()) : null;
+    return { status: answer.status, headers: Object.fromEntries(answer.headers), body };
+  });
+
   ipcMain.handle('system:pick-directory', async (event, startIn) => {
     const result = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender) ?? undefined, {
       properties: ['openDirectory', 'createDirectory'],
@@ -5236,6 +5329,30 @@ app.setAboutPanelOptions({
  */
 const stagedPanels = new Map();
 
+/** A staged panel's document, for its frame: in this computer's windows, and in windows of another computer. */
+function servePanel(request) {
+  const id = new URL(request.url).hostname;
+  const html = stagedPanels.get(id);
+  if (!html) return new Response('no such panel', { status: 404, headers: { 'content-type': 'text/plain' } });
+  return new Response(html, {
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      /*
+       * The panel's own policy, and a tighter one than the app's.
+       *
+       * Inline scripts and styles are exactly what a panel *is* — an
+       * extension brings one document and it runs — so those are allowed.
+       * Everything else is not: `default-src 'none'` covers `connect-src`,
+       * which means a panel can no longer reach the network. That was the one
+       * thing the sandbox never closed, and it closes here for free.
+       */
+      'content-security-policy':
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+        "img-src data:; font-src data:; connect-src 'none'",
+    },
+  });
+}
+
 /*
  * A launch that cannot get as far as a window must say so.
  *
@@ -5262,28 +5379,7 @@ function launchFailed(error) {
 
 if (isPrimaryInstance) app.whenReady().then(() => {
   protocol.handle('media', (request) => serveMedia(request));
-  protocol.handle('panel', (request) => {
-    const id = new URL(request.url).hostname;
-    const html = stagedPanels.get(id);
-    if (!html) return new Response('no such panel', { status: 404, headers: { 'content-type': 'text/plain' } });
-    return new Response(html, {
-      headers: {
-        'content-type': 'text/html; charset=utf-8',
-        /*
-         * The panel's own policy, and a tighter one than the app's.
-         *
-         * Inline scripts and styles are exactly what a panel *is* — an
-         * extension brings one document and it runs — so those are allowed.
-         * Everything else is not: `default-src 'none'` covers `connect-src`,
-         * which means a panel can no longer reach the network. That was the one
-         * thing the sandbox never closed, and it closes here for free.
-         */
-        'content-security-policy':
-          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
-          "img-src data:; font-src data:; connect-src 'none'",
-      },
-    });
-  });
+  protocol.handle('panel', (request) => servePanel(request));
 
   profiles = new ProfileStore();
   db = new Database();

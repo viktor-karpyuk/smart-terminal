@@ -928,8 +928,8 @@ export interface IdeHandoffSession {
   id: string;
   /** The folder panel whose terminal it is, so the panel finds it again on the other side. */
   panelId: string;
-  /** Where in the panel: its terminal at the foot, or its project session at the right. */
-  slot?: 'terminal' | 'side';
+  /** Where in the panel: its terminal at the foot, or its project session at the right; or a tab of its own. */
+  slot?: 'terminal' | 'side' | 'tab';
   ptyId: string | null;
   session: Session;
   screen: string;
