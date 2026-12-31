@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useStore } from '../state/store';
+import { useStore, giveSessions } from '../state/store';
 import type { Session } from '../state/types';
 import { Popover } from './Popover';
 import { leafOfTab } from '../state/layout';
@@ -123,6 +123,14 @@ function Menu({
         answer: the reading is already in hand, so the menu can say how the
         session is doing without being opened.
       */}
+      {/* In a window of another computer: back to that computer's own window, still running. */}
+      {window.api.remoteMachine && (
+        <MenuItem
+          label={`Give back to ${window.api.remoteMachine}`}
+          hint="keeps running"
+          onClick={run(() => void giveSessions([sessionId], 'workbench'))}
+        />
+      )}
       <MenuItem
         label="Session monitor"
         hint={health?.text}

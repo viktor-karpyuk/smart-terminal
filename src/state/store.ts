@@ -1269,6 +1269,8 @@ export const useStore = create<State>((set, get) => ({
     // A window made to take a project — or one a project is being moved back into — takes what was handed to it.
     if (handoff) applyHandoff(handoff);
     window.api.ideWindow.onHandoff(() => void takeHandoff());
+    // A window of another computer asked for sessions this window has: they go to it.
+    window.api.ideWindow.onGive(({ sessionIds, to }) => void giveSessions(sessionIds, to));
 
     /*
      * The update state, and then whatever it becomes.
@@ -5735,6 +5737,53 @@ export async function moveBackToWorkbench(): Promise<{ ok: boolean; error?: stri
   return answer;
 }
 
+/**
+ * Running sessions to another window as tabs of their own: a window of another
+ * computer takes them from this one, and gives them back. They go on running;
+ * their screen goes with them. Only tabs, in the layout or the dock: a folder's
+ * terminal goes with its folder.
+ */
+export async function giveSessions(sessionIds: string[], to: string): Promise<{ ok: boolean; error?: string }> {
+  const state = useStore.getState();
+  const tabs = new Set([...allTabs(state.layout), ...state.minimized.map((entry) => entry.sessionId)]);
+  const ids = sessionIds.filter((id) => state.sessions[id] && tabs.has(id));
+  if (!ids.length) return { ok: false, error: 'Only a session that is a tab of its own can move.' };
+  const sessions: IdeHandoffSession[] = ids.map((id) => ({ id, panelId: '', slot: 'tab' as const, ptyId: state.sessions[id].ptyId, session: state.sessions[id], screen: screenOf(id) }));
+  const answer = await window.api.ideWindow.giveSessions({ to, sessions });
+  if (answer.ok) letGoSessions(ids);
+  return answer;
+}
+
+/** Tabs that went to another window: forgotten here, and nothing stopped. */
+function letGoSessions(ids: string[]) {
+  for (const id of ids) {
+    const ptyId = useStore.getState().sessions[id]?.ptyId;
+    window.api.pty.forgetScrollback(id);
+    if (ptyId) ptyIndex.delete(ptyId);
+    disposeTerminal(id);
+    outputTails.delete(id);
+    window.clearTimeout(busyTimers.get(id));
+    busyTimers.delete(id);
+  }
+  useStore.setState((prev) => {
+    const sessions = { ...prev.sessions };
+    let layout = prev.layout;
+    for (const id of ids) {
+      delete sessions[id];
+      layout = removeTab(layout, id);
+    }
+    const leaves = allLeaves(layout);
+    return {
+      sessions,
+      layout,
+      activeLeafId: leaves.some((leaf) => leaf.id === prev.activeLeafId) ? prev.activeLeafId : (leaves[0]?.id ?? ''),
+      zoomedLeafId: leaves.some((leaf) => leaf.id === prev.zoomedLeafId) ? prev.zoomedLeafId : null,
+      minimized: prev.minimized.filter((entry) => !ids.includes(entry.sessionId)),
+    };
+  });
+  schedulePersist(() => useStore.getState());
+}
+
 /** Take what another window handed this one: unsaved edits, running terminals and, coming back, the panels. */
 async function takeHandoff() {
   const handoff = await window.api.ideWindow.take().catch(() => null);
@@ -5747,7 +5796,8 @@ function applyHandoff(handoff: IdeHandoff) {
     const buffers = { ...prev.buffers };
     for (const buffer of handoff.buffers) buffers[buffer.path] = buffer;
     const sessions = { ...prev.sessions };
-    for (const one of handoff.sessions) sessions[one.id] = one.session;
+    // A tab's group was its old window's: groups are each window's own.
+    for (const one of handoff.sessions) sessions[one.id] = one.slot === 'tab' ? { ...one.session, groupId: null } : one.session;
     const panels = { ...prev.panels };
     for (const panel of arriving) panels[panel.id] = panel;
     // Each terminal back under the folder it belonged to: a window's boot leaves a folder's terminal empty.
@@ -5765,6 +5815,13 @@ function applyHandoff(handoff: IdeHandoff) {
     if (tab) {
       const leafId = findLeaf(layout, activeLeafId) ? activeLeafId : (allLeaves(layout)[0]?.id ?? '');
       layout = insertTab(layout, leafId, tab.id);
+      activeLeafId = leafId;
+    }
+    // Sessions that came as tabs of their own, into the pane in front.
+    for (const one of handoff.sessions) {
+      if (one.slot !== 'tab') continue;
+      const leafId = findLeaf(layout, activeLeafId) ? activeLeafId : (allLeaves(layout)[0]?.id ?? '');
+      layout = insertTab(layout, leafId, one.id);
       activeLeafId = leafId;
     }
     return { buffers, sessions, panels, layout, activeLeafId };

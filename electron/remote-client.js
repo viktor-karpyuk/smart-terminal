@@ -151,6 +151,25 @@ class RemoteClient extends EventEmitter {
     const s = this.byContents.get(contentsId);
     if (!s) return Promise.reject(new Error('Not a window of another computer.'));
     if (never(channel) || HERE.has(channel)) return Promise.resolve(null);
+    return this.#call(s, channel, args);
+  }
+
+  /**
+   * A picture or a video the window shows, from the other computer: its media
+   * protocol asks here (main.js), and gets what that computer read.
+   */
+  async media(key, request) {
+    const s = this.byKey.get(key);
+    if (!s?.link) return new Response('not connected', { status: 503 });
+    try {
+      const answer = await this.#call(s, 'media:fetch', [{ url: request.url, range: request.headers.get('range') }]);
+      return new Response(answer?.body ?? null, { status: answer?.status ?? 500, headers: answer?.headers ?? {} });
+    } catch (error) {
+      return new Response(String(error.message), { status: 502 });
+    }
+  }
+
+  #call(s, channel, args) {
     if (!s.link) return Promise.reject(new Error(`Not connected to ${s.label} right now.`));
     const id = (this.calls += 1);
     return new Promise((resolve, reject) => {
