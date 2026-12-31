@@ -416,9 +416,9 @@ test('the pointer and keys go up the port — and nothing does to a computer sav
   await made.call('connect', { id: computer.id }, 7);
   const [server] = servers;
   const [panel] = panels;
-  panel.say(['i', [['p', 10, 20, 1], ['k', 0x61, 1, 'KeyA'], ['k', 0x61, 0, 'KeyA'], 'nonsense', ['x', 1]]]);
+  panel.say(['i', [['p', 10, 20, 1], ['w', 10, 20, 0, 120], ['k', 0x61, 1, 'KeyA'], ['k', 0x61, 0, 'KeyA'], 'nonsense', ['x', 1]]]);
   await until(() => server.of('key').length === 2, 'the keys crossed');
-  assert.deepEqual(server.of('pointer'), [{ type: 'pointer', buttons: 1, x: 10, y: 20 }]);
+  assert.deepEqual(server.of('pointer'), [{ type: 'pointer', buttons: 1, x: 10, y: 20 }, { type: 'pointer', buttons: 1 | 16, x: 10, y: 20 }, { type: 'pointer', buttons: 1, x: 10, y: 20 }], 'the pointer, then a notch of the wheel with the button still held');
   assert.deepEqual(server.of('key').map((key) => [key.keysym, key.down]), [[0x61, true], [0x61, false]]);
 
   assert.equal((await made.call('paste', { id: computer.id })).length, 9);
@@ -430,10 +430,10 @@ test('the pointer and keys go up the port — and nothing does to a computer sav
   // Made view only while connected: the panel is told, and from that moment nothing is sent.
   await made.call('save', { computer: { id: computer.id, host: '10.0.0.4', viewOnly: true } });
   await until(() => panel.of('viewOnly').length === 1, 'the panel was told');
-  panel.say(['i', [['p', 1, 1, 1], ['k', 0x62, 1, 'KeyB']]]);
+  panel.say(['i', [['p', 1, 1, 1], ['w', 1, 1, 0, 120], ['k', 0x62, 1, 'KeyB']]]);
   assert.match((await made.call('paste', { id: computer.id })).error, /view only/);
   for (let n = 0; n < 10; n += 1) await tick();
-  assert.equal(server.of('pointer').length, 1);
+  assert.equal(server.of('pointer').length, 3);
   assert.equal(server.of('key').length, 20);
   made.stop();
 });

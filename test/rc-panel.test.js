@@ -110,15 +110,60 @@ test('a screen is drawn to fit, to fill, or pixel for pixel', () => {
   assert.deepEqual(fitSize(800, 600, 0, 0, 'fit'), { width: 800, height: 600 });
 });
 
-const wheelSteps = new Function(`${cut('wheelSteps')}; return wheelSteps;`)();
+const wheel = new Function(`${value('NOTCH')}${cut('wheelUnits')}${cut('wheelTake')}${cut('wheelRest')}${cut('smoothWheel')}; return { wheelUnits, wheelTake, wheelRest, smoothWheel };`)();
 
-test("a trackpad's pixels are counted into wheel notches, and what is left over is kept", () => {
-  assert.deepEqual(wheelSteps(0, 120, 0), { steps: 3, left: 0 });
-  assert.deepEqual(wheelSteps(0, 10, 0), { steps: 0, left: 0.25 });
-  assert.deepEqual(wheelSteps(0.75, 10, 0), { steps: 1, left: 0 });
-  assert.deepEqual(wheelSteps(0, -50, 0), { steps: -1, left: -0.25 });
-  assert.deepEqual(wheelSteps(0, 3, 1), { steps: 3, left: 0 }, 'a mouse that counts in lines');
-  assert.deepEqual(wheelSteps(0, 100000, 0), { steps: 10, left: 0 }, 'a flick is not three hundred lines');
+test('a wheel is counted in one unit whatever turned it: a mouse click is a notch, a trackpad pixel a part of one', () => {
+  const { wheelUnits } = wheel;
+  assert.equal(wheelUnits(0, 0, 0), 0);
+  assert.equal(wheelUnits(40, 0, -120), 120, 'a trackpad on a Mac: forty pixels');
+  assert.equal(wheelUnits(-10, 0, 30), -30);
+  assert.equal(wheelUnits(3, 0, -120), 9, 'a count of a whole notch for three pixels is not believed');
+  assert.equal(wheelUnits(100, 0, -120), 120, "a mouse on Windows: the browser's own count, not its pixels");
+  assert.equal(wheelUnits(-100, 0, 120), -120);
+  assert.equal(wheelUnits(10, 0, undefined), 30, 'with no count given, three to a pixel');
+  assert.equal(wheelUnits(3, 1, 0), 360, 'a mouse that counts in lines');
+  assert.equal(wheelUnits(-1, 2, 0), -600, 'or in pages');
+  // A Mac's mouse wheel, turned slowly: a tenth of a line, which is four pixels and a hair.
+  assert.equal(wheelUnits(4.000244140625, 0, -12), 120, 'one slow click of a mouse wheel is one whole notch');
+  assert.equal(wheelUnits(-4.000244140625, 0, 12), -120);
+  assert.equal(wheelUnits(12.000732421875, 0, -36), 120);
+  assert.equal(wheelUnits(80.0048828125, 0, -240), 240, 'turned fast, it is as many as the Mac says');
+  assert.equal(wheelUnits(4, 0, -12), 12, 'four round pixels are a trackpad');
+  assert.equal(wheelUnits(2.5, 0, -7.5), 7.5, 'and so is half a pixel');
+});
+
+test('whole notches go and the rest waits — or every unit goes, to a computer that scrolls by the pixel', () => {
+  const { wheelTake } = wheel;
+  assert.deepEqual(wheelTake(0, 360, false), { send: 360, left: 0 });
+  assert.deepEqual(wheelTake(0, 30, false), { send: 0, left: 30 });
+  assert.deepEqual(wheelTake(90, 30, false), { send: 120, left: 0 });
+  assert.deepEqual(wheelTake(0, -150, false), { send: -120, left: -30 });
+  assert.deepEqual(wheelTake(100, -30, false), { send: 0, left: -30 }, 'turned back, what was left of the old way is forgotten');
+  assert.deepEqual(wheelTake(0, 300000, false), { send: 1200, left: 0 }, 'a flick is not three hundred lines');
+  assert.deepEqual(wheelTake(0, -300000, true), { send: -1200, left: 0 });
+  assert.deepEqual(wheelTake(0, 30, true), { send: 30, left: 0 }, 'smooth: nothing waits');
+  assert.deepEqual(wheelTake(0.5, 7.75, true), { send: 8, left: 0.25 });
+  assert.deepEqual(wheelTake(0, -7.5, true), { send: -7, left: -0.5 });
+});
+
+test('a turn too small to be a notch is still a turn: rounded up to one when the hand stops, the way it was going', () => {
+  const { wheelRest } = wheel;
+  assert.deepEqual(wheelRest(0, 30, false, false), { x: 0, y: 120 });
+  assert.deepEqual(wheelRest(0, -30, false, false), { x: 0, y: -120 });
+  assert.deepEqual(wheelRest(-40, 9, false, false), { x: -120, y: 0 }, 'sideways, when that is where it mostly went');
+  assert.deepEqual(wheelRest(9, 200, false, true), { x: 0, y: 0 }, 'a hand that wandered sideways while scrolling down sent what it meant already');
+  assert.deepEqual(wheelRest(0, 100, false, true), { x: 0, y: 0 }, 'nothing is added to a turn that already went');
+  assert.deepEqual(wheelRest(0, 3, false, false), { x: 0, y: 0 }, 'a brush of the trackpad is not a turn');
+});
+
+test('only Remote Desktop on GNOME and on Windows are told parts of a notch', () => {
+  const { smoothWheel } = wheel;
+  assert.equal(smoothWheel({ protocol: 'rdp', system: 'gnome' }), true);
+  assert.equal(smoothWheel({ protocol: 'rdp', system: 'windows' }), true);
+  assert.equal(smoothWheel({ protocol: 'rdp', system: '' }), false, 'not known: a server that clicks once for every part would run away');
+  assert.equal(smoothWheel({ protocol: 'rdp', system: 'kde' }), false);
+  assert.equal(smoothWheel({ protocol: 'vnc', system: 'gnome' }), false, 'VNC has no parts of a notch to tell');
+  assert.equal(smoothWheel(null), false);
 });
 
 const ago = new Function(`${cut('ago')}; return ago;`)();

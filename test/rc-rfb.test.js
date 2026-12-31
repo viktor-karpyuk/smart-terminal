@@ -317,6 +317,8 @@ test('the pointer, keys, typed text and the clipboard go out as the protocol wri
   await client.handshake();
   client.pointer(10.4, 20, 1);
   client.pointer(5000, -3, 4);
+  client.wheel(30, 40, 0, 240);
+  client.wheel(30, 40, -120, 60);
   client.key(0xff0d, true);
   client.key(0xff0d, false);
   client.key(-1, true);
@@ -327,6 +329,10 @@ test('the pointer, keys, typed text and the clipboard go out as the protocol wri
   assert.deepEqual(server.of('pointer'), [
     { type: 'pointer', buttons: 1, x: 10, y: 20 },
     { type: 'pointer', buttons: 4, x: 99, y: 0 },
+    // The wheel: a click of a button for each whole notch, with the right button still held, and nothing for a part of one.
+    { type: 'pointer', buttons: 4 | 16, x: 30, y: 40 }, { type: 'pointer', buttons: 4, x: 30, y: 40 },
+    { type: 'pointer', buttons: 4 | 16, x: 30, y: 40 }, { type: 'pointer', buttons: 4, x: 30, y: 40 },
+    { type: 'pointer', buttons: 4 | 32, x: 30, y: 40 }, { type: 'pointer', buttons: 4, x: 30, y: 40 },
   ], 'a place off the screen is its nearest edge');
   assert.deepEqual(server.of('key').map((key) => [key.keysym, key.down]), [
     [0xff0d, true], [0xff0d, false],

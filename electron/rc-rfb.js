@@ -646,7 +646,26 @@ class RfbClient {
   }
 
   pointer(x, y, buttons) {
+    this.buttons = Number(buttons) & 0x07;
     this.#send(pointerMessage(clampCoordinate(x, this.width), clampCoordinate(y, this.height), buttons));
+  }
+
+  /**
+   * A wheel turned, in 120ths of a notch, down and to the right positive. VNC
+   * has no wheel, only four more buttons: each whole notch is one of them
+   * clicked, with whatever is really held still held.
+   */
+  wheel(x, y, right, down) {
+    const px = clampCoordinate(x, this.width);
+    const py = clampCoordinate(y, this.height);
+    const held = this.buttons ?? 0;
+    for (const [value, back, forth] of [[down, 8, 16], [right, 32, 64]]) {
+      const notches = Math.min(10, Math.trunc(Math.abs(Number(value) || 0) / 120));
+      for (let n = 0; n < notches; n += 1) {
+        this.#send(pointerMessage(px, py, held | (value < 0 ? back : forth)));
+        this.#send(pointerMessage(px, py, held));
+      }
+    }
   }
 
   key(keysym, down) {

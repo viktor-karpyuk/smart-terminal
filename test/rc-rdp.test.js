@@ -14,7 +14,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { EventEmitter } = require('node:events');
 
-const { RdpClient, keyEvents, pointerEvents, connectMessage, helperError, codeForKeysym, usKey, SCANCODES, frame } = require('../electron/rc-rdp');
+const { RdpClient, keyEvents, pointerEvents, wheelEvents, connectMessage, helperError, codeForKeysym, usKey, SCANCODES, frame } = require('../electron/rc-rdp');
 
 const down = (keysym, code, held = new Set(), sent = new Map(), unicode = true) => keyEvents({ keysym, down: true, code }, held, sent, unicode);
 const brief = (events) => events.map((one) => `${one.kind[0]}${one.flags ? `/${one.flags.toString(16)}` : ''}:${one.code.toString(16)}`).join(' ');
@@ -88,6 +88,21 @@ test("the pointer's buttons and wheel become Remote Desktop's own", () => {
   assert.deepEqual(flags(pointerEvents(10, 20, 16, 0)), ['800', '388'], 'a notch down');
   assert.deepEqual(flags(pointerEvents(10, 20, 0, 8)), ['800'], "the wheel's button coming up is nothing");
   assert.deepEqual(pointerEvents(7, 9, 1, 0)[1], { flags: 0x9000, x: 7, y: 9 });
+});
+
+test('a wheel turned by parts of a notch is told in parts, never more than a notch to an event', () => {
+  const flags = (events) => events.map((one) => one.flags.toString(16));
+  assert.deepEqual(flags(wheelEvents(1, 2, 0, 120)), ['388'], 'a notch down, as the buttons said it');
+  assert.deepEqual(flags(wheelEvents(1, 2, 0, -120)), ['278'], 'and up');
+  assert.deepEqual(flags(wheelEvents(1, 2, 120, 0)), ['478'], 'to the right');
+  assert.deepEqual(flags(wheelEvents(1, 2, -120, 0)), ['588'], 'to the left');
+  assert.deepEqual(flags(wheelEvents(1, 2, 0, 12)), ['3f4'], 'a tenth of a notch down');
+  assert.deepEqual(flags(wheelEvents(1, 2, 0, -1)), ['201'], 'the smallest turn there is');
+  assert.deepEqual(flags(wheelEvents(1, 2, 0, 300)), ['388', '388', '3c4'], 'two notches and a half');
+  assert.deepEqual(flags(wheelEvents(1, 2, 30, -30)), ['21e', '41e'], 'both ways at once');
+  assert.equal(wheelEvents(1, 2, 0, 1e9).length, 10, 'no more than ten notches, whatever is asked');
+  assert.deepEqual(wheelEvents(1, 2, 'x', NaN), []);
+  assert.deepEqual(wheelEvents(7, 9, 0, 120)[0], { flags: 0x388, x: 7, y: 9 });
 });
 
 test('what the helper says went wrong is said in words somebody can act on', () => {
