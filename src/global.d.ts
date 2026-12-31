@@ -1614,6 +1614,11 @@ interface Window {
         call(name: string, args?: unknown): Promise<{ ok: boolean; error?: string } & Record<string, unknown>>;
         onEvent(handler: (event: { type: string }) => void): () => void;
       };
+      /** The person's other computers: pairing, and whether they may control this one. */
+      computers: {
+        call(name: string, args?: unknown): Promise<{ ok: boolean; error?: string } & Record<string, unknown>>;
+        onChanged(handler: (status: Record<string, unknown>) => void): () => void;
+      };
       /** Remote: the phone's server. Every verb through one call; one event for "read it again". */
       remote: {
         call(name: string, args?: unknown): Promise<{ ok?: boolean; error?: string; [key: string]: unknown }>;

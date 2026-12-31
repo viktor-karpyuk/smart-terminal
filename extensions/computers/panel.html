@@ -1,0 +1,235 @@
+<style>
+  body { overflow: auto; }
+  .page { max-width: 660px; margin: 0 auto; padding: 22px 18px 44px; display: grid; gap: 18px; }
+  .head { display: flex; align-items: center; gap: 12px; }
+  .head h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .head .me { font-size: 12px; color: var(--text-dim); }
+  h2 { font-size: 11px; margin: 0 0 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-dim); font-weight: 600; }
+  p { margin: 0; line-height: 1.55; }
+  .dim { color: var(--text-dim); } .faint { color: var(--text-faint); } .small { font-size: 11.5px; }
+  .card { border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; background: var(--bg-panel); display: grid; gap: 12px; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .spacer { flex: 1; }
+  .btn { font: inherit; font-size: 12px; color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 6px 12px; background: var(--bg-elevated); cursor: pointer; white-space: nowrap; transition: border-color .12s, background .12s; }
+  .btn:hover:not([disabled]) { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent, var(--bg)); font-weight: 600; }
+  .btn.quiet { border-color: transparent; background: transparent; color: var(--text-dim); }
+  .btn.quiet:hover:not([disabled]) { color: var(--text); border-color: var(--border); }
+  .btn.danger { color: var(--danger); }
+  .btn[disabled] { opacity: .5; cursor: default; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-faint); display: inline-block; flex: none; }
+  .dot.on { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 18%, transparent); }
+  .dot.live { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+  .machine { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .machine:last-child { border-bottom: 0; padding-bottom: 2px; }
+  .machine:first-child { padding-top: 2px; }
+  .machine .icon { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; background: var(--bg-elevated); border: 1px solid var(--border); color: var(--text-dim); flex: none; }
+  .machine .who { display: grid; gap: 2px; min-width: 0; flex: 1; }
+  .machine .name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .machine .state { font-size: 11.5px; color: var(--text-dim); display: flex; align-items: center; gap: 6px; }
+  .switch { display: flex; align-items: flex-start; gap: 12px; cursor: pointer; }
+  .switch input { appearance: none; width: 34px; height: 20px; border-radius: 99px; background: var(--bg-elevated); border: 1px solid var(--border); position: relative; flex: none; cursor: pointer; margin: 1px 0 0; transition: background .15s, border-color .15s; }
+  .switch input::after { content: ''; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--text-dim); transition: transform .15s, background .15s; }
+  .switch input:checked { background: var(--accent); border-color: var(--accent); }
+  .switch input:checked::after { transform: translateX(14px); background: var(--on-accent, #fff); }
+  .switch .what { display: grid; gap: 3px; }
+  .switch .what b { font-weight: 600; font-size: 13px; }
+  .live-banner { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 10%, transparent); font-size: 12.5px; }
+  .code { font-family: var(--font-mono, ui-monospace, Menlo, monospace); font-size: 36px; letter-spacing: .24em; text-align: center; padding: 6px 0 2px; user-select: all; font-weight: 500; }
+  .pairing { display: grid; gap: 12px; padding: 14px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+  .pairing .row { justify-content: center; }
+  .empty { display: grid; gap: 8px; padding: 6px 0; }
+  ul.steps { margin: 0; padding-left: 18px; line-height: 1.7; }
+  .flash { padding: 8px 12px; border-radius: 7px; font-size: 12px; background: var(--bg-elevated); border: 1px solid var(--border); }
+  .flash.bad { border-color: var(--danger); color: var(--danger); }
+  .rename { font: inherit; font-size: 13px; font-weight: 600; color: var(--text); background: var(--bg-input); border: 1px solid var(--accent); border-radius: 6px; padding: 3px 7px; width: 100%; max-width: 260px; }
+  .rename:focus { outline: none; }
+</style>
+<div class="page" id="page"><p class="dim">Loading…</p></div>
+<script>
+  /*
+   * Computers: the person's other computers, through their team server. This
+   * panel pairs them, says whether this one may be controlled, shows who is
+   * controlling it, and opens a paired one in a window here. Everything comes
+   * from one call, `status`; the app says `computers` with the new state
+   * whenever any of it changes.
+   */
+  var state = { s: null, error: '', busy: {}, renaming: null, confirmForget: null };
+  var $ = function (id) { return document.getElementById(id); };
+  function esc(v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; }); }
+  function call(name, args) {
+    return host.call('computers.' + name, args || {}).then(function (r) {
+      if (r && r.ok === false) throw new Error(r.error || 'Something went wrong.');
+      return r;
+    });
+  }
+  function say(text, bad) { host.emit('notify', { text: String(text).slice(0, 300), kind: bad ? 'bad' : 'ok' }); }
+  function ago(at) {
+    var s = Math.max(0, Math.round((Date.now() - at) / 1000));
+    if (s < 60) return 'just now';
+    if (s < 3600) return Math.floor(s / 60) + ' min ago';
+    if (s < 86400) return Math.floor(s / 3600) + ' h ago';
+    return new Date(at).toLocaleDateString();
+  }
+
+  var loading = null;
+  function load() {
+    if (loading) return loading;
+    loading = call('status').then(function (s) { state.s = s; state.error = ''; })
+      .catch(function (e) { state.error = e.message; })
+      .then(function () { loading = null; render(); });
+    return loading;
+  }
+  function act(key, name, args, done) {
+    if (state.busy[key]) return;
+    state.busy[key] = true;
+    render();
+    call(name, args).then(function (r) { if (done) done(r); })
+      .catch(function (e) { say(e.message, true); })
+      .then(function () { delete state.busy[key]; load(); });
+  }
+
+  var MONITOR = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M8.5 20.5h7"/><path d="M12 16.5v4"/></svg>';
+
+  function btn(label, attrs, cls) {
+    var a = Object.keys(attrs).map(function (k) { return k + '="' + esc(attrs[k]) + '"'; }).join(' ');
+    return '<button class="btn ' + (cls || '') + '" ' + a + '>' + label + '</button>';
+  }
+
+  function pairingCard(p) {
+    var other = esc(p.peer.label || 'the other computer');
+    return '<div class="pairing">'
+      + '<p class="small dim" style="text-align:center">Pairing with <b>' + other + '</b>. ' + other + ' shows a code too: are they the same?</p>'
+      + '<div class="code">' + esc(String(p.code).slice(0, 3) + ' ' + String(p.code).slice(3)) + '</div>'
+      + '<div class="row">'
+      + btn('The codes match', { 'data-confirm': p.id }, 'primary')
+      + btn('They don\u2019t match', { 'data-cancel': p.id })
+      + '</div>'
+      + '<p class="small faint" style="text-align:center">Say yes on both computers. If the codes differ, somebody is in between: say no.</p>'
+      + '</div>';
+  }
+
+  function render() {
+    var page = $('page');
+    var s = state.s;
+    if (!s) { page.innerHTML = state.error ? '<div class="flash bad">' + esc(state.error) + '</div>' : '<p class="dim">Loading…</p>'; return; }
+    var html = '';
+    html += '<div class="head"><h1>Computers</h1><span class="me">This one is <b>' + esc(s.name) + '</b></span></div>';
+
+    if (!s.connected) {
+      html += '<div class="card"><p><b>Sign in to your team server first.</b></p>'
+        + '<p class="dim small">Your computers find each other through it. Sign in on each of them, in Organization, with the same account.</p></div>';
+      page.innerHTML = html;
+      return;
+    }
+    if (!s.allowed) {
+      html += '<div class="card"><p><b>Your company has turned this off.</b></p><p class="dim small">An administrator can turn it on in the team server\u2019s settings.</p></div>';
+      page.innerHTML = html;
+      return;
+    }
+
+    // Pairings under way come first: there is a code to compare, and a few minutes to do it.
+    (s.pairings || []).forEach(function (p) { html += pairingCard(p); });
+
+    // Being controlled now: never quiet.
+    (s.controlledBy || []).forEach(function (v) {
+      html += '<div class="live-banner"><span class="dot live"></span><span><b>' + esc(v.label) + '</b> is controlling this computer, since ' + esc(ago(v.at)) + '.</span><span class="spacer"></span>'
+        + btn('Stop', { 'data-end': v.windowId }, 'danger') + '</div>';
+    });
+
+    // Paired.
+    html += '<div><h2>Your computers</h2><div class="card">';
+    if (!s.paired.length) {
+      html += '<div class="empty"><p class="dim">None paired yet.</p><p class="small faint">Pair one below: it takes a minute, once, with both in front of you.</p></div>';
+    } else {
+      var open = {};
+      (s.windows || []).forEach(function (w) { open[w.key] = w; });
+      s.paired.forEach(function (p) {
+        var w = open[p.key];
+        var nameCell = state.renaming === p.key
+          ? '<input class="rename" id="rename" value="' + esc(p.label) + '" data-key="' + esc(p.key) + '" maxlength="60">'
+          : '<span class="name" title="Paired ' + esc(new Date(p.pairedAt).toLocaleDateString()) + '">' + esc(p.label) + '</span>';
+        var stateText = w ? (w.connected ? '<span class="dot live"></span>Open in a window here' : '<span class="dot"></span>Window open, reconnecting…')
+          : p.online ? '<span class="dot on"></span>Connected' : '<span class="dot"></span>Not connected';
+        var actions = state.confirmForget === p.key
+          ? '<span class="small dim">Forget it? It will have to be paired again.</span>' + btn('Forget', { 'data-forget': p.key }, 'danger') + btn('Keep', { 'data-keep': p.key }, 'quiet')
+          : btn(w ? 'Show' : 'Open', { 'data-open': p.key, title: p.online ? 'Open ' + p.label + ' in a window here' : p.label + ' is not connected right now' }, p.online ? 'primary' : '')
+            + btn('Rename', { 'data-rename': p.key }, 'quiet') + btn('Forget', { 'data-ask-forget': p.key }, 'quiet');
+        html += '<div class="machine"><div class="icon">' + MONITOR + '</div><div class="who">' + nameCell + '<span class="state">' + stateText + '</span></div>'
+          + '<div class="row">' + actions + '</div></div>';
+      });
+    }
+    html += '</div></div>';
+
+    // Pair.
+    html += '<div><h2>Pair a computer</h2><div class="card">';
+    if (s.unpaired.length) {
+      s.unpaired.forEach(function (u) {
+        html += '<div class="machine"><div class="icon">' + MONITOR + '</div><div class="who"><span class="name">' + esc(u.label) + '</span><span class="state"><span class="dot on"></span>Signed in as you, not paired</span></div>'
+          + btn(state.busy['pair:' + u.peerId] ? 'Asking…' : 'Pair', { 'data-pair': u.peerId }) + '</div>';
+      });
+      html += '<p class="small faint">Before pressing Pair, press <b>Wait to be paired</b> on the other computer.</p>';
+    } else {
+      html += '<div class="empty"><p class="dim">No other computer of yours is connected right now.</p>'
+        + '<ul class="steps small dim"><li>Open Smart Terminal on it and sign in to the same team server, as you.</li><li>It shows up here; press Pair, and compare the codes.</li></ul></div>';
+    }
+    var waiting = s.waiting && s.waiting > Date.now();
+    html += '<div class="row">'
+      + (waiting
+        ? '<span class="small"><span class="dot live"></span>&nbsp; Waiting to be paired, ' + Math.max(0, Math.ceil((s.waiting - Date.now()) / 60000)) + ' min left. Press Pair on the other computer.</span><span class="spacer"></span>' + btn('Stop waiting', { 'data-stop-waiting': '1' }, 'quiet')
+        : '<span class="small dim">Pairing from the other side?</span><span class="spacer"></span>' + btn('Wait to be paired', { 'data-wait': '1' }))
+      + '</div></div></div>';
+
+    // This computer.
+    html += '<div><h2>This computer</h2><div class="card">'
+      + '<label class="switch"><input type="checkbox" id="allow"' + (s.allowControl ? ' checked' : '') + '><span class="what"><b>Let my other computers control this one</b>'
+      + '<span class="small dim">A paired computer can then open this one in a window: its sessions, files, git and extensions. Only paired computers, and only while this is on. Updates, pairing and this setting are never changed from there.</span></span></label>'
+      + '</div></div>';
+
+    html += '<p class="small faint">Your computers talk through your team server, encrypted end to end: the server passes on what they say and cannot read it.</p>';
+
+    var focusRename = state.renaming && document.activeElement && document.activeElement.id === 'rename';
+    page.innerHTML = html;
+    if (state.renaming) { var r = $('rename'); if (r) { r.focus(); if (!focusRename) r.select(); } }
+  }
+
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest('button');
+    if (!b) return;
+    var d = b.dataset;
+    if (d.confirm) return act('confirm', 'confirm', { id: d.confirm });
+    if (d.cancel) return act('cancel', 'cancel', { id: d.cancel });
+    if (d.end) return act('end:' + d.end, 'endControl', { windowId: d.end });
+    if (d.open) return act('open:' + d.open, 'openRemote', { key: d.open });
+    if (d.pair) return act('pair:' + d.pair, 'pair', { peerId: d.pair });
+    if (d.wait) return act('wait', 'wait');
+    if (d.stopWaiting) return act('wait', 'stopWaiting');
+    if (d.rename) { state.renaming = d.rename; return render(); }
+    if (d.askForget) { state.confirmForget = d.askForget; return render(); }
+    if (d.keep) { state.confirmForget = null; return render(); }
+    if (d.forget) { state.confirmForget = null; return act('forget', 'forget', { key: d.forget }, function () { say('Forgotten. It can be paired again at any time.'); }); }
+  });
+  document.addEventListener('change', function (e) {
+    if (e.target.id === 'allow') act('allow', 'allowControl', { on: e.target.checked }, function () { say(e.target.checked ? 'Your other computers can control this one now.' : 'Nobody controls this computer from elsewhere now.'); });
+  });
+  function finishRename(input, keep) {
+    var key = input.dataset.key;
+    state.renaming = null;
+    if (keep && input.value.trim()) act('rename', 'rename', { key: key, label: input.value.trim() });
+    else render();
+  }
+  document.addEventListener('keydown', function (e) {
+    if (e.target.id !== 'rename') return;
+    if (e.key === 'Enter') finishRename(e.target, true);
+    if (e.key === 'Escape') finishRename(e.target, false);
+  });
+  document.addEventListener('focusout', function (e) { if (e.target.id === 'rename' && state.renaming) finishRename(e.target, true); });
+
+  // The minutes left to be paired, and how long ago control began, move on their own.
+  setInterval(function () { if (state.s && (state.s.waiting || (state.s.controlledBy || []).length) && !state.renaming) render(); }, 15000);
+
+  host.on('computers', function (payload) { if (payload && payload.key) { state.s = payload; render(); } else load(); });
+  host.on('context', function () { load(); });
+  host.ready();
+  load();
+</script>

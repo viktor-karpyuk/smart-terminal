@@ -467,6 +467,14 @@ const PF_VERBS = new Map<string, Channel>([
  */
 const RC_READ = ['overview', 'host'] as const;
 const RC_WRITE = ['save', 'remove', 'connect', 'attach', 'disconnect', 'paste', 'options', 'share', 'support'] as const;
+/**
+ * Computers: the person's other computers, pairing, letting them control this
+ * one, and opening one in a window. Only the panel that ships with the app may
+ * touch it; `permissionFor` says so.
+ */
+const COMPUTERS_VERBS = new Map<string, Channel>(
+  ['status', 'pair', 'confirm', 'cancel', 'wait', 'stopWaiting', 'forget', 'rename', 'allowControl', 'openRemote', 'endControl'].map((name) => [name, 'computers'] as [string, Channel]),
+);
 const RC_VERBS = new Map<string, Channel>([...RC_READ, ...RC_WRITE].map((name) => [name, 'rc'] as [string, Channel]));
 
 const REVIEW_VERBS = new Map<string, Channel>([
@@ -492,7 +500,7 @@ const ORG_VERBS = new Map<string, Channel>(
   ['overview', 'providers', 'loginPassword', 'loginProvider', 'cancelSignIn', 'logout', 'pause', 'sendNow', 'stats', 'openWeb', 'addPrivateFolder', 'removePrivateFolder', 'allowWeb', 'disconnectWeb', 'acceptNotice', 'activity', 'team', 'chatHistory', 'chat', 'decideAgentMessage', 'trustPeer', 'reviewWeek', 'resolveWeek', 'loadWeek'].map((name) => [name, 'org'] as [string, Channel]),
 );
 
-export type Channel = 'git' | 'kube' | 'kube-stream' | 'app' | 'helm' | 'spring' | 'build' | 'review' | 'teams' | 'jenkins' | 'remote' | 'timelogbook' | 'tasks' | 'kubrik' | 'db' | 'pf' | 'docker' | 'js' | 'org' | 'rc';
+export type Channel = 'git' | 'kube' | 'kube-stream' | 'app' | 'helm' | 'spring' | 'build' | 'review' | 'teams' | 'jenkins' | 'remote' | 'timelogbook' | 'tasks' | 'kubrik' | 'db' | 'pf' | 'docker' | 'js' | 'org' | 'rc' | 'computers';
 
 /**
  * Which door a call goes through, or none.
@@ -519,6 +527,7 @@ export function route(name: string): Channel | null {
   if (name.startsWith('db.')) return DB_VERBS.get(name.slice(3)) ?? null;
   if (name.startsWith('pf.')) return PF_VERBS.get(name.slice(3)) ?? null;
   if (name.startsWith('rc.')) return RC_VERBS.get(name.slice(3)) ?? null;
+  if (name.startsWith('computers.')) return COMPUTERS_VERBS.get(name.slice(10)) ?? null;
   if (name.startsWith('docker.')) return DOCKER_VERBS.get(name.slice(7)) ?? null;
   if (name.startsWith('js.')) return JS_VERBS.get(name.slice(3)) ?? null;
   if (name.startsWith('org.')) return ORG_VERBS.get(name.slice(4)) ?? null;
@@ -583,6 +592,8 @@ export function permissionFor(name: string): string | null {
   if (channel === 'kubrik') return (KUBRIK_READ as readonly string[]).includes(name.slice(7)) ? 'kubrik.read' : 'kubrik.write';
   // Opening a port on this computer is nothing an installed extension gets to ask for.
   if (channel === 'remote') return null;
+  // Who may reach and control this computer: nothing an installed extension gets to change.
+  if (channel === 'computers') return null;
   if (channel === 'db') return (DB_READ as readonly string[]).includes(name.slice(3)) ? 'db.read' : 'db.write';
   if (channel === 'pf') return (PF_READ as readonly string[]).includes(name.slice(3)) ? 'pf.read' : 'pf.write';
   if (channel === 'rc') return (RC_READ as readonly string[]).includes(name.slice(3)) ? 'rc.read' : 'rc.write';

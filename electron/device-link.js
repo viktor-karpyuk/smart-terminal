@@ -38,6 +38,17 @@ const { EventEmitter } = require('node:events');
 const CHUNK = 512 * 1024;
 /** A message pieced together from chunks may not grow past this. */
 const MAX_MESSAGE = 64 * 1024 * 1024;
+/**
+ * How much may be on the way, sent and not yet said received: the other side
+ * says how far it has read, and nothing more goes until it has. Sealed and in
+ * base64url it stays well under what the server lets fall behind (8 MB).
+ */
+const WINDOW = 4 * 1024 * 1024;
+/** The reader says how far it got at least this often, and at the end of every message. */
+const ACK_EVERY = 1024 * 1024;
+const MORE = 0;
+const LAST = 1;
+const ACK = 2;
 const HANDSHAKE_MS = 20_000;
 /** How long the person has to compare the codes and say yes. */
 const PAIR_MS = 3 * 60_000;
@@ -107,11 +118,12 @@ class Seal {
     return n;
   }
 
-  /** last: 1 for the final piece of a message, 0 for one with more to come. */
-  seal(plain, last) {
+  /** kind: LAST (or true) for the final piece of a message, MORE (or false) for one with more to come, ACK for how far the reader got. */
+  seal(plain, kind) {
+    const flag = kind === true ? LAST : kind === false ? MORE : kind;
     const cipher = crypto.createCipheriv('aes-256-gcm', this.key, this.#nonce());
     cipher.setAAD(this.aad);
-    const body = Buffer.concat([cipher.update(Buffer.concat([Buffer.from([last ? 1 : 0]), plain])), cipher.final(), cipher.getAuthTag()]);
+    const body = Buffer.concat([cipher.update(Buffer.concat([Buffer.from([flag]), plain])), cipher.final(), cipher.getAuthTag()]);
     return b64(body);
   }
 
@@ -123,7 +135,7 @@ class Seal {
     decipher.setAAD(this.aad);
     decipher.setAuthTag(body.subarray(body.length - 16));
     const plain = Buffer.concat([decipher.update(body.subarray(0, body.length - 16)), decipher.final()]);
-    return { last: plain[0] === 1, piece: plain.subarray(1) };
+    return { flag: plain[0], last: plain[0] === LAST, piece: plain.subarray(1) };
   }
 }
 
@@ -140,8 +152,26 @@ class Link extends EventEmitter {
     this.open = true;
     this.parts = [];
     this.partsSize = 0;
+    /** Pieces waiting for room on the way: [{ piece, kind }]. */
+    this.queue = [];
+    this.queuedBytes = 0;
+    /** Bytes sent so far, and how many of them the other side said it read. */
+    this.sentBytes = 0;
+    this.ackedBytes = 0;
+    /** Bytes read so far, and how far this side last said it got. */
+    this.readBytes = 0;
+    this.toldBytes = 0;
   }
 
+  /** What is waiting to be sent, in bytes: 'drain' when it is back to nothing. */
+  get queued() {
+    return this.queuedBytes;
+  }
+
+  /**
+   * Anything JSON, in order, however large (up to 64 MB): it goes in pieces,
+   * as fast as the other side reads. False once the link has closed.
+   */
   send(value) {
     if (!this.open) return false;
     const whole = Buffer.from(JSON.stringify(value ?? null), 'utf8');
@@ -149,9 +179,25 @@ class Link extends EventEmitter {
     do {
       const piece = whole.subarray(at, at + CHUNK);
       at += CHUNK;
-      this.relaySend({ t: 'link-data', ch: this.ch, data: this.out.seal(piece, at >= whole.length) });
+      this.queue.push({ piece, kind: at >= whole.length ? LAST : MORE });
+      this.queuedBytes += piece.length;
     } while (at < whole.length);
+    this.#pump();
     return true;
+  }
+
+  #pump() {
+    while (this.open && this.queue.length) {
+      const next = this.queue[0];
+      // One piece always goes, so a piece bigger than the window cannot stall it.
+      const onTheWay = this.sentBytes - this.ackedBytes;
+      if (onTheWay > 0 && onTheWay + next.piece.length > WINDOW) return;
+      this.queue.shift();
+      this.queuedBytes -= next.piece.length;
+      this.sentBytes += next.piece.length;
+      this.relaySend({ t: 'link-data', ch: this.ch, data: this.out.seal(next.piece, next.kind) });
+    }
+    if (this.open && !this.queue.length) this.emit('drain');
   }
 
   close(reason = 'Closed.') {
@@ -168,6 +214,16 @@ class Link extends EventEmitter {
     } catch {
       return this.close('Something that was not from the other computer arrived.');
     }
+    if (opened.flag === ACK) {
+      if (opened.piece.length !== 8) return this.close('Something that was not from the other computer arrived.');
+      const read = Number(opened.piece.readBigUInt64BE(0));
+      if (read > this.sentBytes || read < this.ackedBytes) return this.close('Something that was not from the other computer arrived.');
+      this.ackedBytes = read;
+      return this.#pump();
+    }
+    if (opened.flag !== MORE && opened.flag !== LAST) return this.close('Something that was not from the other computer arrived.');
+    this.readBytes += opened.piece.length;
+    if (opened.last || this.readBytes - this.toldBytes >= ACK_EVERY) this.#ack();
     this.parts.push(opened.piece);
     this.partsSize += opened.piece.length;
     if (this.partsSize > MAX_MESSAGE) return this.close('A message was too large.');
@@ -180,10 +236,20 @@ class Link extends EventEmitter {
     this.emit('message', value);
   }
 
+  #ack() {
+    if (!this.open) return;
+    this.toldBytes = this.readBytes;
+    const n = Buffer.alloc(8);
+    n.writeBigUInt64BE(BigInt(this.readBytes), 0);
+    this.relaySend({ t: 'link-data', ch: this.ch, data: this.out.seal(n, ACK) });
+  }
+
   /** @internal */
   ended(reason) {
     if (!this.open) return;
     this.open = false;
+    this.queue = [];
+    this.queuedBytes = 0;
     this.emit('close', reason);
   }
 }
@@ -527,4 +593,4 @@ class DeviceLinks extends EventEmitter {
   }
 }
 
-module.exports = { DeviceLinks, Link, Pairing, loadIdentity, pairingCode, sessionKeys, Seal, CHUNK };
+module.exports = { DeviceLinks, Link, Pairing, loadIdentity, pairingCode, sessionKeys, Seal, CHUNK, WINDOW };

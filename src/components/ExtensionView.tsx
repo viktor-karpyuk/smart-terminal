@@ -630,6 +630,10 @@ function Frame({
           // Ids and names are checked on the other side before docker is handed them.
           return reply(true, await window.api.docker.call(name.slice(7), args), undefined);
         }
+        if (channel === 'computers') {
+          // The person's other computers: keys and links stay on the other side.
+          return reply(true, await window.api.computers.call(name.slice(10), args), undefined);
+        }
         if (channel === 'rc') {
           // A computer is named by id; its address, its password and the socket are on the other side.
           // The tag is this panel's, whatever the panel wrote: it is how the pipe the app answers with finds its way back here.
@@ -1321,6 +1325,12 @@ function Frame({
   useEffect(() => {
     if (!view.listens?.includes('jenkins')) return;
     return window.api.jenkins.onEvent((payload) => tell('jenkins', payload));
+  }, [view.listens]);
+
+  // Computers: one came or went, paired, or took control; the panel shows the new state.
+  useEffect(() => {
+    if (!view.listens?.includes('computers')) return;
+    return window.api.computers.onChanged((payload) => tell('computers', payload));
   }, [view.listens]);
 
   // Remote: a phone paired, opened or closed something; the panel reads again.
