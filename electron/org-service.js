@@ -3,7 +3,8 @@
 /**
  * Signed in to a company's Smart Terminal server, and telling it, every few
  * minutes, what this machine is working on (see org-report.js for exactly
- * what). The panel can read the last report word for word, and pause it.
+ * what). The panel can read the last report word for word. Signed in, it is
+ * always sent: there is no pausing it.
  *
  * Two ways to sign in, as the company set its server up: an e-mail and a
  * password an administrator made, or the company's identity provider —
@@ -86,7 +87,7 @@ class OrgService {
       ...(p.sharePaths ? ['The full path of each folder.'] : []),
       'Only if you turn it on in the Code Reviewer: its plan — which pull requests, the step each is at, what was decided — and the consoles of its runs, which can include code. Kept so another of your computers can take the plan up.',
       'Otherwise never: what is in your files, what you type, your conversations with Claude, or anything in a folder you mark as never shared.',
-      'You can pause sharing at any time from here.',
+      'It is sent for as long as you are signed in here.',
     ];
   }
 
@@ -118,7 +119,6 @@ class OrgService {
       notice: this.noticeNeeded() ? { version: Number(s.policy.noticeVersion), items: this.noticeItems() } : null,
       user: s.user ?? null,
       policy: s.policy ?? null,
-      paused: Boolean(s.paused),
       privateFolders: s.privateFolders ?? [],
       webTerminal: {
         allowed: Boolean(s.allowWeb),
@@ -266,7 +266,7 @@ class OrgService {
     const token = this.token();
     this.stop();
     if (token) await this.call('POST', '/api/app/logout', { token }).catch(() => {});
-    this.save({ token: null, user: null, policy: null, lastReport: null, lastSentAt: null, lastError: null, paused: false });
+    this.save({ token: null, user: null, policy: null, lastReport: null, lastSentAt: null, lastError: null });
     return { ok: true, ...this.overview() };
   }
 
@@ -311,13 +311,6 @@ class OrgService {
 
   async dropSetup() {
     await this.call('DELETE', '/api/app/setup', { token: this.setupToken() });
-  }
-
-  setPaused(paused) {
-    this.save({ paused: Boolean(paused) });
-    // Said at once, so the company sees the pause now rather than in a few minutes.
-    void this.sendNow();
-    return { ok: true, ...this.overview() };
   }
 
   /** Folders whose sessions are only counted, never described. Kept across sign-outs: they are the person's, not the company's. */
@@ -395,7 +388,7 @@ class OrgService {
    * a time; what does not go now stays on this machine for next time.
    */
   async sendActivity(token) {
-    if (!this.activity || this.state.paused) return;
+    if (!this.activity) return;
     for (let batch = 0; batch < 10; batch++) {
       const minutes = this.activity.unsent();
       if (!minutes.length) return;
@@ -413,12 +406,11 @@ class OrgService {
     this.sending = true;
     try {
       const policy = this.state.policy ?? { ticketPattern: '', sharePaths: false };
-      const gathered = this.state.paused ? { sessions: [], repos: new Map(), accounts: [] } : await this.gather();
+      const gathered = await this.gather();
       const report = buildReport({
         ...gathered,
         policy,
         appVersion: this.appVersion,
-        paused: Boolean(this.state.paused),
         privateFolders: this.state.privateFolders ?? [],
         now: this.now(),
         intervalSeconds: Math.round(this.everyMs() / 1000),

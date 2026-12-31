@@ -896,11 +896,11 @@ function gitFacts(cwd) {
   return gitFactsByCwd.get(cwd) ?? {};
 }
 
-/** Measured only while signed in to a company, its notice accepted and sharing not paused. */
+/** Measured only while signed in to a company with its notice accepted. */
 function sampleActivity() {
   if (!activityMeter) return;
   const s = orgService?.state;
-  const measuring = Boolean(s?.token) && !orgService.noticeNeeded() && !s.paused;
+  const measuring = Boolean(s?.token) && !orgService.noticeNeeded();
   if (!measuring) return activityMeter.sample({ at: Date.now(), paused: true });
   const now = Date.now();
   const sessions = roster().map((row) => {
@@ -1035,7 +1035,6 @@ const ORG_VERBS = {
   stats: (s, args) => s.stats({ days: Number(args.days) }),
   openWeb: (s, args) => s.openWeb(String(args.page ?? 'mine')),
   logout: (s) => s.logout(),
-  pause: (s, args) => s.setPaused(args.paused !== false),
   acceptNotice: (s) => s.acceptNotice(),
   activity: () => myActivity(),
   team: async () => (teamService ? teamService.team() : { ok: false, error: 'Sign in to your company first.' }),

@@ -109,8 +109,7 @@ function isPrivate(cwd, privateFolders, { realpath = fs.realpathSync.native, cas
  * @param accounts  [{ name, email, plan, usage }]
  * @param privateFolders  folders whose sessions are only counted, never described
  */
-function buildReport({ sessions, repos, accounts, policy, appVersion, paused, now, intervalSeconds, privateFolders = [] }) {
-  if (paused) return { appVersion, paused: true, intervalSeconds, sessions: [], accounts: [] };
+function buildReport({ sessions, repos, accounts, policy, appVersion, now, intervalSeconds, privateFolders = [] }) {
   const window = Math.max(60, intervalSeconds) * 1000;
   const shared = sessions.filter((s) => !isPrivate(s.cwd, privateFolders));
   return {

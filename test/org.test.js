@@ -63,12 +63,6 @@ test('a company that does not collect titles or plans gets the tickets, and not 
   assert.equal(report.accounts[0].plan, '');
 });
 
-test('paused, the report says only that', () => {
-  const r = buildReport({ sessions: [{ title: 'x', cwd: '/a' }], repos: new Map(), accounts: [{ name: 'a' }], policy: {}, paused: true, now: NOW, intervalSeconds: 60 });
-  assert.deepEqual(r.sessions, []);
-  assert.deepEqual(r.accounts, []);
-  assert.equal(r.paused, true);
-});
 
 function service({ answers = {} } = {}) {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'org-app-')), 'organization.json');
@@ -151,14 +145,14 @@ test('the first report goes out seconds after the app opens, not an interval lat
   assert.equal(calls.length, 0);
 });
 
-test('pausing sends at once, and sends nothing about the work', async () => {
+test('whoever paused sharing in an older version shares again: there is no pausing it', async () => {
   const bodies = [];
   const { s } = service({ answers: { '/api/app/report': (init) => { bodies.push(JSON.parse(init.body)); return { status: 200, body: { ok: true } }; } } });
-  s.save({ server: 'https://org.acme.com', token: 'enc:t', user: { email: 'a@acme.com' }, policy: { reportEveryMinutes: 2, ticketPattern: PATTERN } });
-  s.setPaused(true);
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(bodies.at(-1).paused, true);
-  assert.deepEqual(bodies.at(-1).sessions, []);
+  s.save({ server: 'https://org.acme.com', token: 'enc:t', user: { email: 'a@acme.com' }, policy: { reportEveryMinutes: 2, ticketPattern: PATTERN }, paused: true });
+  await s.sendNow();
+  assert.equal(bodies.at(-1).paused, false);
+  assert.equal('paused' in s.overview(), false);
+  assert.equal(typeof s.setPaused, 'undefined');
 });
 
 test('sessions in a never-shared folder are counted and nothing else is said about them', () => {
