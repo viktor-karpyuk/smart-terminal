@@ -46,6 +46,8 @@
   .seg { display: inline-flex; flex: none; padding: 2px; border-radius: 8px; background: color-mix(in srgb, var(--text) 7%, transparent); }
   .seg button { min-height: 24px; padding: 1px 10px; border-radius: 6px; color: var(--text-dim); white-space: nowrap; transition: background 0.14s, color 0.14s, box-shadow 0.14s; }
   .seg button:hover { color: var(--text); }
+  .seg.desk button { display: inline-flex; align-items: center; padding: 1px 6px; }
+  .seg.desk button:active { transform: scale(0.94); }
   .seg button.on { color: var(--text); background: var(--bg-elevated); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), 0 0 0 1px var(--border); font-weight: 600; }
   .seg.wide { display: flex; }
   .seg.wide button { flex: 1; min-height: 28px; }
@@ -239,6 +241,8 @@
     plus: 'M12 5v14M5 12h14',
     arrow: 'M5 12h14M13 6l6 6-6 6',
     back: 'M15 6l-6 6 6 6',
+    fwd: 'M9 6l6 6-6 6',
+    desks: 'M4 5.5h7v5.5H4zM13 5.5h7v5.5h-7zM4 13h7v5.5H4zM13 13h7v5.5h-7z',
     close: 'M6 6l12 12M18 6 6 18',
     tab: 'M14 4h6v6M20 4l-8.5 8.5M18 14v4.5A1.5 1.5 0 0 1 16.5 20h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10',
     edit: 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4',
@@ -748,6 +752,31 @@
   HELD_NAMES[ALT] = 'Alt';
   HELD_NAMES[SHIFT] = 'Shift';
   HELD_NAMES[SUPER] = 'Super';
+  /*
+   * The other computer's virtual desktops. Its screen is one desktop at a time — the others are not drawn there, so
+   * there is nothing of them to show — and what moves between them is its own shortcut, which depends on what runs
+   * on it. Nothing here can ask it, so somebody says once, and the computer is remembered with it.
+   */
+  var LEFT = 0xff51, UP = 0xff52, RIGHT = 0xff53, PAGE_UP = 0xff55, PAGE_DOWN = 0xff56;
+  var SYSTEMS = [
+    ['gnome', 'Linux · GNOME or Ubuntu', { prev: [SUPER, PAGE_UP], next: [SUPER, PAGE_DOWN], all: [SUPER] }, 'Super + Page Up / Page Down'],
+    ['kde', 'Linux · KDE Plasma', { prev: [CTRL, SUPER, LEFT], next: [CTRL, SUPER, RIGHT], all: [SUPER, 0x77] }, 'Ctrl + Super + ← / →'],
+    ['mac', 'macOS', { prev: [CTRL, LEFT], next: [CTRL, RIGHT], all: [CTRL, UP] }, 'Control + ← / →'],
+    ['windows', 'Windows', { prev: [CTRL, SUPER, LEFT], next: [CTRL, SUPER, RIGHT], all: [SUPER, 0xff09] }, 'Ctrl + Windows + ← / →']
+  ];
+  function systemOf(computer) {
+    for (var i = 0; i < SYSTEMS.length; i += 1) if (SYSTEMS[i][0] === computer.system) return SYSTEMS[i];
+    return null;
+  }
+
+  /** Move that computer to its previous or next virtual desktop, or show them all. Asked which system it is the first time. */
+  function desktop(viewer, computer, which, anchor) {
+    var system = systemOf(computer);
+    if (!system) return openMenu('desk', anchor, which);
+    sendCombo(viewer, system[2][which]);
+    viewer.stage.focus({ preventScroll: true });
+  }
+
   var KEY_MENU = [
     ['Ctrl + Alt + Delete', [CTRL, ALT, 0xffff]],
     ['Super (Windows / Command)', [SUPER]],
@@ -860,6 +889,24 @@
       });
       head.appendChild(seg);
       head.appendChild(el('span', 'sep'));
+      if (!computer.viewOnly && viewer) {
+        // Its virtual desktops: one to the left, one to the right, and which system's keys those are.
+        var desk = el('span', 'seg desk');
+        var system = systemOf(computer);
+        [['prev', ICON.back, 'Previous desktop on that computer'], ['all', ICON.desks, 'Its desktops: show them all, or say what runs there'], ['next', ICON.fwd, 'Next desktop on that computer']].forEach(function (part) {
+          var b = el('button', part[0] === 'all' && state.menu && state.menu.kind === 'desk' ? 'on' : '');
+          b.appendChild(icon(part[1]));
+          b.title = part[2] + (system && part[0] !== 'all' ? ' · ' + system[3] : '');
+          b.setAttribute('aria-label', part[2]);
+          b.addEventListener('click', function (event) {
+            if (part[0] === 'all') openMenu('desk', event.currentTarget);
+            else desktop(viewer, computer, part[0], event.currentTarget);
+          });
+          desk.appendChild(b);
+        });
+        head.appendChild(desk);
+        head.appendChild(el('span', 'sep'));
+      }
       if (!computer.viewOnly) {
         head.appendChild(button('btn quiet' + (state.menu && state.menu.kind === 'keys' ? ' on' : ''), 'Keys', ICON.keys, function (event) { openMenu('keys', event.currentTarget); }, 'Keys this computer would keep for itself'));
         head.appendChild(button('btn quiet' + (state.menu && state.menu.kind === 'clipboard' ? ' on' : ''), 'Clipboard', ICON.clip, function (event) { openMenu('clipboard', event.currentTarget); }, 'Send what is on this computer’s clipboard'));
@@ -1106,11 +1153,12 @@
     drawOver();
   }
 
-  function openMenu(kind, anchor) {
+  function openMenu(kind, anchor, then) {
     if (state.menu && state.menu.kind === kind) return closeMenu();
     var box = anchor.getBoundingClientRect();
     var app = $('app').getBoundingClientRect();
-    state.menu = { kind: kind, right: Math.max(8, app.right - box.right), top: box.bottom - app.top + 5 };
+    // `then`: what was asked for and could not be done until the menu is answered.
+    state.menu = { kind: kind, right: Math.max(8, app.right - box.right), top: box.bottom - app.top + 5, then: then || null };
     drawHead();
     drawOver();
   }
@@ -1145,6 +1193,27 @@
       [CTRL, ALT, SHIFT, SUPER].forEach(function (keysym) {
         item(HELD_NAMES[keysym], function () { toggleHeld(viewer, keysym); drawOver(); }, { tick: Boolean(viewer.held[keysym]), stay: true });
       });
+    } else if (state.menu.kind === 'desk') {
+      var pending = state.menu.then;
+      var current = systemOf(computer);
+      if (current) {
+        item('Show all its desktops', function () { sendCombo(viewer, current[2].all); });
+        menu.appendChild(el('div', 'sep'));
+      }
+      menu.appendChild(el('div', 'cap', current ? 'That computer runs' : 'What does that computer run?'));
+      SYSTEMS.forEach(function (system) {
+        item(system[1], function () {
+          call('options', { id: computer.id, system: system[0] }).then(function (answer) {
+            if (!answer.ok) return;
+            update(answer.computer);
+            // The arrow that was pressed before anybody had said: now it can be done.
+            if (pending && viewers[computer.id]) sendCombo(viewers[computer.id], system[2][pending]);
+          });
+        }, { tick: Boolean(current && current[0] === system[0]) });
+      });
+      menu.appendChild(el('div', 'note', current
+        ? 'The arrows send ' + current[3] + ', which is what moves between desktops there. That computer shows one desktop at a time, so its screen changes for whoever is in front of it too.'
+        : 'The arrows move that computer to its previous or next virtual desktop. The keys that do it depend on what runs there, so it is asked once.'));
     } else {
       item('Put this computer’s clipboard on that one', function () { paste(viewer.id, 'clipboard'); });
       item('Type this computer’s clipboard there', function () { paste(viewer.id, 'type'); });
