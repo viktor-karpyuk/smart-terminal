@@ -46,6 +46,8 @@
   .seg { display: inline-flex; flex: none; padding: 2px; border-radius: 8px; background: color-mix(in srgb, var(--text) 7%, transparent); }
   .seg button { min-height: 24px; padding: 1px 10px; border-radius: 6px; color: var(--text-dim); white-space: nowrap; transition: background 0.14s, color 0.14s, box-shadow 0.14s; }
   .seg button:hover { color: var(--text); }
+  .seg.desk button { display: inline-flex; align-items: center; padding: 1px 6px; }
+  .seg.desk button:active { transform: scale(0.94); }
   .seg button.on { color: var(--text); background: var(--bg-elevated); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), 0 0 0 1px var(--border); font-weight: 600; }
   .seg.wide { display: flex; }
   .seg.wide button { flex: 1; min-height: 28px; }
@@ -239,7 +241,10 @@
     plus: 'M12 5v14M5 12h14',
     arrow: 'M5 12h14M13 6l6 6-6 6',
     back: 'M15 6l-6 6 6 6',
+    fwd: 'M9 6l6 6-6 6',
+    desks: 'M4 5.5h7v5.5H4zM13 5.5h7v5.5h-7zM4 13h7v5.5H4zM13 13h7v5.5h-7z',
     close: 'M6 6l12 12M18 6 6 18',
+    tab: 'M14 4h6v6M20 4l-8.5 8.5M18 14v4.5A1.5 1.5 0 0 1 16.5 20h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10',
     edit: 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4',
     trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13',
     keys: 'M3.5 7.5A1.5 1.5 0 0 1 5 6h14a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 19 18H5a1.5 1.5 0 0 1-1.5-1.5zM7.5 10h.01M11 10h.01M14.5 10h.01M8 14h8',
@@ -256,6 +261,8 @@
     loaded: false,
     computers: [],
     picked: null,
+    /** This tab is one computer's and nothing else: its id. The list, the way back and the other screens are in the tab it came from. */
+    only: null,
     /** What is being asked: a computer's details, a password, or whether to trust a new identity. */
     form: null,
     menu: null,
@@ -745,6 +752,31 @@
   HELD_NAMES[ALT] = 'Alt';
   HELD_NAMES[SHIFT] = 'Shift';
   HELD_NAMES[SUPER] = 'Super';
+  /*
+   * The other computer's virtual desktops. Its screen is one desktop at a time — the others are not drawn there, so
+   * there is nothing of them to show — and what moves between them is its own shortcut, which depends on what runs
+   * on it. Nothing here can ask it, so somebody says once, and the computer is remembered with it.
+   */
+  var LEFT = 0xff51, UP = 0xff52, RIGHT = 0xff53, PAGE_UP = 0xff55, PAGE_DOWN = 0xff56;
+  var SYSTEMS = [
+    ['gnome', 'Linux · GNOME or Ubuntu', { prev: [SUPER, PAGE_UP], next: [SUPER, PAGE_DOWN], all: [SUPER] }, 'Super + Page Up / Page Down'],
+    ['kde', 'Linux · KDE Plasma', { prev: [CTRL, SUPER, LEFT], next: [CTRL, SUPER, RIGHT], all: [SUPER, 0x77] }, 'Ctrl + Super + ← / →'],
+    ['mac', 'macOS', { prev: [CTRL, LEFT], next: [CTRL, RIGHT], all: [CTRL, UP] }, 'Control + ← / →'],
+    ['windows', 'Windows', { prev: [CTRL, SUPER, LEFT], next: [CTRL, SUPER, RIGHT], all: [SUPER, 0xff09] }, 'Ctrl + Windows + ← / →']
+  ];
+  function systemOf(computer) {
+    for (var i = 0; i < SYSTEMS.length; i += 1) if (SYSTEMS[i][0] === computer.system) return SYSTEMS[i];
+    return null;
+  }
+
+  /** Move that computer to its previous or next virtual desktop, or show them all. Asked which system it is the first time. */
+  function desktop(viewer, computer, which, anchor) {
+    var system = systemOf(computer);
+    if (!system) return openMenu('desk', anchor, which);
+    sendCombo(viewer, system[2][which]);
+    viewer.stage.focus({ preventScroll: true });
+  }
+
   var KEY_MENU = [
     ['Ctrl + Alt + Delete', [CTRL, ALT, 0xffff]],
     ['Super (Windows / Command)', [SUPER]],
@@ -769,7 +801,7 @@
   function drawNav() {
     var nav = $('nav');
     nav.textContent = '';
-    $('app').classList.toggle('wide', state.wide);
+    $('app').classList.toggle('wide', state.wide || Boolean(state.only));
     $('findbox').hidden = state.computers.length < 6;
     if (!state.loaded) return;
     if (!state.computers.length) {
@@ -792,7 +824,8 @@
         else label.appendChild(el('span', 'mono', addressOf(computer)));
         row.appendChild(label);
         row.title = STATE_WORDS[computer.state] || '';
-        row.addEventListener('click', function () { pick(computer.id); });
+        row.addEventListener('click', function (event) { if (event.metaKey || event.ctrlKey) openTab(computer); else pick(computer.id); });
+        row.addEventListener('auxclick', function (event) { if (event.button === 1) { event.preventDefault(); openTab(computer); } });
         row.addEventListener('dblclick', function () { if (computer.state === 'off' || computer.state === 'failed') connect(computer.id); });
         nav.appendChild(row);
       });
@@ -806,7 +839,7 @@
     var head = $('head');
     head.textContent = '';
     var computer = byId(state.picked);
-    head.appendChild(button('ib' + (state.wide ? '' : ' on'), '', ICON.side, function () {
+    if (!state.only) head.appendChild(button('ib' + (state.wide ? '' : ' on'), '', ICON.side, function () {
       state.wide = !state.wide;
       remember();
       drawNav();
@@ -816,7 +849,7 @@
       head.appendChild(el('h1', null, 'Remote Control'));
       return;
     }
-    head.appendChild(button('ib', '', ICON.back, function () { pick(null); }, 'All computers'));
+    if (!state.only) head.appendChild(button('ib', '', ICON.back, function () { pick(null); }, 'All computers'));
     head.appendChild(nameBox(computer));
     head.appendChild(el('span', 'chip ' + computer.protocol, computer.protocol === 'rdp' ? 'RDP' : 'VNC'));
     if (computer.viewOnly) head.appendChild(el('span', 'chip warn', 'View only'));
@@ -840,6 +873,7 @@
       });
     }
     head.appendChild(el('span', 'spacer'));
+    if (!state.only && computer.state !== 'failed') head.appendChild(button('ib', '', ICON.tab, function () { openTab(computer); }, 'Open in a tab of its own, to see it beside another'));
     if (computer.state === 'connected') {
       var seg = el('span', 'seg');
       [['fit', 'Fit', 'Never larger than it is'], ['fill', 'Fill', 'As large as there is room'], ['real', '100%', 'Pixel for pixel, scrolling if it has to']].forEach(function (mode) {
@@ -855,6 +889,24 @@
       });
       head.appendChild(seg);
       head.appendChild(el('span', 'sep'));
+      if (!computer.viewOnly && viewer) {
+        // Its virtual desktops: one to the left, one to the right, and which system's keys those are.
+        var desk = el('span', 'seg desk');
+        var system = systemOf(computer);
+        [['prev', ICON.back, 'Previous desktop on that computer'], ['all', ICON.desks, 'Its desktops: show them all, or say what runs there'], ['next', ICON.fwd, 'Next desktop on that computer']].forEach(function (part) {
+          var b = el('button', part[0] === 'all' && state.menu && state.menu.kind === 'desk' ? 'on' : '');
+          b.appendChild(icon(part[1]));
+          b.title = part[2] + (system && part[0] !== 'all' ? ' · ' + system[3] : '');
+          b.setAttribute('aria-label', part[2]);
+          b.addEventListener('click', function (event) {
+            if (part[0] === 'all') openMenu('desk', event.currentTarget);
+            else desktop(viewer, computer, part[0], event.currentTarget);
+          });
+          desk.appendChild(b);
+        });
+        head.appendChild(desk);
+        head.appendChild(el('span', 'sep'));
+      }
       if (!computer.viewOnly) {
         head.appendChild(button('btn quiet' + (state.menu && state.menu.kind === 'keys' ? ' on' : ''), 'Keys', ICON.keys, function (event) { openMenu('keys', event.currentTarget); }, 'Keys this computer would keep for itself'));
         head.appendChild(button('btn quiet' + (state.menu && state.menu.kind === 'clipboard' ? ' on' : ''), 'Clipboard', ICON.clip, function (event) { openMenu('clipboard', event.currentTarget); }, 'Send what is on this computer’s clipboard'));
@@ -960,10 +1012,13 @@
       go.appendChild(icon(ICON.arrow));
       row2.appendChild(go);
       card.appendChild(row2);
-      card.addEventListener('click', function () {
-        if (computer.state === 'off' || computer.state === 'failed') connect(computer.id);
+      card.title = 'Click to open here; ' + (/Mac/.test(navigator.platform) ? '⌘' : 'Ctrl') + '-click for a tab of its own';
+      card.addEventListener('click', function (event) {
+        if (event.metaKey || event.ctrlKey) openTab(computer);
+        else if (computer.state === 'off' || computer.state === 'failed') connect(computer.id);
         else pick(computer.id);
       });
+      card.addEventListener('auxclick', function (event) { if (event.button === 1) { event.preventDefault(); openTab(computer); } });
       grid.appendChild(card);
     });
     var add = el('button', 'card-pc add');
@@ -1098,11 +1153,12 @@
     drawOver();
   }
 
-  function openMenu(kind, anchor) {
+  function openMenu(kind, anchor, then) {
     if (state.menu && state.menu.kind === kind) return closeMenu();
     var box = anchor.getBoundingClientRect();
     var app = $('app').getBoundingClientRect();
-    state.menu = { kind: kind, right: Math.max(8, app.right - box.right), top: box.bottom - app.top + 5 };
+    // `then`: what was asked for and could not be done until the menu is answered.
+    state.menu = { kind: kind, right: Math.max(8, app.right - box.right), top: box.bottom - app.top + 5, then: then || null };
     drawHead();
     drawOver();
   }
@@ -1137,6 +1193,27 @@
       [CTRL, ALT, SHIFT, SUPER].forEach(function (keysym) {
         item(HELD_NAMES[keysym], function () { toggleHeld(viewer, keysym); drawOver(); }, { tick: Boolean(viewer.held[keysym]), stay: true });
       });
+    } else if (state.menu.kind === 'desk') {
+      var pending = state.menu.then;
+      var current = systemOf(computer);
+      if (current) {
+        item('Show all its desktops', function () { sendCombo(viewer, current[2].all); });
+        menu.appendChild(el('div', 'sep'));
+      }
+      menu.appendChild(el('div', 'cap', current ? 'That computer runs' : 'What does that computer run?'));
+      SYSTEMS.forEach(function (system) {
+        item(system[1], function () {
+          call('options', { id: computer.id, system: system[0] }).then(function (answer) {
+            if (!answer.ok) return;
+            update(answer.computer);
+            // The arrow that was pressed before anybody had said: now it can be done.
+            if (pending && viewers[computer.id]) sendCombo(viewers[computer.id], system[2][pending]);
+          });
+        }, { tick: Boolean(current && current[0] === system[0]) });
+      });
+      menu.appendChild(el('div', 'note', current
+        ? 'The arrows send ' + current[3] + ', which is what moves between desktops there. That computer shows one desktop at a time, so its screen changes for whoever is in front of it too.'
+        : 'The arrows move that computer to its previous or next virtual desktop. The keys that do it depend on what runs there, so it is asked once.'));
     } else {
       item('Put this computer’s clipboard on that one', function () { paste(viewer.id, 'clipboard'); });
       item('Type this computer’s clipboard there', function () { paste(viewer.id, 'type'); });
@@ -1610,7 +1687,21 @@
 
   // ── doing things ─────────────────────────────────────────────────────────
   function remember() {
-    host.emit('remember', { picked: state.picked, zoom: state.zoom, wide: state.wide });
+    host.emit('remember', { picked: state.picked, only: state.only, zoom: state.zoom, wide: state.wide });
+  }
+
+  /**
+   * One computer in a tab of its own: the app opens another copy of this page that starts on that computer and
+   * stays on it, named after it. Two tabs can then sit side by side, each with a screen. This tab goes back to
+   * the list, so the same screen is not drawn twice.
+   */
+  function openTab(computer) {
+    host.emit('openBeside', {
+      side: 'tab',
+      title: computer.name,
+      resume: { picked: computer.id, only: computer.id, zoom: state.zoom, connect: computer.state === 'off' || computer.state === 'failed' }
+    });
+    if (state.picked === computer.id) pick(null);
   }
 
   function pick(id) {
@@ -1619,6 +1710,9 @@
     remember();
     render();
   }
+
+  /** The name this tab was last given, in a tab that is one computer's. */
+  var titled = null;
 
   function load() {
     return call('overview').then(function (answer) {
@@ -1630,6 +1724,13 @@
         state.signedIn = Boolean(answer.signedIn);
       }
       else if (!state.computers.length) host.emit('notify', { text: answer.error || 'Remote Control could not be read.', kind: 'bad' });
+      // The computer this tab was about is gone from the list: the tab becomes the list.
+      if (state.only && answer.ok && !byId(state.only)) state.only = null;
+      if (state.only) {
+        state.picked = state.only;
+        var mine = byId(state.only);
+        if (mine && mine.name !== titled) { titled = mine.name; host.emit('title', { text: mine.name }); }
+      }
       if (state.picked && !byId(state.picked)) state.picked = null;
       Object.keys(viewers).forEach(function (id) {
         var computer = byId(id);
@@ -1637,7 +1738,7 @@
       });
       // A screen connected before this page was — another tab's, or this one before it was reloaded — is joined.
       state.computers.forEach(function (computer) {
-        if (computer.state === 'connected' && !viewers[computer.id]) attach(computer.id);
+        if (computer.state === 'connected' && !viewers[computer.id] && (!state.only || computer.id === state.only)) attach(computer.id);
       });
       render();
     });
@@ -1848,8 +1949,15 @@
       if (typeof resume.picked === 'string') state.picked = resume.picked;
       if (resume.zoom === 'fit' || resume.zoom === 'fill' || resume.zoom === 'real') state.zoom = resume.zoom;
       if (typeof resume.wide === 'boolean') state.wide = resume.wide;
+      if (typeof resume.only === 'string') { state.only = resume.only; state.picked = resume.only; }
     }
-    load();
+    var first = load();
+    // Opened on a computer that was not connected: connecting is what the tab was opened for. Once, not on every reload.
+    if (resume && resume.connect === true && state.only) first.then(function () {
+      var computer = byId(state.only);
+      remember();
+      if (computer && (computer.state === 'off' || computer.state === 'failed')) connect(computer.id);
+    });
   });
   render();
   host.ready();

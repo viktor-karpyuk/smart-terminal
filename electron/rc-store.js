@@ -31,7 +31,12 @@ const MIGRATIONS = [
    ALTER TABLE rc_computer ADD COLUMN share_clipboard INTEGER NOT NULL DEFAULT 0;
    -- Saved before there was a choice, on the port only Remote Desktop uses: that is what it was meant to be.
    UPDATE rc_computer SET protocol = 'rdp' WHERE port = 3389;`,
+  // What runs on the other computer, as somebody said it: the keys that move between its virtual desktops depend on it.
+  `ALTER TABLE rc_computer ADD COLUMN system TEXT NOT NULL DEFAULT '';`,
 ];
+
+/** The systems whose keys for moving between virtual desktops are known. Empty is "nobody has said". */
+const SYSTEMS = ['gnome', 'kde', 'mac', 'windows'];
 
 /** The two ways of reaching a screen, and the port each is usually on. */
 const PROTOCOLS = { vnc: 5900, rdp: 3389 };
@@ -106,6 +111,7 @@ class RcStore {
       hasPassword: row.password !== '',
       viewOnly: row.view_only === 1,
       shareClipboard: row.share_clipboard === 1,
+      system: SYSTEMS.includes(row.system) ? row.system : '',
       lastUsed: row.last_used,
     };
   }
@@ -170,6 +176,13 @@ class RcStore {
     this.db.prepare('UPDATE rc_computer SET fingerprint = ? WHERE id = ?').run(String(fingerprint ?? '').slice(0, 200), String(id));
   }
 
+  /** What runs on that computer, or '' to forget it. Anything else is not written. */
+  setSystem(id, system) {
+    const value = String(system ?? '');
+    if (value !== '' && !SYSTEMS.includes(value)) return;
+    this.db.prepare('UPDATE rc_computer SET system = ? WHERE id = ?').run(value, String(id));
+  }
+
   setShareClipboard(id, on) {
     this.db.prepare('UPDATE rc_computer SET share_clipboard = ? WHERE id = ?').run(on ? 1 : 0, String(id));
   }
@@ -216,4 +229,4 @@ class RcStore {
   }
 }
 
-module.exports = { RcStore, cleanComputer, readAddress, PROTOCOLS };
+module.exports = { RcStore, cleanComputer, readAddress, PROTOCOLS, SYSTEMS };

@@ -907,7 +907,9 @@ interface State {
    * A second copy of an extension's panel, split off beside the one that asked,
    * starting where that one says. Two places in one cluster side by side.
    */
-  openExtensionBeside(fromPanelId: string, resume: unknown, side: 'right' | 'bottom'): void;
+  openExtensionBeside(fromPanelId: string, resume: unknown, side: 'right' | 'bottom' | 'tab', title?: string): void;
+  /** A tab's name, said by the panel in it: a shipped panel whose tab is about one thing among several. */
+  titleExtension(panelId: string, title: string): void;
   /** What an extension panel asked to be given back, kept on the panel so it is saved with the workspace. */
   rememberPanel(panelId: string, resume: unknown): void;
   /** A view from its activity-bar button: in the section in front, bringing the one open copy over if there is one. */
@@ -4412,7 +4414,7 @@ export const useStore = create<State>((set, get) => ({
     schedulePersist(get);
   },
 
-  openExtensionBeside(fromPanelId, resume, side) {
+  openExtensionBeside(fromPanelId, resume, side, title) {
     const state = get();
     const from = state.panels[fromPanelId];
     const leaf = leafOfTab(state.layout, fromPanelId);
@@ -4421,15 +4423,23 @@ export const useStore = create<State>((set, get) => ({
     // Handed to the new frame when it says it is ready, as a rebuilt one would be.
     whereEachPanelWas.set(panelId, resume ?? null);
     set((prev) => {
-      const layout = dropTab(prev.layout, panelId, leaf.id, side);
+      // A tab of its own sits with the one it came from; a copy beside it splits the section.
+      const layout = side === 'tab' ? insertTab(prev.layout, leaf.id, panelId) : dropTab(prev.layout, panelId, leaf.id, side);
       return {
-        panels: { ...prev.panels, [panelId]: { ...from, id: panelId, resume: resume ?? undefined } },
+        panels: { ...prev.panels, [panelId]: { ...from, id: panelId, title: title || from.title, resume: resume ?? undefined } },
         layout,
         activeLeafId: leafOfTab(layout, panelId)?.id ?? prev.activeLeafId,
-        // Side by side is the point; a maximised section would hide the new one.
-        zoomedLeafId: null,
+        // Side by side is the point; a maximised section would hide the new one. A tab is in the same section.
+        zoomedLeafId: side === 'tab' ? prev.zoomedLeafId : null,
       };
     });
+    schedulePersist(get);
+  },
+
+  titleExtension(panelId, title) {
+    const panel = get().panels[panelId];
+    if (!panel || panel.kind !== 'extension' || !title || panel.title === title) return;
+    set((prev) => ({ panels: { ...prev.panels, [panelId]: { ...panel, title } } }));
     schedulePersist(get);
   },
 

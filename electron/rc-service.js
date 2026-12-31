@@ -523,7 +523,7 @@ class RcService {
     return { ...result, host: await this.host.status() };
   }
 
-  /** Something about a saved computer that is changed from its toolbar rather than its form: its name, or whether its clipboard is shared. */
+  /** Something about a saved computer that is changed from its toolbar rather than its form: its name, whether its clipboard is shared, or what runs on it. */
   #options(args) {
     const id = String(args.id ?? '');
     if (!this.store.computer(id)) return { ok: false, error: 'That computer is not here any more' };
@@ -533,6 +533,8 @@ class RcService {
       if (session) session.shareClipboard = args.shareClipboard;
     }
     if (typeof args.name === 'string') this.store.rename(id, args.name);
+    // What runs there: the store keeps only a system it knows, or none.
+    if (typeof args.system === 'string') this.store.setSystem(id, args.system);
     this.#changed(id);
     return { ok: true, computer: this.#shown(this.store.computer(id)) };
   }

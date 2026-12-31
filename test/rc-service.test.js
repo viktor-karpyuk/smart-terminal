@@ -197,7 +197,7 @@ test('a computer is saved and named, and its password goes in and does not come 
   const saved = await made.call('save', { computer: { name: 'Studio', host: 'studio.local', username: 'ana', password: 'hunter2' } });
   assert.equal(saved.ok, true);
   assert.deepEqual({ ...saved.computer, id: null }, {
-    id: null, protocol: 'vnc', name: 'Studio', host: 'studio.local', port: 5900, username: 'ana', hasPassword: true, viewOnly: false, shareClipboard: false, lastUsed: 0,
+    id: null, protocol: 'vnc', name: 'Studio', host: 'studio.local', port: 5900, username: 'ana', hasPassword: true, viewOnly: false, shareClipboard: false, system: '', lastUsed: 0,
     state: 'off', error: '', errorCode: '', width: 0, height: 0, desktopName: '',
   });
   const overview = await made.call('overview');
@@ -626,6 +626,21 @@ test('the clipboard is shared only for a computer somebody chose to share it wit
   await until(() => written.length === 1, 'what was copied there is on this clipboard');
   assert.deepEqual(written, ['second thing']);
   assert.equal(made.store.computer(computer.id).shareClipboard, true, 'and the choice is the computer\'s, kept');
+  made.stop();
+});
+
+test('what runs on the other computer is said once and kept, and only a system that is known', { skip }, async () => {
+  const { made } = service();
+  const { computer } = await made.call('save', { computer: { name: 'Linux box', host: '192.168.1.40', protocol: 'rdp' } });
+  assert.equal(computer.system, '', 'nobody has said');
+  assert.equal((await made.call('options', { id: computer.id, system: 'gnome' })).computer.system, 'gnome');
+  assert.equal((await made.call('options', { id: computer.id, system: 'amiga; DROP TABLE' })).computer.system, 'gnome', 'something else changes nothing');
+  assert.equal(made.store.computer(computer.id).system, 'gnome', 'kept with the computer');
+  // Renaming it, or saving its form again, does not forget it.
+  await made.call('options', { id: computer.id, name: 'Office' });
+  await made.call('save', { computer: { id: computer.id, name: 'Office', host: '192.168.1.40', protocol: 'rdp' } });
+  assert.equal(made.store.computer(computer.id).system, 'gnome');
+  assert.equal((await made.call('options', { id: computer.id, system: '' })).computer.system, '', 'and it can be forgotten');
   made.stop();
 });
 
