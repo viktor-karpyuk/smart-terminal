@@ -4,7 +4,7 @@ const { fileURLToPath, pathToFileURL } = require('node:url');
 const os = require('node:os');
 const { ResourceGovernor } = require('./resource-governor');
 const path = require('node:path');
-const { app, BrowserWindow, ipcMain, dialog, protocol, session, shell, net, Notification, safeStorage, clipboard, ClipboardItem, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, protocol, session, shell, net, Notification, safeStorage, clipboard, ClipboardItem, powerMonitor, webContents, utilityProcess, MessageChannelMain } = require('electron');
 const { DatabaseSync } = require('node:sqlite');
 const { createHash, randomUUID } = require('node:crypto');
 
@@ -112,6 +112,9 @@ const { TeamsService } = require('./teams-service');
 const { JenkinsService } = require('./jenkins-service');
 const { RdbService } = require('./rdb-service');
 const { PfService } = require('./pf-service');
+const { RcService } = require('./rc-service');
+const { RcEngineHost } = require('./rc-engine-host');
+const { RcHost } = require('./rc-host');
 const { JenkinsMcp } = require('./jenkins-mcp');
 const { TimelogbookService } = require('./timelogbook-service');
 const { TasksService, fileStore: tasksStore } = require('./tasks-service');
@@ -410,6 +413,7 @@ let jenkinsService = null;
 /** The Databases extension: saved connections, and the live ones behind its panels. */
 let rdbService = null;
 let pfService = null;
+let rcService = null;
 /** What Claude sessions may ask of it: read-only, and a dialog for anything that starts a build. */
 let jenkinsMcp = null;
 let forgeMcp = null;
@@ -946,6 +950,83 @@ const reviewNotes = new Set();
 function windowForNotice() {
   const all = [...windows.values()].filter((one) => !one.isDestroyed());
   return all.find((one) => one.isFocused()) ?? all[0] ?? null;
+}
+
+/**
+ * Remote Control. What it needs of the app: the database handle for its own
+ * table, the keychain for the passwords of the computers saved, and this
+ * computer's clipboard — read here when somebody asks for it to be sent, so a
+ * panel never sees it.
+ */
+function createRcService() {
+  const secrets = {
+    encrypt: (text) => {
+      // A password stored in the clear is worse than a password not stored: refuse, and say why.
+      if (!safeStorage.isEncryptionAvailable()) throw new Error('This system offers no encrypted storage, so the password cannot be kept safely. Leave it empty and type it when connecting.');
+      return safeStorage.encryptString(text).toString('base64');
+    },
+    decrypt: (cipher) => safeStorage.decryptString(Buffer.from(cipher, 'base64')),
+  };
+  try {
+    /*
+     * The connections live in a process of their own, started the first time
+     * one is made. Reading and unpacking another computer's screen is
+     * megabytes a second of work, and none of it is to be done on the thread
+     * every window of the app depends on.
+     */
+    const engine = new RcEngineHost({
+      fork: () => utilityProcess.fork(path.join(__dirname, 'rc-engine-process.js'), [], { serviceName: 'Smart Terminal Remote Control' }),
+      onEvent: (event) => rcService?.engineEvent(event),
+    });
+    return new RcService({
+      db: db.db,
+      secrets,
+      engine,
+      // This computer as the one being reached: what it is, and switching its own sharing on where a program may.
+      host: new RcHost({ openExternal: (url) => shell.openExternal(url) }),
+      // The sign-in to the company's server, which is where a support session across the internet is asked for.
+      org: {
+        signedIn: () => Boolean(orgService?.state.token),
+        server: () => orgService.serverUrl(),
+        token: () => orgService.token(),
+        call: (method, route, options) => orgService.call(method, route, options),
+      },
+      /*
+       * The pipe between a panel and the engine. One end goes to the engine;
+       * the other to the window that asked, labelled with the panel it is for.
+       * From then on the two talk without this process in between.
+       */
+      channel: (from, tag, id) => {
+        const contents = from == null ? null : webContents.fromId(from);
+        if (!contents || contents.isDestroyed()) return null;
+        const { port1, port2 } = new MessageChannelMain();
+        contents.postMessage('rc:port', { tag, id }, [port2]);
+        return port1;
+      },
+      emit: (event) => send('rc:event', event),
+      readClipboard: () => clipboard.readText(),
+      // What was copied on the other computer, for a computer whose clipboard somebody chose to share.
+      writeClipboard: (text) => clipboard.writeText(String(text).slice(0, 1024 * 1024)),
+      /*
+       * The Remote Desktop helper: a program of its own, beside the app rather
+       * than inside its archive, because it is started and an archive cannot
+       * be. A build without one says so when a Remote Desktop computer is
+       * connected to; VNC needs nothing of the kind.
+       */
+      rdpHelper: () => {
+        const places = [
+          process.env.SMART_TERMINAL_RDP_HELPER,
+          path.join(process.resourcesPath ?? '', 'rdp', 'rc-rdp-helper'),
+          path.join(__dirname, '..', 'native', 'rdp-helper', 'out', 'rc-rdp-helper'),
+        ];
+        return places.find((place) => place && fs.existsSync(place)) ?? null;
+      },
+    });
+  } catch (error) {
+    // Nothing else depends on it; an extension that cannot start says so and stays out of the way.
+    console.error('[remote-control] could not start:', error);
+    return null;
+  }
 }
 
 /**
@@ -3863,6 +3944,12 @@ function registerIpc() {
     }
   });
 
+  /** Remote Control: another computer's screen. The same one door; addresses and passwords stay on this side of it. */
+  ipcMain.handle('rc:call', async (_e, { name, args } = {}) => {
+    if (!rcService) return { ok: false, error: 'Remote Control is not running.' };
+    return rcService.call(String(name ?? ''), args ?? {}, _e.sender.id);
+  });
+
   ipcMain.handle('pf:call', async (_e, { name, args } = {}) => {
     if (!pfService) return { ok: false, error: 'Port Forward is not running.' };
     return pfService.call(String(name ?? ''), args ?? {});
@@ -4727,6 +4814,8 @@ if (isPrimaryInstance) app.whenReady().then(() => {
   // Saved forwards marked to start with the app.
   pfService = createPfService();
   pfService?.start();
+  rcService = createRcService();
+  rcService?.start();
   // A laptop that slept comes back to dead connections: the forwards waiting to try again try now, not in a minute.
   powerMonitor.on('resume', () => pfService?.wake());
   reviewService = createReviewService();
@@ -5751,6 +5840,7 @@ app.on('will-quit', () => {
   kubeForwards.stopAll();
   // A saved forward left running would be an open port into a cluster with no app to show it.
   pfService?.stop();
+  rcService?.stop();
   // A `claude -p` nobody can see would go on spending on the person's account.
   reviewService?.stop();
   // Nothing is left in the background class by an app that is gone.

@@ -1603,6 +1603,11 @@ interface Window {
         call(name: string, args?: unknown): Promise<{ ok?: boolean; error?: string; [key: string]: unknown }>;
         onEvent(handler: (event: { type: string; [key: string]: unknown }) => void): () => void;
       };
+      /** Remote Control: saved computers by id, and news of their connections. A screen's pictures arrive on a port, not here. */
+      rc: {
+        call(name: string, args?: unknown): Promise<{ ok?: boolean; error?: string; [key: string]: unknown }>;
+        onEvent(handler: (event: { type: string; [key: string]: unknown }) => void): () => void;
+      };
       /** Jenkins: every verb through one call, and one event for "something changed, read it again". */
       jenkins: {
         call(name: string, args?: unknown): Promise<{ ok?: boolean; error?: string; [key: string]: unknown }>;

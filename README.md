@@ -339,6 +339,13 @@ electron/
   updates.js      which version is published, and replacing this one with it
   kube.js         Kubernetes, through kubectl; helm.js for Helm
   jenkins-*.js    Jenkins: the client, the poller that tells panels what changed, the servers kept
+  rc-*.js         Remote Control: another computer's screen, seen and driven. The connections run in a
+                  process of their own (engine, engine-process, engine-host) and a panel holds a port straight
+                  into it, so no picture crosses the app's main thread. VNC is spoken here (rfb); Remote
+                  Desktop through a helper built on FreeRDP (rdp, and native/rdp-helper). Across the internet
+                  two apps meet through the company's server and encrypt everything between themselves
+                  (tunnel). The main process keeps what is small: the computers saved (store), the decisions
+                  (service), and setting up this computer's own screen sharing (host)
   pf-*.js         Port Forward: saved `kubectl port-forward`s the app keeps running — the engine that
                   starts them again when they drop, the groups and profiles, and what K8S Port Forward saved
   rdb-*.js        Databases: PostgreSQL, MySQL and SQLite behind one set of calls — the SQL that is

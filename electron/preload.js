@@ -416,6 +416,11 @@ contextBridge.exposeInMainWorld('api', {
     call: (name, args) => ipcRenderer.invoke('pf:call', { name, args }),
     onEvent: (handler) => on('pf:event', handler),
   },
+  /** Remote Control: saved computers, and news of their connections. A screen's pictures do not come this way: see `rc:port` below. */
+  rc: {
+    call: (name, args) => ipcRenderer.invoke('rc:call', { name, args }),
+    onEvent: (handler) => on('rc:event', handler),
+  },
   jenkins: {
     call: (name, args) => ipcRenderer.invoke('jenkins:call', { name, args }),
     onEvent: (handler) => on('jenkins:event', handler),
@@ -555,4 +560,15 @@ contextBridge.exposeInMainWorld('api', {
   },
 
   onMenuAction: (handler) => on('menu:action', handler),
+});
+
+/*
+ * A pipe from a Remote Control panel straight to the process that holds the
+ * connection. The main process makes it and sends one end here; a port cannot
+ * be handed across as a value, so it is posted to the page, which gives it to
+ * the panel it is labelled for. After that, pictures and keys go between the
+ * panel and that process without this window's thread carrying any of them.
+ */
+ipcRenderer.on('rc:port', (event, info) => {
+  window.postMessage({ smartTerminalPort: 'rc', tag: String(info?.tag ?? ''), id: String(info?.id ?? '') }, '*', event.ports);
 });

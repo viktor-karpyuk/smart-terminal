@@ -630,6 +630,11 @@ function Frame({
           // Ids and names are checked on the other side before docker is handed them.
           return reply(true, await window.api.docker.call(name.slice(7), args), undefined);
         }
+        if (channel === 'rc') {
+          // A computer is named by id; its address, its password and the socket are on the other side.
+          // The tag is this panel's, whatever the panel wrote: it is how the pipe the app answers with finds its way back here.
+          return reply(true, await window.api.rc.call(name.slice(3), { ...args, tag: panelId }), undefined);
+        }
         if (channel === 'pf') {
           // A forward is named by id; the kubectl line is written on the other side.
           return reply(true, await window.api.pf.call(name.slice(3), args), undefined);
@@ -1329,6 +1334,32 @@ function Frame({
     if (!view.listens?.includes('pf')) return;
     return window.api.pf.onEvent((payload) => tell('pf', payload));
   }, [view.listens]);
+
+  // Where each Remote Control connection stands, and what was copied on the other computer.
+  useEffect(() => {
+    if (!view.listens?.includes('rc')) return;
+    return window.api.rc.onEvent((payload) => tell('rc', payload));
+  }, [view.listens]);
+
+  /*
+   * A screen's pictures do not come through here. The app answers `rc.connect`
+   * with a pipe straight from the process that holds the connection; it
+   * arrives in this window labelled with the panel it is for, and is handed
+   * on untouched. From then on megabytes a second pass between that process
+   * and the panel's own, and this window's thread — the one every tab and
+   * terminal in it shares — carries none of them.
+   */
+  useEffect(() => {
+    if (!view.listens?.includes('rc')) return;
+    const onPort = (event: MessageEvent) => {
+      if (event.source !== window) return;
+      const data = event.data as { smartTerminalPort?: string; tag?: string; id?: string } | null;
+      if (!data || data.smartTerminalPort !== 'rc' || data.tag !== panelId || !event.ports.length) return;
+      frame.current?.contentWindow?.postMessage({ type: 'rc-port', payload: { id: data.id } }, '*', [...event.ports]);
+    };
+    window.addEventListener('message', onPort);
+    return () => window.removeEventListener('message', onPort);
+  }, [view.listens, panelId]);
 
   // The working tree moved: the panel is told, and decides for itself what of
   // its picture is now wrong. The app does not guess on its behalf.

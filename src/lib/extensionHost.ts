@@ -452,6 +452,23 @@ const PF_VERBS = new Map<string, Channel>([
   ...PF_APP.map((name) => [name, 'app'] as [string, Channel]),
 ]);
 
+/**
+ * Remote Control: another computer's screen, seen and driven.
+ *
+ * Reading is the list of computers saved and where each connection stands.
+ * Everything else is a change: `connect` opens a connection to the address a
+ * computer was saved with — and `connect` and `attach` are answered with a
+ * port for that one screen, down which its pictures come and up which the
+ * pointer and keys go, so none of that crosses the app's own threads — and
+ * `paste` sends it this computer's clipboard — which the app
+ * reads, and the panel never sees. No verb but `save` names an address, and
+ * the app refuses one that is not on the internal network. It is reached by
+ * VNC or by Remote Desktop; which one is a field of the computer saved.
+ */
+const RC_READ = ['overview', 'host'] as const;
+const RC_WRITE = ['save', 'remove', 'connect', 'attach', 'disconnect', 'paste', 'options', 'share', 'support'] as const;
+const RC_VERBS = new Map<string, Channel>([...RC_READ, ...RC_WRITE].map((name) => [name, 'rc'] as [string, Channel]));
+
 const REVIEW_VERBS = new Map<string, Channel>([
   ...REVIEW_READ.map((name) => [name, 'review'] as [string, Channel]),
   ...REVIEW_WRITE.map((name) => [name, 'review'] as [string, Channel]),
@@ -475,7 +492,7 @@ const ORG_VERBS = new Map<string, Channel>(
   ['overview', 'providers', 'loginPassword', 'loginProvider', 'cancelSignIn', 'logout', 'pause', 'sendNow', 'stats', 'openWeb', 'addPrivateFolder', 'removePrivateFolder', 'allowWeb', 'disconnectWeb', 'acceptNotice', 'activity', 'team', 'chatHistory', 'chat', 'decideAgentMessage', 'trustPeer', 'reviewWeek', 'resolveWeek', 'loadWeek'].map((name) => [name, 'org'] as [string, Channel]),
 );
 
-export type Channel = 'git' | 'kube' | 'kube-stream' | 'app' | 'helm' | 'spring' | 'build' | 'review' | 'teams' | 'jenkins' | 'remote' | 'timelogbook' | 'tasks' | 'kubrik' | 'db' | 'pf' | 'docker' | 'js' | 'org';
+export type Channel = 'git' | 'kube' | 'kube-stream' | 'app' | 'helm' | 'spring' | 'build' | 'review' | 'teams' | 'jenkins' | 'remote' | 'timelogbook' | 'tasks' | 'kubrik' | 'db' | 'pf' | 'docker' | 'js' | 'org' | 'rc';
 
 /**
  * Which door a call goes through, or none.
@@ -501,6 +518,7 @@ export function route(name: string): Channel | null {
   if (name.startsWith('kubrik.')) return KUBRIK_VERBS.get(name.slice(7)) ?? null;
   if (name.startsWith('db.')) return DB_VERBS.get(name.slice(3)) ?? null;
   if (name.startsWith('pf.')) return PF_VERBS.get(name.slice(3)) ?? null;
+  if (name.startsWith('rc.')) return RC_VERBS.get(name.slice(3)) ?? null;
   if (name.startsWith('docker.')) return DOCKER_VERBS.get(name.slice(7)) ?? null;
   if (name.startsWith('js.')) return JS_VERBS.get(name.slice(3)) ?? null;
   if (name.startsWith('org.')) return ORG_VERBS.get(name.slice(4)) ?? null;
@@ -534,6 +552,8 @@ export const PERMISSIONS: Record<string, string> = {
   'db.write': 'Run SQL on your databases, change rows, and change the connections this app knows',
   'pf.read': 'See the port forwards you saved, and which are running',
   'pf.write': 'Start, stop, add and remove port forwards into your clusters',
+  'rc.read': 'See the computers you saved for remote control, and which are connected',
+  'rc.write': 'Connect to other computers on your network, see their screens and control them',
   'docker.read': 'See your Docker containers, compose projects, images, networks and volumes, and read container logs',
   'docker.write': 'Start, stop, restart and remove containers and compose projects, and remove images, networks and volumes',
   js: 'Run and stop the JavaScript and TypeScript applications in its folder',
@@ -565,6 +585,7 @@ export function permissionFor(name: string): string | null {
   if (channel === 'remote') return null;
   if (channel === 'db') return (DB_READ as readonly string[]).includes(name.slice(3)) ? 'db.read' : 'db.write';
   if (channel === 'pf') return (PF_READ as readonly string[]).includes(name.slice(3)) ? 'pf.read' : 'pf.write';
+  if (channel === 'rc') return (RC_READ as readonly string[]).includes(name.slice(3)) ? 'rc.read' : 'rc.write';
   if (channel === 'js') return 'js';
   if (channel === 'docker') return (DOCKER_READ as readonly string[]).includes(name.slice(7)) ? 'docker.read' : 'docker.write';
   return channel;
@@ -581,7 +602,9 @@ export function permissionFor(name: string): string | null {
  * been asked again. An extension that wants to say something has `deliver`,
  * which goes through all of those rules.
  */
-const SHIPPED_ONLY = new Set(['teams.compose']);
+// `rc.share` switches on screen sharing on *this* computer — it opens the machine the app runs on to whoever has the
+// password it returns. No extension from outside is given that, whatever it asked for.
+const SHIPPED_ONLY = new Set(['teams.compose', 'rc.share']);
 
 /**
  * Whether this panel may make this call. What ships with the app may call
@@ -1135,6 +1158,17 @@ export function needsConsent(name: string, args: Record<string, unknown>): strin
    * forward that listens on every interface — which hands a port inside a
    * cluster to everybody on the same network, and reads as one dropdown.
    */
+  // Opening the system's own Sharing settings changes nothing by itself: the person flips the switch there. Nor does leaving a session.
+  if (name === 'rc.share' && (args.open === true || args.leave === true)) return null;
+  if (name === 'rc.share' && typeof args.code === 'string') {
+    return 'Let the person who gave you this code see and control this computer?\n\nUntil you stop it, they see this screen and can use the mouse and keyboard. Only paste a code from somebody you asked for help.';
+  }
+  if (name === 'rc.share') {
+    return args.on === false
+      ? 'Stop sharing this computer\'s screen?\n\nAnybody connected to it is disconnected, and nobody can connect until it is turned on again.'
+      : 'Share this computer\'s screen?\n\nWhile it is on, anybody on your network who has the user name and password can see this computer\'s screen and control it.';
+  }
+  if (name === 'rc.remove') return `Remove ${shown(args.name ?? 'this computer', 80)} from Remote Control?\n\nIts saved password is forgotten, and it is disconnected if it is connected.`;
   if (name === 'pf.remove') return `Delete the forward ${shown(args.name ?? 'this one', 80)}?\n\nIt is stopped if it is running.`;
   if (name === 'pf.removeGroup') return `Delete the group ${shown(args.name ?? 'this one', 80)}?\n\nIts forwards stay, in no group.`;
   if (name === 'pf.removeProfile') return `Delete the profile ${shown(args.name ?? 'this one', 80)}?\n\nNo forward is removed or stopped.`;
@@ -1925,7 +1959,8 @@ const SHIM = `(function () {
     }
     var fns = listeners[message.type] || [];
     for (var i = 0; i < fns.length; i += 1) {
-      try { fns[i](message.payload); } catch (error) { /* one listener's problem */ }
+      // The ports, too: a pipe the app made for this panel arrives as one.
+      try { fns[i](message.payload, event.ports); } catch (error) { /* one listener's problem */ }
     }
   });
 
