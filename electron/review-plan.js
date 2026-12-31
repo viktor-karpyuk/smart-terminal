@@ -161,6 +161,8 @@ class ReviewPlan {
     /** Which item holds each repository's merge lane, from bringing it up to date to the merge. */
     this.lanes = new Map();
     this.scopeReadAt = new Map();
+    /** Keeping the plan on the company's server (review-plan-sync.js), when there is one to keep it on. */
+    this.sync = null;
     this.plan = this.load();
   }
 
@@ -186,12 +188,29 @@ class ReviewPlan {
    */
   save() {
     this.store.setPref(PREF, JSON.stringify(this.plan));
+    // Kept on the server too, when this machine is the one running it.
+    this.sync?.touch();
     if (this.emitTimer) return;
     this.emitTimer = this.setTimer(() => {
       this.emitTimer = null;
       this.emit({ type: 'plan', plan: this.summary() });
     }, EMIT_MS);
     this.emitTimer?.unref?.();
+  }
+
+  /**
+   * The plan as another machine left it, in place of the one here. Not a save
+   * like the others: it is what the server already has, so it is not sent back.
+   */
+  replace(next) {
+    const plan = { ...emptyPlan(), ...next };
+    plan.settings = { ...DEFAULTS, repoReviews: {}, repoParallel: {}, ...(next.settings ?? {}) };
+    plan.scope = { all: Boolean(next.scope?.all), repos: Array.isArray(next.scope?.repos) ? next.scope.repos : [] };
+    this.plan = plan;
+    this.lanes.clear();
+    this.spentCache = new Map();
+    this.store.setPref(PREF, JSON.stringify(this.plan));
+    this.emit({ type: 'plan', plan: this.summary() });
   }
 
   item(key) {
@@ -246,6 +265,8 @@ class ReviewPlan {
       items: this.ordered(items),
       counts,
       spentUsd: Math.round(spent * 100) / 100,
+      // Whether it is kept on the company's server, and which machine runs it.
+      sync: this.sync ? this.sync.status() : null,
     };
   }
 
@@ -270,7 +291,13 @@ class ReviewPlan {
     return usd;
   }
 
+  /** What it cost: here, and on the machines that ran it before this one. */
   spentNow(item) {
+    return this.spentHere(item) + (Number(item.carriedUsd) || 0);
+  }
+
+  /** What its runs on this machine cost, from this database. */
+  spentHere(item) {
     const since = item.addedAt ?? '';
     if (typeof this.store.get === 'function') {
       try {
@@ -646,6 +673,7 @@ class ReviewPlan {
     const kept = this.runsOf(key);
     kept.push({ kind: run.kind, startedAt: run.startedAt ? new Date(run.startedAt).toISOString() : null, endedAt: new Date(this.now()).toISOString(), cancelled: Boolean(run.cancelled), lines: (run.lines ?? []).slice(-80).map((line) => String(line).slice(0, 600)) });
     this.store.setPref(`autopilot.runs:${key}`, JSON.stringify(kept.slice(-8)));
+    this.sync?.touchRuns(key);
     this.emit({ type: 'plan-runs', key });
   }
 
@@ -993,7 +1021,8 @@ class ReviewPlan {
   }
 
   async tick() {
-    if (this.ticking || this.plan.status !== 'running') return;
+    // Kept on the server and held by another machine: shown here, moved there.
+    if (this.ticking || this.plan.status !== 'running' || this.sync?.frozen()) return;
     this.ticking = true;
     try {
       await this.readScope();
@@ -1533,7 +1562,7 @@ class ReviewPlan {
     this.save();
     try {
       for (let guard = 0; guard < 24; guard += 1) {
-        if (this.plan.status !== 'running' || !this.item(item.key)) {
+        if (this.plan.status !== 'running' || !this.item(item.key) || this.sync?.frozen()) {
           item.state = 'queued';
           break;
         }

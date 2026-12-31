@@ -1047,3 +1047,29 @@ test('never stops: a dependency taken out of the plan is not brought back; the o
   assert.ok(!w.plan.item('r1#1'), 'not brought back');
   assert.match(w.plan.item('r1#2').why, /built on PR #1, which you took out/);
 });
+
+test('held by another machine, the plan does not move here; what that machine cost counts, and its plan can be put in place of this one', async () => {
+  const w = world({ found: { 1: [5] } });
+  w.addPr(1);
+  const touched = [];
+  // What review-plan-sync.js is to the engine: told of every save, asked whether the plan may move.
+  const sync = { held: true, frozen: () => sync.held, touch: () => touched.push('plan'), touchRuns: (key) => touched.push(key), status: () => ({ on: true, mine: !sync.held }) };
+  w.plan.sync = sync;
+  await w.plan.add({ prs: [{ repoId: 'r1', prId: 1 }] });
+  await w.settle();
+  assert.deepEqual(w.calls, [], 'not a review, not a call to the forge');
+  assert.equal(w.plan.item('r1#1').state, 'queued');
+  assert.ok(touched.includes('plan'), 'every save is offered to the sync, which decides whether it goes anywhere');
+  assert.deepEqual(w.plan.summary().sync, { on: true, mine: false }, 'and the panel is told who has it');
+
+  // Taken here: the plan as the other machine left it, with what it spent there.
+  const before = touched.length;
+  w.plan.replace({ status: 'running', items: [{ ...w.plan.item('r1#1'), carriedUsd: 4 }], settings: { maxReviews: 1 } });
+  assert.equal(touched.length, before, 'what came from the server is not sent back to it');
+  assert.equal(w.plan.summary().spentUsd, 4);
+  sync.held = false;
+  await w.settle();
+  assert.equal(w.plan.item('r1#1').state, 'merged');
+  // One review at $0.50 and five fixes at $0.25 here, on top of the four dollars from there.
+  assert.equal(w.plan.summary().spentUsd, 5.75);
+});

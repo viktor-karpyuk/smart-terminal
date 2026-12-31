@@ -84,7 +84,8 @@ class OrgService {
       'Whether you are at your computer: working in Smart Terminal, in another app, idle or away. Never which app.',
       `How much of your Claude session and week is used${p.sharePlans === false ? '' : ', and the plan'}.`,
       ...(p.sharePaths ? ['The full path of each folder.'] : []),
-      'Never: what is in your files, what you type, your conversations with Claude, or anything in a folder you mark as never shared.',
+      'Only if you turn it on in the Code Reviewer: its plan — which pull requests, the step each is at, what was decided — and the consoles of its runs, which can include code. Kept so another of your computers can take the plan up.',
+      'Otherwise never: what is in your files, what you type, your conversations with Claude, or anything in a folder you mark as never shared.',
       'You can pause sharing at any time from here.',
     ];
   }
@@ -281,6 +282,14 @@ class OrgService {
     const token = this.token();
     if (!token || !this.state.user) throw new Error('Sign in to your company\'s server first.');
     return token;
+  }
+
+  /**
+   * A call made as this device, for what the person keeps on the server
+   * beside the reports: their setup, and the Code Reviewer's plan.
+   */
+  api(method, route, body) {
+    return this.call(method, route, { token: this.setupToken(), body });
   }
 
   /** Whether one is kept there, since when and from which machine. Never the file. */

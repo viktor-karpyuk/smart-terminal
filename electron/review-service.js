@@ -32,6 +32,7 @@ const { ConflictResolver } = require('./review-conflicts');
 const { CrossFix } = require('./review-crossfix');
 const { AfterMerge } = require('./review-aftermerge');
 const { ReviewPlan } = require('./review-plan');
+const { PlanSync } = require('./review-plan-sync');
 
 /**
  * Code Reviewer: the one door the panel knocks on.
@@ -58,8 +59,11 @@ const TELL_FORGE_RECHECK = 60 * 1000;
  */
 const WHILE_OFF = new Set(['overview', 'dashboard', 'sidebar', 'repos', 'repo', 'saveSettings', 'guidelines', 'usage', 'depths', 'models', 'activity', 'bus', 'paths', 'openUrl']);
 
+/** What the plan still answers while another machine holds it: reading it, and taking it. */
+const PLAN_WHILE_HELD = new Set(['plan', 'planConsole', 'planCandidates', 'planMigrations', 'planSyncSet', 'planTake']);
+
 class ReviewService {
-  constructor({ db, secrets, fetch, profiles, resolvePath, notify, emit, dataDir, pickFolder, openExternal, DatabaseSync, importSource, busServer, deliver, deliveryState, matchPerson, personAddress, taskInfo, jenkins, redirectOf }) {
+  constructor({ db, secrets, fetch, profiles, resolvePath, notify, emit, dataDir, pickFolder, openExternal, DatabaseSync, importSource, busServer, deliver, deliveryState, matchPerson, personAddress, taskInfo, jenkins, redirectOf, org = null }) {
     this.emitRaw = emit ?? (() => {});
     this.store = new ReviewStore(db, secrets);
     this.profiles = profiles ?? { list: () => [] };
@@ -227,6 +231,9 @@ class ReviewService {
     });
     // The autonomous plan: chosen pull requests, or whole repositories, taken from review to merge in order.
     this.plan = new ReviewPlan({ service: this, store: this.store, engine: this.engine, fixer: this.fixer, notify: notifier, emit: emitter });
+    // The plan kept on the company's server, for the person who turned that on: one machine runs it, any of theirs can take it.
+    this.planSync = new PlanSync({ plan: this.plan, store: this.store, org, emit: emitter, log: (line) => console.log(`[plan-sync] ${line}`) });
+    this.plan.sync = this.planSync;
   }
 
   /**
@@ -330,11 +337,13 @@ class ReviewService {
     if (!this.isOn()) return;
     this.auto.start();
     this.plan.start();
+    this.planSync.start();
   }
 
   stop() {
     this.auto.stopAll();
     this.plan.stop();
+    this.planSync.stop();
     for (const run of this.engine.activity.runs.values()) run.handle?.cancel();
   }
 
@@ -358,6 +367,7 @@ class ReviewService {
     if (on) {
       this.auto.start();
       this.plan.start();
+      this.planSync.start();
     } else this.stop();
     this.emitRaw({ type: 'auto', status: { ...this.auto.status, running: false, nextRunAt: on ? this.auto.status.nextRunAt : null } });
   }
@@ -2555,7 +2565,10 @@ class ReviewService {
       },
       guidelines: (args) => ({ ok: true, guidelines: s.guidelines(args.repoId) }),
       usage: () => ({ ok: true, usage: s.store.usageSummary() }),
-      plan: () => ({ ok: true, plan: s.plan.summary() }),
+      plan: () => {
+        s.planSync.looked();
+        return { ok: true, plan: s.plan.summary() };
+      },
       planAdd: (args) => s.plan.add({ prs: Array.isArray(args.prs) ? args.prs : [], repos: Array.isArray(args.repos) ? args.repos : [], all: Boolean(args.all), ...(typeof args.query === 'string' ? { query: args.query.slice(0, 200), queryRepo: args.queryRepo ? String(args.queryRepo) : null } : {}) }),
       planRemove: (args) => s.plan.remove({ key: str(args.key, 'A pull request') }),
       planExclude: (args) => s.plan.exclude({ keys: Array.isArray(args.keys) ? args.keys.map(String).slice(0, 500) : [], repoId: args.repoId ? String(args.repoId) : null }),
@@ -2569,7 +2582,14 @@ class ReviewService {
       planRelease: (args) => s.plan.release({ repoId: str(args.repoId, 'A repository') }),
       planDirect: (args) => s.plan.direct({ key: str(args.key, 'A pull request'), text: args.text }),
       planTask: (args) => s.plan.task({ key: str(args.key, 'A pull request'), text: args.text }),
-      planConsole: (args) => s.plan.console({ key: str(args.key, 'A pull request') }),
+      planConsole: async (args) => {
+        const shown = s.plan.console({ key: str(args.key, 'A pull request') });
+        // Run on another machine, its console is the one that machine kept on the server.
+        return s.planSync.frozen() ? { ok: true, runs: await s.planSync.runsFor(String(args.key)) } : shown;
+      },
+      // Keeping the plan on the company's server: on or off (and which one to keep when both have one), and taking it here.
+      planSyncSet: (args) => s.planSync.setOn(args.on !== false, { keep: args.keep ? String(args.keep) : null }),
+      planTake: () => s.planSync.take(),
       planMigrations: () => s.plan.migrations(),
       planCleanup: (args) => s.plan.cleanup(args.all ? { all: true } : { key: str(args.key, 'A pull request') }),
       planClearConsole: (args) => (args.all ? s.plan.clearConsoles() : s.plan.clearConsole({ key: str(args.key, 'A pull request') })),
@@ -3261,6 +3281,11 @@ class ReviewService {
     const handler = Object.prototype.hasOwnProperty.call(this.table, name) ? this.table[name] : null;
     if (!handler) return { ok: false, error: `No such Code Reviewer action: ${name}` };
     if (!WHILE_OFF.has(name) && !this.isOn()) return { ok: false, code: 'OFF', error: 'The Code Reviewer is switched off. Turn it on in its Settings.' };
+    // Kept on the server and run by another machine: here it is read, and taken — nothing else changes it.
+    if (name.startsWith('plan') && !PLAN_WHILE_HELD.has(name) && this.planSync.frozen()) {
+      const who = this.planSync.held?.label;
+      return { ok: false, code: 'HELD', error: `The plan is ${who ? `running on ${who}` : 'not running on any computer'}. Take it here first.` };
+    }
     try {
       return await handler(args ?? {});
     } catch (error) {
