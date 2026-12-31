@@ -78,6 +78,21 @@ if (signing) {
 const path = require('node:path');
 
 const isDevCopy = process.env.SMART_TERMINAL_VARIANT === 'dev';
+
+/*
+ * A Mac package without Remote Control's helper is refused, rather than made.
+ *
+ * The helper is built, not kept in the repository, and electron-builder leaves out an extra resource that is not
+ * there with one line among hundreds. So a build from a fresh checkout came out without Remote Desktop and said
+ * nothing. `npm run build:rdp` makes it; SMART_TERMINAL_WITHOUT_RDP=1 packages without it on purpose.
+ */
+const rdpHelper = path.join(__dirname, 'native', 'rdp-helper', 'out', 'rc-rdp-helper');
+if (process.platform === 'darwin' && !require('node:fs').existsSync(rdpHelper) && process.env.SMART_TERMINAL_WITHOUT_RDP !== '1') {
+  throw new Error(
+    `Remote Control's Remote Desktop helper is not built (${rdpHelper}). Run "npm run build:rdp" once, or copy it from another checkout; ` +
+      'SMART_TERMINAL_WITHOUT_RDP=1 packages without Remote Desktop.',
+  );
+}
 const productName = isDevCopy ? 'Smart Terminal Dev' : 'Smart Terminal';
 
 module.exports = {
